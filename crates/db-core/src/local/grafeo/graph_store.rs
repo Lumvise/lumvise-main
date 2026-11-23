@@ -5,6 +5,7 @@ use crate::{
     DbError, Result, SemanticElement, SemanticGraphProjection, SemanticGraphProjectionRequest,
 };
 use grafeo::{EdgeId, GrafeoDB, NodeId, Session, Value as GrafeoValue};
+use grafeo_common::utils::error::TransactionError;
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -718,6 +719,11 @@ impl<'graph> GraphTransaction<'graph> {
         match result {
             Ok(value) => match self.session.commit() {
                 Ok(()) => GraphTransactionCompletion::Committed(value),
+                Err(
+                    error @ grafeo::Error::Transaction(
+                        TransactionError::LogWriteFailed(_) | TransactionError::LogUnavailable(_),
+                    ),
+                ) => GraphTransactionCompletion::RolledBack(DbError::Grafeo(error.to_string())),
                 Err(error) => {
                     GraphTransactionCompletion::Uncertain(DbError::Grafeo(error.to_string()))
                 }

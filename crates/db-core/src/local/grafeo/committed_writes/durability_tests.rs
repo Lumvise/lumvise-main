@@ -103,6 +103,12 @@ fn returned_wal_errors_never_acknowledge_a_durable_publication() {
             .find(|point| message.contains(&format!("injected failure at: {point}")))
             .unwrap_or_else(|| panic!("call {call}: not an injected WAL failure: {message}"));
         hit_points.push(point);
+        if point == "wal:write" {
+            assert!(message.contains("GRAFEO-T009"), "{message}");
+            assert_verified_wal_rollback(local, &path);
+            continue;
+        }
+        assert!(message.contains("GRAFEO-T010"), "{message}");
         assert!(
             !SemanticPersistence::readiness(&local).unwrap().ready,
             "{point}: a failed WAL must not acknowledge the publication"
@@ -122,6 +128,40 @@ fn returned_wal_errors_never_acknowledge_a_durable_publication() {
         );
     }
     assert_eq!(hit_points, ["wal:write", "wal:sync"]);
+}
+
+fn assert_verified_wal_rollback(local: LocalPersistence, path: &std::path::Path) {
+    let unresolved: i64 = rusqlite::Connection::open(path)
+        .unwrap()
+        .query_row(
+            "SELECT COUNT(*) FROM semantic_commits WHERE state IN ('pending', 'failed')",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(unresolved, 0, "WAL rollback must release its SQL fence");
+    assert!(SemanticPersistence::readiness(&local).unwrap().ready);
+    assert_publication_probe_count(&local, 0);
+    publish_probe(&local).expect("a verified WAL rollback must allow the next write");
+    drop(local);
+    let reopened = LocalPersistence::open(path).expect("a verified WAL rollback must allow reopen");
+    assert_publication_probe_count(&reopened, 1);
+}
+
+fn assert_publication_probe_count(local: &LocalPersistence, expected: usize) {
+    let nodes = local
+        .core
+        .storage_manager()
+        .semantic_storage()
+        .graph
+        .read(|database| {
+            let snapshot = database.committed_snapshot().unwrap();
+            snapshot
+                .nodes_by_label("NeverAccepted", snapshot.view())
+                .unwrap()
+                .len()
+        });
+    assert_eq!(nodes, expected, "only accepted publications may survive");
 }
 
 #[test]
