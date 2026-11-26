@@ -163,6 +163,12 @@ impl LlmFailure {
             NeuralError::MalformedPayload { .. } | NeuralError::Json { .. } => {
                 LlmFailureCode::MalformedProviderResponse
             }
+            NeuralError::ProviderFailed {
+                provider_id,
+                message,
+            } if provider_id == "lumvise_cloud" && message.contains("Sign in to Lumvise") => {
+                LlmFailureCode::AuthenticationRequired
+            }
             NeuralError::ProviderFailed { .. } => LlmFailureCode::ProviderRejected,
             NeuralError::ToolRoundsExhausted { .. } => LlmFailureCode::ToolRoundsExhausted,
             NeuralError::Io { source, .. } => match source.kind() {

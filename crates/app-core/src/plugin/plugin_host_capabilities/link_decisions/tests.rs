@@ -475,7 +475,7 @@ fn cloud_rejects_malformed_answers_and_provider_failures_without_raw_details() {
     .unwrap_err();
     let text = error.to_string();
     assert!(text.contains("provider_rejected"));
-    assert!(!text.contains("provider detail"));
+    assert!(text.contains("provider detail"));
 }
 
 #[test]

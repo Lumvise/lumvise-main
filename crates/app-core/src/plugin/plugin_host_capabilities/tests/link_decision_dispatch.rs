@@ -102,6 +102,7 @@ impl LinkDecisionCredentials for FakeCancellationObservingCredentials {
 
 struct FakeCloudDecisionProvider {
     requests: Arc<Mutex<Vec<LlmRequest>>>,
+    failure: Option<&'static str>,
 }
 
 impl LlmProvider for FakeCloudDecisionProvider {
@@ -123,6 +124,12 @@ impl LlmProvider for FakeCloudDecisionProvider {
 
     fn complete(&self, request: &LlmRequest) -> lumvise_neural_core::Result<LlmResponse> {
         self.requests.lock().unwrap().push(request.clone());
+        if let Some(message) = self.failure {
+            return Err(NeuralError::ProviderFailed {
+                provider_id: self.provider_id().into(),
+                message: message.into(),
+            });
+        }
         Ok(LlmResponse {
             provider_id: self.provider_id().into(),
             model: "cloud-dispatch-model".into(),
@@ -154,6 +161,7 @@ fn setup_services(
         Box::new(ConfiguredAssistantProvider),
         Box::new(FakeCloudDecisionProvider {
             requests: Arc::clone(&cloud_requests),
+            failure: None,
         }),
     ])
     .expect("decision and Assistant providers register");
@@ -184,6 +192,37 @@ fn invocation_context() -> PluginInvocationContext {
         PluginInvocationClass::Foreground,
         Instant::now() + Duration::from_secs(5),
     )
+}
+
+fn signed_out_cloud_services(message: &'static str) -> Arc<PluginHostServices> {
+    let credentials = Arc::new(FakeDecisionCredentials::configured());
+    let (services, _, requests) =
+        setup_services(LinkClassificationProvider::LumviseCloud, credentials);
+    *services.llms().lock().unwrap() =
+        LlmProviderRegistry::from_provider_instances(vec![Box::new(FakeCloudDecisionProvider {
+            requests,
+            failure: Some(message),
+        })])
+        .unwrap();
+    services
+}
+
+#[test]
+fn signed_out_cloud_dispatch_preserves_sign_in_cause() {
+    const SIGNED_OUT: &str = "Sign in to Lumvise to use cloud services.";
+    let services = signed_out_cloud_services(SIGNED_OUT);
+    let error = services
+        .invoke_controlled(
+            "builtin.agents",
+            NEURAL_DECISIONS,
+            json!({"cause":"meaningful change", "baseline":"before", "current":"after"}),
+            &invocation_context(),
+        )
+        .unwrap_err();
+    let text = error.to_string();
+    assert!(text.contains("authentication_required"), "{text}");
+    assert!(text.contains(SIGNED_OUT), "{text}");
+    assert!(!text.contains("rejected"), "{text}");
 }
 
 #[test]
