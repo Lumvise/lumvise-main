@@ -332,6 +332,13 @@ pub(super) fn relationship_view_schema() -> Value {
     )
 }
 
+pub(super) fn index_log_failures_schema() -> Value {
+    nullable(array(object(
+        &["path", "reason"],
+        json!({"path": string(), "reason": string()}),
+    )))
+}
+
 pub(super) fn index_log_schema() -> Value {
     object(
         &[
@@ -354,6 +361,7 @@ pub(super) fn index_log_schema() -> Value {
             "plugin_id": nullable(string()), "project_root": nullable(string()),
             "index_log_id": string(), "status": string(), "metrics": any(),
             "content_fingerprint": nullable(string()), "error": nullable(string()),
+            "failures": index_log_failures_schema(),
             "started_at": nullable(string()), "completed_at": nullable(string()),
             "created_at": string(), "updated_at": string()
         }),

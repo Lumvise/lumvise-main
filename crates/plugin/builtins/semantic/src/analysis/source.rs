@@ -250,11 +250,16 @@ pub(super) fn search(
 ) -> Result<Value, PluginError> {
     require_non_empty(&request.query, "query")?;
     let filter = Filter::new(request)?;
-    let binary_paths: BTreeSet<_> = snapshot
+    let non_text_paths: BTreeSet<_> = snapshot
         .elements
         .iter()
         .filter(|element| element.element_kind == "file")
-        .filter(|file| matches!(extraction_status(file), Some("binary" | "unsupported")))
+        .filter(|file| {
+            !matches!(
+                extraction_status(file),
+                None | Some("parsed" | "plain_text" | "minified")
+            )
+        })
         .map(|file| file.path.as_str())
         .collect();
     let paths: BTreeSet<_> = snapshot
@@ -263,7 +268,8 @@ pub(super) fn search(
         .filter(|element| {
             filter.accepts(element)
                 && element.element_kind != "folder"
-                && !binary_paths.contains(element.path.as_str())
+                && !element.path.starts_with("@documents/")
+                && !non_text_paths.contains(element.path.as_str())
         })
         .map(|element| &element.path)
         .collect();

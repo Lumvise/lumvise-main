@@ -18,6 +18,9 @@ use crate::{
     storage::{self, INDEX_LOGS, INDEX_LOGS_BY_PROVIDER},
 };
 
+// shortcut: retain the first 50 failures; add a paged report if users need the full list.
+const MAX_INDEX_LOG_FAILURES: usize = 50;
+
 pub(crate) fn ingest(input: Value, context: &mut PluginContext<'_>) -> Result<Value, PluginError> {
     let mut batch: IndexBatchRequest = parse(input, "semantic index batch")?;
     validate_batch(&batch)?;
@@ -97,6 +100,9 @@ fn ingest_snapshot_page(
     if let Some(result) = publication.as_ref().filter(|_| accepted) {
         source_count = sources::publish(context, &batch.project_root, result)?;
     }
+    if accepted {
+        crate::graph::record_activity(context, &batch.project_root)?;
+    }
     Ok(json!({
         "accepted": accepted,
         "publication": publication.and_then(|mut result| result.as_object_mut()?.remove("publication")),
@@ -171,7 +177,10 @@ pub(crate) fn record_log(
     input: Value,
     context: &mut PluginContext<'_>,
 ) -> Result<Value, PluginError> {
-    let request: IndexLogRequest = parse(input, "semantic index log")?;
+    let mut request: IndexLogRequest = parse(input, "semantic index log")?;
+    if let Some(failures) = &mut request.failures {
+        failures.truncate(MAX_INDEX_LOG_FAILURES);
+    }
     require_non_empty(&request.provider_instance_id, "provider_instance_id")?;
     require_non_empty(&request.index_log_id, "index_log_id")?;
     require_non_empty(&request.status, "status")?;
@@ -208,6 +217,7 @@ pub(crate) fn record_log(
         "metrics": request.metrics,
         "content_fingerprint": request.content_fingerprint,
         "error": request.error,
+        "failures": request.failures,
         "started_at": request.started_at,
         "completed_at": request.completed_at,
         "created_at": created_at,
@@ -215,6 +225,9 @@ pub(crate) fn record_log(
     });
     storage::put(context, INDEX_LOGS, &key, &record)?;
     storage::put(context, INDEX_LOGS_BY_PROVIDER, &provider_key, &record)?;
+    if let Some(root) = request.project_root.as_deref() {
+        crate::graph::record_activity(context, root)?;
+    }
     Ok(json!({"index_log": record}))
 }
 

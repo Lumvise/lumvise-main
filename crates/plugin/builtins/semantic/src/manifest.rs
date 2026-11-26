@@ -416,6 +416,7 @@ fn exports() -> Vec<ExportDescriptor> {
                     "plugin_id": nullable(string()), "project_root": nullable(string()),
                     "index_log_id": string(), "status": string(), "metrics": any(),
                     "content_fingerprint": nullable(string()), "error": nullable(string()),
+                    "failures": index_log_failures_schema(),
                     "started_at": nullable(string()), "completed_at": nullable(string())
                 }),
             ),

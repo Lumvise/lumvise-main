@@ -1,6 +1,97 @@
 use super::*;
 use serde_json::json;
 
+#[cfg(unix)]
+#[test]
+fn search_code_reports_only_real_text_read_failures() {
+    use std::os::unix::fs::PermissionsExt;
+    let workspace = tempfile::tempdir().unwrap();
+    let root = workspace.path().to_str().unwrap();
+    let batch = source_failure_fixture(root);
+    let unreadable = workspace.path().join("unreadable.rs");
+    std::fs::write(&unreadable, "needle").unwrap();
+    std::fs::set_permissions(&unreadable, std::fs::Permissions::from_mode(0o000)).unwrap();
+    let search = search_fixture_project(workspace.path(), batch);
+    std::fs::set_permissions(&unreadable, std::fs::Permissions::from_mode(0o600)).unwrap();
+    assert_eq!(search["failure_count"], 1, "{search}");
+    assert_eq!(search["failures"][0]["path"], "unreadable.rs");
+    assert!(
+        search["failures"][0]["error"]
+            .as_str()
+            .unwrap()
+            .contains("Permission denied")
+    );
+    assert_eq!(
+        search["total"], 4,
+        "text statuses and files without metadata remain searchable"
+    );
+}
+
+fn source_failure_fixture(root: &str) -> serde_json::Value {
+    let mut batch = index_batch();
+    batch["project_root"] = json!(root);
+    batch["semantic_relationships"] = json!([]);
+    batch["semantic_elements"] = json!([]);
+    for (path, status) in [
+        ("image.png", "image"),
+        ("movie.mp4", "video"),
+        ("sound.mp3", "audio"),
+        ("binary.bin", "binary"),
+        ("unknown.bin", "unsupported"),
+        ("future.bin", "future_media"),
+        ("manual.pdf", "converted"),
+        ("@documents/report", "plain_text"),
+        ("unreadable.rs", "parsed"),
+        ("code.rs", "parsed"),
+        ("notes.txt", "plain_text"),
+        ("bundle.js", "minified"),
+        ("legacy.rs", ""),
+    ] {
+        if !path.starts_with('@') && path != "unreadable.rs" {
+            let bytes: &[u8] = match status {
+                "image" => b"\x89PNG\r\n\x1a\n",
+                "video" => b"\0\0\0\x18ftypmp42\xff",
+                "audio" => b"ID3\xff",
+                "binary" | "unsupported" | "future_media" | "converted" => b"\xff",
+                _ => b"needle",
+            };
+            std::fs::write(std::path::Path::new(root).join(path), bytes).unwrap();
+        }
+        batch["semantic_elements"].as_array_mut().unwrap().push(json!({
+            "semantic_source_id":"source-main", "semantic_element_id":format!("file:{path}"),
+            "path":path, "semantic_element_type":"file", "semantic_element_name":path,
+            "metadata":if status.is_empty() { json!({}) } else { json!({"extraction":{"status":status}}) }}));
+    }
+    batch
+}
+
+fn search_fixture_project(
+    workspace: &std::path::Path,
+    batch: serde_json::Value,
+) -> serde_json::Value {
+    let (_, installed) = signed_install(workspace, &SigningKey::from_bytes(&[49; 32]));
+    let broker = Arc::new(MemoryCapabilityBroker::default());
+    let runtime = system(broker.clone());
+    runtime.install(&installed).unwrap();
+    runtime.start(PLUGIN_ID).unwrap();
+    success(
+        runtime
+            .invoke(PLUGIN_ID, INGEST_EXPORT_ID, broker.observe_fixture(batch))
+            .unwrap(),
+    );
+    let search = success(
+        runtime
+            .invoke(
+                PLUGIN_ID,
+                "search_code",
+                json!({"project_root":workspace.to_str().unwrap(), "query":"needle"}),
+            )
+            .unwrap(),
+    );
+    runtime.stop(PLUGIN_ID).unwrap();
+    search
+}
+
 #[test]
 fn release_template_matches_the_compiled_capability_contract() {
     let mut manifest = package_manifest_source("test-target", &"a".repeat(64));

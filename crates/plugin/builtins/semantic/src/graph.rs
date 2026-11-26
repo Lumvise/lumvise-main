@@ -1,3 +1,8 @@
+//! Provider discovery and graph projection. Activity writes stay behind `record_activity`;
+//! discovery only reads persisted timestamps.
+mod activity;
+pub(crate) use activity::record as record_activity;
+
 use chrono::Utc;
 use lumvise_plugin_sdk::{PluginContext, PluginError};
 use serde_json::{Value, json};
@@ -9,7 +14,6 @@ pub(crate) fn providers(
     context: &mut PluginContext<'_>,
 ) -> Result<Value, PluginError> {
     let roots = storage::graph_project_roots(context)?;
-    let now = Utc::now().to_rfc3339();
     let providers = roots
         .into_iter()
         .map(|root| {
@@ -17,14 +21,15 @@ pub(crate) fn providers(
                 .rsplit('/')
                 .find(|part| !part.is_empty())
                 .unwrap_or(&root);
-            json!({
+            let activity = activity::read(context, &root)?.unwrap_or_default();
+            Ok(json!({
                 "id": root, "name": name, "displayName": name, "projectRoot": root,
                 "dashboardUrl": null, "semanticGraphUrl": null,
-                "registeredAt": now, "lastSeenAt": now, "status": "indexed",
+                "registeredAt": activity.registered_at, "lastSeenAt": activity.last_seen_at, "status": "indexed",
                 "providerInstanceIds": []
-            })
+            }))
         })
-        .collect::<Vec<_>>();
+        .collect::<Result<Vec<_>, PluginError>>()?;
     Ok(json!({"providers": providers}))
 }
 

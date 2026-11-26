@@ -243,8 +243,15 @@ pub(crate) struct IndexLogRequest {
     pub metrics: Option<Value>,
     pub content_fingerprint: Option<String>,
     pub error: Option<String>,
+    pub failures: Option<Vec<IndexLogFailure>>,
     pub started_at: Option<String>,
     pub completed_at: Option<String>,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+pub(crate) struct IndexLogFailure {
+    pub path: String,
+    pub reason: String,
 }
 
 #[derive(Debug, Deserialize)]

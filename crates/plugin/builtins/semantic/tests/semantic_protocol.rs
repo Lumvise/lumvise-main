@@ -8,6 +8,8 @@ mod duplicate_identities;
 mod html_section_text_vectors;
 #[path = "semantic_protocol/index_base.rs"]
 mod index_base;
+#[path = "semantic_protocol/index_log_details.rs"]
+mod index_log_details;
 #[path = "semantic_protocol/partition_replacement.rs"]
 mod partition_replacement;
 #[path = "semantic_protocol/provider_refresh.rs"]
