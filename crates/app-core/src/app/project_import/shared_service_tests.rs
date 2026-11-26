@@ -1,4 +1,7 @@
 //! Real shared scanner -> Semantic -> public native persistence; only publication faults are faked.
+#[cfg(unix)]
+mod index_log_failures;
+
 use super::jobs::RETAINED_FINISHED_JOBS;
 use super::*;
 use lumvise_db_core::{
@@ -958,7 +961,10 @@ fn background_refresh_rounds_keep_a_bounded_job_registry() {
 
     // The driver's own entry point: every round starts a job for the unchanged project.
     for round in 0..RETAINED_FINISHED_JOBS + 3 {
-        refresh_local_projects(&host.app).unwrap();
+        refresh_local_projects(&host.app, &BTreeSet::new(), |root| {
+            refresh_local_project(&host.app, root)
+        })
+        .unwrap();
         assert!(
             service.jobs.len() <= RETAINED_FINISHED_JOBS,
             "round {round}"

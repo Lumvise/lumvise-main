@@ -24,6 +24,7 @@ lumvise-plugin-runtime.workspace = true
 lumvise-project-indexer = { path = "../project-indexer", default-features = false }
 metrics.workspace = true
 metrics-exporter-prometheus.workspace = true
+notify = "8.2"
 prost.workspace = true
 reqwest.workspace = true
 rustls.workspace = true

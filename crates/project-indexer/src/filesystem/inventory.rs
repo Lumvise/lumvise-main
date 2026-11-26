@@ -39,6 +39,21 @@ impl<'root> ProjectInventory<'root> {
         Ok(self.entries.into_values().collect())
     }
 
+    pub(super) fn ignores_event_path(
+        &mut self,
+        absolute: &Path,
+        directory: bool,
+    ) -> Result<bool, ScanError> {
+        if absolute == self.root {
+            return Ok(false);
+        }
+        let relative = self.relative(absolute)?;
+        if has_symlink(self.root, &relative)? {
+            return Ok(true);
+        }
+        self.ignored(absolute, &relative, directory)
+    }
+
     fn visit(&mut self, absolute: &Path) -> Result<(), ScanError> {
         let Some(entry) = self.source_entry(absolute)? else {
             return Ok(());

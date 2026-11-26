@@ -17,7 +17,9 @@ use chrono::Utc;
 use lumvise_db_core::{RelationalOperation, RelationalResult, SemanticOperation, SemanticResult};
 use lumvise_resource_routing::InvocationControl;
 
+use super::project_import::{self, watching};
 use crate::AppCore;
+use std::{collections::BTreeSet, sync::RwLock};
 use tracing::{error, warn};
 
 const DRIVER_INTERVAL: Duration = Duration::from_secs(1);
@@ -41,29 +43,43 @@ pub(super) fn spawn(app: Arc<AppCore>, shutdown: Arc<AtomicBool>) -> JoinHandle<
 }
 
 fn run_project_refresh(app: &AppCore, shutdown: &AtomicBool) {
-    while !shutdown.load(Ordering::Relaxed) {
-        if let Err(error) = refresh_ready_local_projects(app) {
-            log_driver_error("project_refresh", &error);
-        }
-        for _ in 0..200 {
-            if shutdown.load(Ordering::Relaxed) {
-                return;
+    let mut watches = watching::ProjectFileWatchSet::default();
+    watching::sync_current(app, &mut watches);
+    let active = RwLock::new(watches.watched_roots());
+    thread::scope(|scope| {
+        scope.spawn(|| watching::run(app, shutdown, &active, watches));
+        while !shutdown.load(Ordering::Relaxed) {
+            if let Err(error) = refresh_ready_local_projects(app, &active) {
+                log_driver_error("project_refresh", &error);
             }
-            thread::sleep(DRIVER_SLEEP_SLICE);
+            for _ in 0..200 {
+                if shutdown.load(Ordering::Relaxed) {
+                    return;
+                }
+                thread::sleep(DRIVER_SLEEP_SLICE);
+            }
         }
-    }
+    });
 }
 
-fn refresh_ready_local_projects(app: &AppCore) -> Result<(), String> {
-    // Community has no Canvas catalog; disabled plugins must stay idle too.
-    if !app
-        .plugin_system()
-        .is_active("builtin.canvas")
-        .map_err(|error| error.to_string())?
-    {
+fn refresh_ready_local_projects(
+    app: &AppCore,
+    active: &RwLock<BTreeSet<String>>,
+) -> Result<(), String> {
+    if !project_refresh_ready(app)? {
         return Ok(());
     }
-    super::project_import::refresh_local_projects(app)
+    let watched = active.read().map_err(|error| error.to_string())?.clone();
+    project_import::refresh_local_projects(app, &watched, |root| {
+        project_import::refresh_local_project(app, root)
+    })
+}
+
+pub(super) fn project_refresh_ready(app: &AppCore) -> Result<bool, String> {
+    // Community has no Canvas catalog; disabled plugins must stay idle too.
+    app.plugin_system()
+        .is_active("builtin.canvas")
+        .map_err(|error| error.to_string())
 }
 
 fn run_supervisor(app: &Arc<AppCore>, shutdown: &AtomicBool) {
@@ -353,6 +369,7 @@ mod tests {
     #[test]
     fn project_refresh_is_idle_without_canvas() {
         let app = AppCore::in_memory().expect("isolated app without Canvas");
-        refresh_ready_local_projects(&app).expect("optional Canvas refresh stays idle");
+        refresh_ready_local_projects(&app, &RwLock::new(BTreeSet::new()))
+            .expect("optional Canvas refresh stays idle");
     }
 }

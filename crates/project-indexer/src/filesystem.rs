@@ -61,6 +61,14 @@ impl FilesystemProjectSource {
     pub fn root(&self) -> &Path {
         &self.root
     }
+
+    /// Applies inventory exclusions to an event, including deleted paths.
+    /// Example: `source.ignores_event_path(&root.join("target/a"), false)`.
+    pub fn ignores_event_path(&self, path: &Path, directory: bool) -> Result<bool, ScanError> {
+        let mut inventory =
+            inventory::ProjectInventory::new(&self.root, self.user_ignore.as_deref());
+        inventory.ignores_event_path(path, directory)
+    }
 }
 
 impl ProjectSource for FilesystemProjectSource {

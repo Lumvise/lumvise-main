@@ -718,6 +718,7 @@ fn acknowledge_import_job(
         .lock()
         .map_err(|_| import_state_unavailable("import sessions"))?
         .insert((job.root.clone(), job.route.clone()), prepared.session);
+    let failures = result["failures"].clone();
     state.result = Some(result);
     state.frozen = None;
     if state.log_started {
@@ -725,7 +726,7 @@ fn acknowledge_import_job(
             execution,
             json!({"provider_instance_id":PROVIDER_INSTANCE_ID,"plugin_id":"builtin.semantic",
             "project_root":job.route,"index_log_id":job.id,"status":"completed","started_at":job.started_at,
-            "completed_at":Utc::now().to_rfc3339(),"metrics":{"filesScanned":prepared.files_scanned,
+            "completed_at":Utc::now().to_rfc3339(),"failures":failures,"metrics":{"filesScanned":prepared.files_scanned,
                 "elementsUpserted":elements,"relationshipsUpserted":relationships,"failures":prepared.failures.len()}}),
         );
     }

@@ -21,6 +21,9 @@ pub(crate) fn route_http_request(app: &AppCore, request: HttpRequest) -> HttpRes
         return response;
     }
     let request = rewrite_knowledge_routes(request);
+    if request.path == super::project_import::settings::ENDPOINT {
+        return super::project_import::settings::response(app, &request);
+    }
     if let Some(response) = super::plugin_settings::plugin_settings_response(app, &request) {
         return response;
     }

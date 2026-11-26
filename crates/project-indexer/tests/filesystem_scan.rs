@@ -88,6 +88,43 @@ fn scoped_inventory_supplies_ancestors_without_reading_unrelated_files() {
     assert!(source.read_file("../outside").is_err());
 }
 
+#[test]
+fn event_filter_reuses_nested_and_user_ignore_rules_for_existing_and_deleted_paths() {
+    let root = tempfile::tempdir().unwrap();
+    let user = tempfile::NamedTempFile::new().unwrap();
+    fs::write(user.path(), "user-only.rs\n").unwrap();
+    fs::create_dir(root.path().join("src")).unwrap();
+    fs::write(root.path().join("src/.lumignore"), "skip.rs\n").unwrap();
+    fs::write(root.path().join(".gitignore"), "generated/\n").unwrap();
+    let source = FilesystemProjectSource::open(root.path())
+        .unwrap()
+        .with_user_ignore(Some(user.path().to_owned()));
+    for relative in [
+        "src/skip.rs",
+        "target/gone.rs",
+        "user-only.rs",
+        "generated/gone.rs",
+    ] {
+        assert!(
+            source
+                .ignores_event_path(&source.root().join(relative), false)
+                .unwrap(),
+            "{relative}"
+        );
+    }
+    assert!(
+        !source
+            .ignores_event_path(&source.root().join("src/kept.rs"), false)
+            .unwrap()
+    );
+    assert!(!source.ignores_event_path(source.root(), true).unwrap());
+    assert!(
+        source
+            .ignores_event_path(std::path::Path::new("/outside.rs"), false)
+            .is_err()
+    );
+}
+
 #[cfg(unix)]
 #[test]
 fn same_length_and_restored_mtime_change_still_invalidates_source_cache() {

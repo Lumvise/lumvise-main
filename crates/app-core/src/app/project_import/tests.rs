@@ -674,7 +674,10 @@ fn automatic_refresh_uses_the_semantic_catalog_without_a_canvas_plugin() {
     let root = directory.path().canonicalize().unwrap();
     let project_root = root.to_string_lossy().into_owned();
     index_fixture_project(&app, &project_root);
-    refresh_local_projects(&app).unwrap();
+    refresh_local_projects(&app, &BTreeSet::new(), |root| {
+        refresh_local_project(&app, root)
+    })
+    .unwrap();
     let sessions = app.project_import_sessions.lock().unwrap();
     let session = sessions
         .get(&(root, project_root))
