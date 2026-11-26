@@ -91,6 +91,26 @@ impl ProjectExecutionConfig {
         }
         Ok(())
     }
+
+    fn reconnect_after_quit(&mut self) -> Result<(), String> {
+        if !self.app_bridge.is_terminal() {
+            return Ok(());
+        }
+        // A coordinator remembers its quit generation; probe a fresh one without relaunching it.
+        let app_bridge = self
+            .app_bridge
+            .clone()
+            .with_runtime_root(self.app_bridge.runtime_root());
+        let ready = app_bridge
+            .coordinator()
+            .try_ready_connection()
+            .map_err(|error| error.to_string())?;
+        if ready.is_none() {
+            return Err("runtime is quitting; expected a ready replacement generation".into());
+        }
+        self.app_bridge = app_bridge;
+        Ok(())
+    }
 }
 
 /// Running project provider. Dropping it unregisters and joins the worker.
@@ -201,24 +221,17 @@ fn run_worker(config: ProjectExecutionConfig, shutdown: watch::Receiver<bool>) {
     runtime.block_on(run_provider(config, shutdown));
 }
 
-async fn run_provider(config: ProjectExecutionConfig, mut shutdown: watch::Receiver<bool>) {
+async fn run_provider(mut config: ProjectExecutionConfig, mut shutdown: watch::Receiver<bool>) {
     let client = AppBridgeHttpTransport::new();
     let mut reconnect = config.reconnect.clone();
     loop {
-        if *shutdown.borrow() || config.app_bridge.is_terminal() {
+        if *shutdown.borrow() {
             return;
         }
-        let wait = match run_connected(&client, &config, &mut reconnect, &mut shutdown).await {
+        let wait = match run_connected(&client, &mut config, &mut reconnect, &mut shutdown).await {
             // Only the shutdown signal ends a connection without error.
             Ok(()) => return,
             Err(error) => {
-                if config.app_bridge.is_terminal() {
-                    tracing::info!(
-                        provider_id = %config.provider_id,
-                        "project execution provider stopping after terminal runtime shutdown"
-                    );
-                    return;
-                }
                 let (wait, log) = reconnect.after_failure();
                 if log {
                     tracing::warn!(%error, provider_id = %config.provider_id, retry_in = ?wait, "project execution provider reconnecting");
@@ -295,10 +308,11 @@ impl ProjectExecutionConfig {
 
 async fn run_connected(
     client: &AppBridgeHttpTransport,
-    config: &ProjectExecutionConfig,
+    config: &mut ProjectExecutionConfig,
     reconnect: &mut ReconnectBackoff,
     shutdown: &mut watch::Receiver<bool>,
 ) -> Result<(), String> {
+    config.reconnect_after_quit()?;
     let connection: ProviderConnection = post_json(
         client,
         config,

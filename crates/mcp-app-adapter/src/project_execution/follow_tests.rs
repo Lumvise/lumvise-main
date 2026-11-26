@@ -29,6 +29,8 @@ struct Script {
     refused_registrations: Vec<usize>,
     /// The first accepted connection fails its next poll once, forcing a reconnect.
     drop_first_connection: bool,
+    /// One job delivered to the first provider that polls this runtime.
+    command: Option<Value>,
 }
 
 #[derive(Default)]
@@ -36,6 +38,7 @@ struct ServeState {
     tokens: u64,
     registrations: usize,
     drop_next: bool,
+    command_sent: bool,
 }
 
 /// Accepts provider registrations unless the script refuses them.
@@ -211,10 +214,16 @@ fn answer(
                     json!({"error": "connection dropped"}),
                 );
             }
+            if !state.command_sent && script.command.is_some() {
+                state.command_sent = true;
+                return ("200 OK", json!({"command": script.command}));
+            }
             std::thread::sleep(Duration::from_millis(20));
             ("200 OK", json!({"command": null}))
         }
-        UNREGISTER_ENDPOINT | HEARTBEAT_ENDPOINT => ("200 OK", json!({})),
+        UNREGISTER_ENDPOINT | HEARTBEAT_ENDPOINT | PROGRESS_ENDPOINT | RESULT_ENDPOINT => {
+            ("200 OK", json!({}))
+        }
         _ => ("404 Not Found", json!({"error": "unexpected endpoint"})),
     }
 }
@@ -266,6 +275,20 @@ impl Fixture {
             _lease: lease,
             _runtime: runtime,
         }
+    }
+
+    fn restart(&mut self, bridge: FakeAppBridge) {
+        let coordinator = AppRuntimeCoordinator::new(self._runtime.path(), |_| Ok(()));
+        let AcquireResult::Owner(mut lease) = coordinator
+            .acquire_or_forward(ActivationRequest::default())
+            .unwrap()
+        else {
+            panic!("expected replacement runtime owner");
+        };
+        assert_ne!(lease.generation_nonce(), self._lease.generation_nonce());
+        lease.mark_ready(bridge.base_url.clone()).unwrap();
+        self._lease = lease;
+        self.bridge = bridge;
     }
 
     fn connect(&self, project_root: Option<String>) -> Connection {
@@ -509,4 +532,71 @@ fn refused_registrations_back_off_and_a_later_success_restarts_the_schedule() {
             pair[1].duration_since(pair[0])
         );
     }
+}
+
+#[test]
+fn provider_recovers_after_runtime_quit_and_serves_the_same_bound_root() {
+    let mut fixture = Fixture::start(vec![]);
+    let project = tempfile::tempdir().unwrap();
+    let root = path_text(project.path());
+    let waits = Arc::new(Mutex::new(Vec::new()));
+    let config = ProjectExecutionConfig::new(fixture.app_bridge.clone(), "surviving-client", &root)
+        .with_reconnect_backoff(Duration::from_millis(20), Duration::from_millis(160), waits);
+    let provider = ProjectExecutionProvider::spawn(config).unwrap();
+    fixture
+        .bridge
+        .wait_for_provider_events(|events| !events.is_empty());
+    fixture._lease.begin_quit(Default::default()).unwrap();
+    eventually(|| fixture.app_bridge.is_terminal());
+
+    fixture.restart(FakeAppBridge::start_scripted(Script {
+        command: Some(json!({"type": "execute", "job_id": "after-restart",
+            "capability_id": CAPABILITY, "input": {}})),
+        ..Script::default()
+    }));
+
+    fixture
+        .bridge
+        .wait_for_provider_events(|events| !events.is_empty());
+    assert_eq!(
+        fixture.bridge.provider_events(),
+        [format!("register:{root}")]
+    );
+    eventually(|| {
+        fixture
+            .bridge
+            .requests
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|request| {
+                request.path == RESULT_ENDPOINT && request.body["job_id"] == "after-restart"
+            })
+    });
+    let requests = fixture.bridge.requests.lock().unwrap();
+    let registration = requests
+        .iter()
+        .find(|request| request.path == REGISTER_ENDPOINT)
+        .unwrap();
+    assert_eq!(registration.body["provider_id"], "surviving-client");
+    assert_eq!(registration.body["capabilities"], json!([CAPABILITY]));
+    let result = requests
+        .iter()
+        .find(|request| request.path == RESULT_ENDPOINT)
+        .unwrap();
+    assert_eq!(result.body["provider_id"], "surviving-client");
+    assert_eq!(result.body["connection_token"], "token-1");
+    assert_eq!(result.body["ok"], false);
+    assert!(
+        result.body["error"]
+            .as_str()
+            .unwrap()
+            .contains("invalid semantic artifact request")
+    );
+    drop(requests);
+    drop(provider);
+    fixture
+        .bridge
+        .wait_for_provider_events(|events| events.len() == 2);
+    assert_eq!(fixture.bridge.provider_events()[1], "unregister:token-1");
 }
