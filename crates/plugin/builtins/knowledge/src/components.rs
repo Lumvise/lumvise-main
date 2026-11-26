@@ -5,6 +5,8 @@ use crate::semantic_context::{SemanticElement, SemanticRelationship};
 /// Depth cap for the ancestor walk: guards against a malformed parent cycle
 /// in the stored graph instead of looping forever.
 const MAX_ANCESTOR_WALK: usize = 64;
+// shortcut: match the C4 scope's 120-element budget; widen with incremental report generation.
+const MAX_COMPONENT_SUMMARY_ELEMENTS: usize = 120;
 
 #[derive(Clone)]
 pub(crate) struct ComponentGroup {
@@ -52,7 +54,7 @@ pub(crate) fn scoped_component_groups(
     let mut groups = immediate
         .into_iter()
         .chain(external)
-        .map(single_element_group)
+        .map(|element| component_summary_group(element, elements))
         .collect::<Vec<_>>();
     groups.sort_by(|left, right| {
         right
@@ -62,6 +64,44 @@ pub(crate) fn scoped_component_groups(
             .then_with(|| left.label.cmp(&right.label))
     });
     groups
+}
+
+fn component_summary_group(
+    element: SemanticElement,
+    elements: &[SemanticElement],
+) -> ComponentGroup {
+    let mut group = single_element_group(element);
+    let mut visited = HashSet::from([group.elements[0].semantic_element_id.clone()]);
+    let mut cursor = 0;
+    while let Some(parent) = group.elements.get(cursor) {
+        let remaining = MAX_COMPONENT_SUMMARY_ELEMENTS.saturating_sub(group.elements.len());
+        let children = component_summary_children(parent, elements, remaining, &mut visited);
+        group.elements.extend(children);
+        cursor += 1;
+    }
+    group
+}
+
+fn component_summary_children(
+    parent: &SemanticElement,
+    elements: &[SemanticElement],
+    remaining: usize,
+    visited: &mut HashSet<String>,
+) -> Vec<SemanticElement> {
+    if parent.start_line.is_some() && parent.end_line.is_some() {
+        return Vec::new();
+    }
+    elements
+        .iter()
+        .filter(|child| {
+            child.parent_element_id.as_deref() == Some(parent.semantic_element_id.as_str())
+                && child.lifecycle == "active"
+                && report_element(child)
+                && visited.insert(child.semantic_element_id.clone())
+        })
+        .take(remaining)
+        .cloned()
+        .collect()
 }
 
 /// Nearest ancestor (self included) at component scale. Real call graphs bind

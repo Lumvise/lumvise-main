@@ -83,6 +83,8 @@ fn signed_knowledge_package_runs_through_plugin_system_lifecycle() {
         "knowledge.get",
         "knowledge.find_elements",
         "knowledge.get_element",
+        "knowledge.get_tree",
+        "knowledge.get_dependencies",
         "document.get_hook",
         "document.configure_hook",
         "document.space",

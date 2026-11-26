@@ -2,10 +2,16 @@
 mod semantic_fixture;
 use semantic_fixture::signed_semantic_fixture;
 
+#[path = "knowledge_protocol/folder_c4_generation.rs"]
+mod folder_c4_generation;
 #[path = "knowledge_protocol/lifecycle.rs"]
 mod lifecycle;
 #[path = "knowledge_protocol/manifest_process.rs"]
 mod manifest_process;
+#[path = "knowledge_protocol/storage_change.rs"]
+mod storage_change;
+#[path = "knowledge_protocol/structural_graph.rs"]
+mod structural_graph;
 #[path = "knowledge_protocol/transfer.rs"]
 mod transfer;
 
@@ -448,6 +454,16 @@ impl MemoryStorageBroker {
             self.vector_write_sizes.lock().unwrap().push(1);
         }
         if operation == "mutate_rows" {
+            let count = request.input["mutations"].as_array().map_or(0, Vec::len);
+            if !(1..=500).contains(&count) {
+                return Err(HostCapabilityError::new(
+                    "storage.plugin",
+                    "host_capability_quota_exceeded",
+                    format!("storage.plugin mutation chunk count `{count}` exceeds maximum `500`"),
+                    false,
+                ));
+            }
+            self.take_operation_fault(operation)?;
             let vectors = request.input["mutations"]
                 .as_array()
                 .into_iter()

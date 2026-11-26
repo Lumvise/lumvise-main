@@ -60,11 +60,18 @@ impl CompiledMcpFixture {
     }
 
     fn with_lane_surface(surface: ExportSurface) -> Self {
+        let mut exports = compiled_mcp_exports();
+        exports.last_mut().expect("lane export").surface = surface;
+        Self::with_exports(PLUGIN_ID, exports)
+    }
+
+    fn with_exports(plugin_id: &str, exports: Vec<ExportDescriptor>) -> Self {
         let workspace = tempfile::tempdir().expect("compiled MCP workspace");
         let executable_bytes = runtime_fixture_binary();
         let executable_hash = hex::encode(Sha256::digest(&executable_bytes));
         let mut manifest = compiled_mcp_manifest(&executable_hash);
-        manifest.exports.last_mut().expect("lane export").surface = surface;
+        manifest.plugin_id = plugin_id.into();
+        manifest.exports = exports;
         let signing_key = SigningKey::from_bytes(&[31; 32]);
         let archive = workspace.path().join("plugin.mcp-fixture.lvp");
         build_package(
@@ -95,6 +102,34 @@ impl Drop for CompiledMcpFixture {
     fn drop(&mut self) {
         make_tree_writable(self.workspace.path());
     }
+}
+
+#[test]
+fn assistant_catalog_includes_knowledge_structure_reads() {
+    let manifest: PluginManifest = serde_json::from_str(include_str!(
+        "../../plugin/builtins/knowledge/lumvise-plugin-manifest.json"
+    ))
+    .unwrap();
+    let fixture = CompiledMcpFixture::with_exports("builtin.knowledge", manifest.exports);
+    let plugins = Arc::new(PluginSystem::with_broker_and_sandbox(
+        fast_runtime_config(),
+        Arc::new(DenyAllHostCapabilityBroker),
+        Arc::new(TestSubprocessSandbox),
+    ));
+    let app = AppCore::in_memory_with_plugin_system(plugins.clone()).unwrap();
+    plugins.install(&fixture.installed).unwrap();
+    plugins.start("builtin.knowledge").unwrap();
+    let catalog = app
+        .plugin_endpoints()
+        .scoped_mcp_tools("assistant_session")
+        .unwrap();
+    for name in ["knowledge.get_tree", "knowledge.get_dependencies"] {
+        assert!(
+            catalog.iter().any(|tool| tool.tool_name == name),
+            "missing {name}"
+        );
+    }
+    plugins.stop("builtin.knowledge").unwrap();
 }
 
 #[test]

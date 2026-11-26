@@ -77,6 +77,8 @@ fn knowledge_find_elements_alias_remains_closed_with_scoped_identity() {
 fn all_assistant_aliases_are_scoped() {
     let manifest = package_manifest_source("test-target", &"a".repeat(64));
     for id in [
+        lumvise_plugin_knowledge::ASSISTANT_GET_TREE_EXPORT_ID,
+        lumvise_plugin_knowledge::ASSISTANT_GET_DEPENDENCIES_EXPORT_ID,
         ASSISTANT_FIND_ELEMENTS_EXPORT_ID,
         ASSISTANT_GET_ELEMENT_EXPORT_ID,
         ASSISTANT_GET_EXPORT_ID,

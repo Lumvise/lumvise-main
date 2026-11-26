@@ -44,7 +44,7 @@ pub(crate) fn ensure_c4(
         artifact_generation::SubmitPriority::Interactive,
         context,
     )?;
-    let state = artifact_generation::state_for(&elements, context)?;
+    let state = artifact_generation::state_for(&scoped.elements, context)?;
     let result = publish_report(&scoped, request.refresh.unwrap_or(false), context)?;
     remember_intent(
         &request.project_root,
@@ -55,6 +55,11 @@ pub(crate) fn ensure_c4(
     if result.failure.is_some() {
         return Ok(held_response(result));
     }
+    if !state.pending_element_ids.is_empty() {
+        return Ok(pending_c4_response(
+            &scoped, &elements, &result, state, submission,
+        ));
+    }
     Ok(c4_response(
         &request,
         &scoped,
@@ -64,6 +69,29 @@ pub(crate) fn ensure_c4(
         state,
         submission,
     ))
+}
+
+fn pending_c4_response(
+    scoped: &ScopedC4Context,
+    elements: &[SemanticElement],
+    result: &PublishedReport,
+    state: artifact_generation::ArtifactGenerationState,
+    submission: artifact_generation::ArtifactSubmission,
+) -> Value {
+    let mut missing = artifact_generation::missing_element_ids(elements, &scoped.documents);
+    missing.extend(state.pending_element_ids.iter().cloned());
+    missing.sort();
+    missing.dedup();
+    let failed = state
+        .failures
+        .iter()
+        .map(|failure| &failure.semantic_element_id)
+        .collect::<Vec<_>>();
+    json!({"status":"pending", "request_id":c4_request_id(scoped),
+        "target_fingerprint":scoped.fingerprint, "missing_element_ids":missing,
+        "pending_element_ids":state.pending_element_ids, "failed_element_ids":failed,
+        "submitted":submission.submitted, "document_id":result.document_id,
+        "target_path":result.document.as_ref().map(|document| &document.metadata["obsidian"]["path"])})
 }
 
 fn parse_c4_request(input: Value) -> Result<C4Request, PluginError> {

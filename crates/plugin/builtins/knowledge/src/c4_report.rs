@@ -60,7 +60,8 @@ pub(crate) fn report(
     })
 }
 
-/// Semantic elements whose functional summaries this C4 report indexes.
+/// Source-bearing members and ungeneratable leaves consumed by this C4 report.
+/// Example: a folder component consumes its nested file summaries without an LLM folder job.
 pub(crate) fn functional_summary_elements(
     elements: &[SemanticElement],
     target: &SemanticElement,
@@ -68,7 +69,17 @@ pub(crate) fn functional_summary_elements(
 ) -> Vec<SemanticElement> {
     scoped_component_groups(elements, target, relationships)
         .into_iter()
-        .flat_map(|group| group.elements)
+        .flat_map(|group| {
+            let parents = group
+                .elements
+                .iter()
+                .filter_map(|element| element.parent_element_id.clone())
+                .collect::<std::collections::HashSet<_>>();
+            group.elements.into_iter().filter(move |element| {
+                (element.start_line.is_some() && element.end_line.is_some())
+                    || !parents.contains(&element.semantic_element_id)
+            })
+        })
         .collect()
 }
 
@@ -89,7 +100,7 @@ pub(crate) fn fingerprint(
     relationships: &[SemanticRelationship],
     contexts: &[KnowledgeDocument],
 ) -> String {
-    let mut parts = vec!["schema:c4-report-v10".to_owned()];
+    let mut parts = vec!["schema:c4-report-v11".to_owned()];
     parts.extend(elements.iter().map(|item| {
         format!(
             "element:{}:{}",
@@ -319,12 +330,17 @@ impl FunctionalJobIndex {
         Self { by_element_id }
     }
 
-    fn component_job(&self, group: &ComponentGroup) -> Option<&str> {
-        group
+    fn component_job(&self, group: &ComponentGroup) -> Option<String> {
+        let component = group.elements.first()?;
+        if let Some(job) = self.by_element_id.get(&component.semantic_element_id) {
+            return Some(job.clone());
+        }
+        let jobs = group
             .elements
             .iter()
-            .find_map(|item| self.by_element_id.get(&item.semantic_element_id))
-            .map(String::as_str)
+            .filter_map(|item| self.by_element_id.get(&item.semantic_element_id).cloned())
+            .collect::<std::collections::BTreeSet<_>>();
+        (!jobs.is_empty()).then(|| jobs.into_iter().collect::<Vec<_>>().join("; "))
     }
 
     fn missing_component_element_ids(&self, groups: &[ComponentGroup]) -> Vec<String> {

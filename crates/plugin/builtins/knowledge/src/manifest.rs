@@ -82,6 +82,10 @@ pub const ASSISTANT_GET_EXPORT_ID: &str = "knowledge.get";
 pub const ASSISTANT_FIND_ELEMENTS_EXPORT_ID: &str = "knowledge.find_elements";
 /// Assistant alias for reading one semantic element.
 pub const ASSISTANT_GET_ELEMENT_EXPORT_ID: &str = "knowledge.get_element";
+/// Assistant alias for semantic containment traversal.
+pub const ASSISTANT_GET_TREE_EXPORT_ID: &str = "knowledge.get_tree";
+/// Assistant alias for semantic dependency traversal.
+pub const ASSISTANT_GET_DEPENDENCIES_EXPORT_ID: &str = "knowledge.get_dependencies";
 /// Signed HTTP manifest route export.
 pub const HTTP_MANIFEST_EXPORT_ID: &str = "http.knowledge.manifest";
 /// Signed HTTP setup route export.
@@ -157,6 +161,11 @@ const ALL_MCP_EXPORTS: &[(&str, &str)] = &[
         ASSISTANT_GET_ELEMENT_EXPORT_ID,
         "Assistant semantic element read",
     ),
+    (ASSISTANT_GET_TREE_EXPORT_ID, "Assistant semantic children"),
+    (
+        ASSISTANT_GET_DEPENDENCIES_EXPORT_ID,
+        "Assistant semantic dependencies",
+    ),
 ];
 
 #[derive(Clone, Copy)]
@@ -175,6 +184,8 @@ enum Invocation {
     Search,
     FindElements,
     GetElement,
+    GetTree,
+    GetDependencies,
     Rebuild,
     Cultivate,
     GetRun,
@@ -230,6 +241,11 @@ const INVOCATIONS: &[InvocationDefinition] = &[
     invocation(ASSISTANT_FIND_ELEMENTS_EXPORT_ID, Invocation::FindElements),
     invocation(GET_ELEMENT_EXPORT_ID, Invocation::GetElement),
     invocation(ASSISTANT_GET_ELEMENT_EXPORT_ID, Invocation::GetElement),
+    invocation(ASSISTANT_GET_TREE_EXPORT_ID, Invocation::GetTree),
+    invocation(
+        ASSISTANT_GET_DEPENDENCIES_EXPORT_ID,
+        Invocation::GetDependencies,
+    ),
     invocation(REBUILD_EXPORT_ID, Invocation::Rebuild),
     invocation(RUN_CULTIVATION_EXPORT_ID, Invocation::Cultivate),
     invocation(GET_CULTIVATION_RUN_EXPORT_ID, Invocation::GetRun),
@@ -645,6 +661,8 @@ fn invoke_artifact(
         Invocation::Search => crate::search(input, context, search_vectors),
         Invocation::FindElements => crate::semantic::search_elements(context, input),
         Invocation::GetElement => crate::get_element(input, context),
+        Invocation::GetTree => crate::semantic::get_tree(context, input),
+        Invocation::GetDependencies => crate::semantic::get_dependencies(context, input),
         Invocation::Rebuild => crate::rebuild_vectors(input, context, search_vectors),
         other => invoke_cultivation(other, capability_id, input, context, projection_cache),
     }

@@ -263,6 +263,8 @@ fn read_export(export: &str) -> bool {
             | "knowledge.list_dependents"
             | "knowledge.find_elements"
             | "knowledge.get_element"
+            | "knowledge.get_tree"
+            | "knowledge.get_dependencies"
             | "list_knowledge"
             | "list_knowledge_dependents"
             | "find_semantic_elements"

@@ -91,6 +91,18 @@ pub(super) fn input_schema(id: &str) -> Value {
                 "limit": nullable(json!({"type": "integer", "minimum": 0, "maximum": 1000}))}),
         ),
         GET_ELEMENT_EXPORT_ID | ASSISTANT_GET_ELEMENT_EXPORT_ID => id_input("semantic_element_id"),
+        ASSISTANT_GET_TREE_EXPORT_ID => closed_object(
+            &[],
+            json!({"project_root": nullable(string()), "semantic_element_id": nullable(string()),
+                "max_depth": nullable(integer()), "include_inactive": nullable(boolean())}),
+        ),
+        ASSISTANT_GET_DEPENDENCIES_EXPORT_ID => closed_object(
+            &["semantic_element_id"],
+            json!({"semantic_element_id": string(),
+                "direction": nullable(json!({"type": "string", "enum": ["dependencies", "dependents", "both"]})),
+                "max_depth": nullable(integer()), "include_descendants": nullable(boolean()),
+                "include_inactive": nullable(boolean())}),
+        ),
         REBUILD_EXPORT_ID => closed_object(&[], json!({"project_root": nullable(string())})),
         RUN_CULTIVATION_EXPORT_ID => closed_object(
             &["mode", "project_root"],
@@ -183,6 +195,35 @@ pub(super) fn output_schema(id: &str) -> Value {
         GET_ELEMENT_EXPORT_ID | ASSISTANT_GET_ELEMENT_EXPORT_ID => {
             closed_object(&["element"], json!({"element": element_schema()}))
         }
+        ASSISTANT_GET_TREE_EXPORT_ID => closed_object(
+            &[
+                "project_root",
+                "semantic_element_id",
+                "total_nodes",
+                "max_depth",
+                "roots",
+                "commit_version",
+                "published_at",
+            ],
+            json!({"project_root": string(), "semantic_element_id": nullable(string()),
+                "total_nodes": integer(), "max_depth": integer(), "roots": array(json!({"type": "object"})),
+                "commit_version": integer(), "published_at": string()}),
+        ),
+        ASSISTANT_GET_DEPENDENCIES_EXPORT_ID => closed_object(
+            &[
+                "project_root",
+                "semantic_element_id",
+                "direction",
+                "total_nodes",
+                "max_depth",
+                "root",
+                "commit_version",
+                "published_at",
+            ],
+            json!({"project_root": string(), "semantic_element_id": string(), "direction": string(),
+                "total_nodes": integer(), "max_depth": integer(), "root": {"type": "object"},
+                "commit_version": integer(), "published_at": string()}),
+        ),
         REBUILD_EXPORT_ID => closed_object(&["job"], json!({"job": {"type": "object"}})),
         RUN_CULTIVATION_EXPORT_ID | GET_CULTIVATION_RUN_EXPORT_ID => {
             closed_object(&["run"], json!({"run": cultivation_run_schema()}))

@@ -6067,6 +6067,230 @@
       "execution": "foreground"
     },
     {
+      "id": "knowledge.get_tree",
+      "name": "Assistant semantic children",
+      "description": "List indexed children of a project, folder or element through compiled Semantic. Supply project_root for the project tree or a semantic_element_id discovered with knowledge.find_elements for a folder/element; paths are not IDs. Set max_depth to 1 for direct children or higher for descendants. Retain returned IDs for further reads. Indexed structure may lag current source; include_inactive defaults to false.",
+      "kind": "scoped_mcp_tool",
+      "scope": "assistant_session",
+      "input_schema": {
+        "type": "object",
+        "required": [],
+        "properties": {
+          "project_root": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "semantic_element_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "max_depth": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "include_inactive": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "mcp_owner_id": {
+            "type": "string"
+          },
+          "plugin_id": {
+            "type": "string"
+          },
+          "session_id": {
+            "type": "string"
+          }
+        },
+        "additionalProperties": false
+      },
+      "output_schema": {
+        "type": "object",
+        "required": [
+          "project_root",
+          "semantic_element_id",
+          "total_nodes",
+          "max_depth",
+          "roots",
+          "commit_version",
+          "published_at"
+        ],
+        "properties": {
+          "project_root": {
+            "type": "string"
+          },
+          "semantic_element_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "total_nodes": {
+            "type": "integer"
+          },
+          "max_depth": {
+            "type": "integer"
+          },
+          "commit_version": {
+            "type": "integer"
+          },
+          "published_at": {
+            "type": "string"
+          },
+          "roots": {
+            "type": "array",
+            "items": {
+              "type": "object"
+            }
+          }
+        },
+        "additionalProperties": false
+      },
+      "execution": "foreground"
+    },
+    {
+      "id": "knowledge.get_dependencies",
+      "name": "Assistant semantic dependencies",
+      "description": "Inspect what an indexed element uses or what uses it through compiled Semantic. Use a semantic_element_id discovered with knowledge.find_elements in the current project. Set direction to dependencies (what it uses), dependents (what uses it), or both. max_depth limits traversal; include_descendants defaults to true for folder/module impact. Verify returned project_root and inspect cycle/missing branches before assuming complete resolution.",
+      "kind": "scoped_mcp_tool",
+      "scope": "assistant_session",
+      "input_schema": {
+        "type": "object",
+        "required": [
+          "semantic_element_id"
+        ],
+        "properties": {
+          "semantic_element_id": {
+            "type": "string"
+          },
+          "direction": {
+            "anyOf": [
+              {
+                "type": "string",
+                "enum": [
+                  "dependencies",
+                  "dependents",
+                  "both"
+                ]
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "max_depth": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "include_descendants": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "include_inactive": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "mcp_owner_id": {
+            "type": "string"
+          },
+          "plugin_id": {
+            "type": "string"
+          },
+          "session_id": {
+            "type": "string"
+          }
+        },
+        "additionalProperties": false
+      },
+      "output_schema": {
+        "type": "object",
+        "required": [
+          "project_root",
+          "semantic_element_id",
+          "direction",
+          "total_nodes",
+          "max_depth",
+          "root",
+          "commit_version",
+          "published_at"
+        ],
+        "properties": {
+          "project_root": {
+            "type": "string"
+          },
+          "semantic_element_id": {
+            "type": "string"
+          },
+          "total_nodes": {
+            "type": "integer"
+          },
+          "max_depth": {
+            "type": "integer"
+          },
+          "commit_version": {
+            "type": "integer"
+          },
+          "published_at": {
+            "type": "string"
+          },
+          "direction": {
+            "type": "string"
+          },
+          "root": {
+            "type": "object"
+          }
+        },
+        "additionalProperties": false
+      },
+      "execution": "foreground"
+    },
+    {
       "id": "get_document_hook",
       "name": "Read memory document hook",
       "description": "Read the maintenance hook of a context or report in your memory space. Assistant sessions use document.get_hook and document.configure_hook. project_root is that space's root from resolve_document_space (MCP: purpose current_project; Assistant: self), not a source project's path; source-project reports use the Hooks tab or Agents automation watches (configure_automation_watch). Returns hook (null when none) with revision (pass it as expected_hook_revision to configure_document_hook), enabled, status (pending, ready, disabled, blocked), settings and watch, plus the document, whose revision and semantic_element_id enabling needs. Ownership comes from the host.",

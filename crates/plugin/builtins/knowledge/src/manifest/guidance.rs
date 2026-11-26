@@ -32,6 +32,14 @@ const EXPORT_GUIDANCE: &[(&str, &str)] = &[
     ("get_semantic_element", ELEMENT_GUIDANCE),
     ("knowledge.get_element", ELEMENT_GUIDANCE),
     (
+        "knowledge.get_tree",
+        "List indexed children of a project, folder or element through compiled Semantic. Supply project_root for the project tree or a semantic_element_id discovered with knowledge.find_elements for a folder/element; paths are not IDs. Set max_depth to 1 for direct children or higher for descendants. Retain returned IDs for further reads. Indexed structure may lag current source; include_inactive defaults to false.",
+    ),
+    (
+        "knowledge.get_dependencies",
+        "Inspect what an indexed element uses or what uses it through compiled Semantic. Use a semantic_element_id discovered with knowledge.find_elements in the current project. Set direction to dependencies (what it uses), dependents (what uses it), or both. max_depth limits traversal; include_descendants defaults to true for folder/module impact. Verify returned project_root and inspect cycle/missing branches before assuming complete resolution.",
+    ),
+    (
         "list_knowledge",
         "List full artifacts with explicit current project_root and optional semantic_element_ids/type/tags/limit. Only active records are returned by default; include_inactive: true adds resolved, superseded, archived and expired ones. Review nearby requirements and specifications before creating duplicates; a result limit can omit records. `outdated` marks a note whose anchor code was rewritten (`distance` = changed fingerprint bits, above 8 of 64) or removed since the note was last written: check it against the current code, then update it, or confirm it unchanged with update_knowledge carrying only artifact_id and expected_revision.",
     ),

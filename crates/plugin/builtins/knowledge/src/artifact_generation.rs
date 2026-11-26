@@ -113,6 +113,7 @@ pub(crate) fn submit_missing(
     priority: SubmitPriority,
     context: &mut PluginContext<'_>,
 ) -> Result<ArtifactSubmission, PluginError> {
+    record_ungeneratable(elements, context)?;
     if !elements
         .iter()
         .any(|element| needs_generation(element, artifacts))
@@ -167,6 +168,41 @@ pub(crate) fn submit_missing(
         submitted,
         provider_unavailable: false,
     })
+}
+
+fn record_ungeneratable(
+    elements: &[SemanticElement],
+    context: &mut PluginContext<'_>,
+) -> Result<(), PluginError> {
+    let invalid = elements
+        .iter()
+        .filter(|element| element.lifecycle == "active" && target_input(element).is_none())
+        .collect::<Vec<_>>();
+    if invalid.is_empty() {
+        return Ok(());
+    }
+    let scope = GenerationJobScope::current(context)?;
+    for element in invalid {
+        let failure =
+            ArtifactGenerationFailure::for_element(element, &ungeneratable_source(element));
+        storage::put(context, FAILURES, &scope.key(element), &failure)?;
+    }
+    Ok(())
+}
+
+fn ungeneratable_source(element: &SemanticElement) -> PluginError {
+    PluginError::new(
+        "invalid_generation_target",
+        format!(
+            "generation target `{}` at `{}` has lines {:?}..{:?} and fingerprint {:?}; expected non-binary indexed source text with a positive line range and non-empty fingerprint",
+            element.semantic_element_id,
+            element.path,
+            element.start_line,
+            element.end_line,
+            element.content_fingerprint
+        ),
+        false,
+    )
 }
 
 /// Consumes finished jobs. `project_root` limits the sweep to one project so a
@@ -248,7 +284,10 @@ pub(crate) fn missing_element_ids(
 ) -> Vec<String> {
     elements
         .iter()
-        .filter(|element| needs_generation(element, artifacts))
+        .filter(|element| {
+            element.lifecycle == "active"
+                && (target_input(element).is_none() || needs_generation(element, artifacts))
+        })
         .map(|element| element.semantic_element_id.clone())
         .collect()
 }
@@ -579,7 +618,7 @@ fn matching_element_ids(
 fn failure_matches(failure: &ArtifactGenerationFailure, element: &SemanticElement) -> bool {
     failure.project_root == element.project_root
         && failure.semantic_element_id == element.semantic_element_id
-        && Some(failure.content_fingerprint.as_str()) == element.content_fingerprint.as_deref()
+        && failure.content_fingerprint == element.content_fingerprint.as_deref().unwrap_or_default()
 }
 
 fn failure_matches_elements(

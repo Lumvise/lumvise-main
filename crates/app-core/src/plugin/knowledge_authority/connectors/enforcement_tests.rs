@@ -110,6 +110,8 @@ fn read_aliases_do_not_request_write_access_and_scoped_write_aliases_use_the_sam
     for export in [
         "knowledge.get",
         "knowledge.search",
+        "knowledge.get_tree",
+        "knowledge.get_dependencies",
         "document.get",
         "get_artifact_write_receipt",
     ] {

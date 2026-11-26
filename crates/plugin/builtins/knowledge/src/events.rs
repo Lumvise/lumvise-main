@@ -58,7 +58,11 @@ pub(crate) fn storage_change(
             event,
         ));
     }
-    storage::put_rows(context, storage::LIVE_EVENTS, &rows)?;
+    // The host accepts at most 500 rows per storage.plugin mutation.
+    const LIVE_EVENT_MUTATION_CHUNK_SIZE: usize = 500;
+    for chunk in rows.chunks(LIVE_EVENT_MUTATION_CHUNK_SIZE) {
+        storage::put_rows(context, storage::LIVE_EVENTS, chunk)?;
+    }
     storage::trim_rows_by_key(context, storage::LIVE_EVENTS, RETAINED_LIVE_EVENTS)?;
     Ok(json!({"acknowledged": true, "events": rows.len()}))
 }
