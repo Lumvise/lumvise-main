@@ -370,7 +370,7 @@ impl DbCore {
         semantic_recovery_status(&conn)
     }
 
-    /// Performs database maintenance: checkpoints and recompacts the graph file to reclaim freed space.
+    /// Checkpoints committed graph state into the graph file; does not pack the file.
     /// Safe to call concurrently with reads; blocks active writers briefly.
     ///
     /// # Example
@@ -426,9 +426,13 @@ fn open_graph_database(path: &Path) -> Result<GrafeoDB> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
+    let _startup_lock = super::grafeo::compaction::lock_graph_startup(path)?;
     let graph = timed_startup_phase("graph_open_and_replay", || {
         GrafeoDB::with_config(graph_config(path))
             .map_err(|error| crate::DbError::Grafeo(error.to_string()))
+    })?;
+    let graph = timed_startup_phase("graph_compaction", || {
+        super::grafeo::compaction::compact_graph_on_startup(graph, &graph_config(path))
     })?;
     timed_startup_phase("semantic_indexes", || configure_semantic_indexes(&graph))?;
     Ok(graph)

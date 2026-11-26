@@ -5,6 +5,7 @@ mod blob_refs;
 pub(crate) mod change_hooks;
 mod committed_columns;
 pub(crate) mod committed_writes;
+pub(super) mod compaction;
 mod element_lookup;
 mod element_vectors;
 #[cfg(test)]
