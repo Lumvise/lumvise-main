@@ -279,9 +279,16 @@ impl PluginHostServices {
                 .frontend
                 .lock()
                 .map_err(|_| failed(TEXT_TO_SPEECH, "frontend mutex poisoned"))?;
-            frontend
-                .cancel_voice_playback(playback_id)
-                .map_err(|error| failed(TEXT_TO_SPEECH, &error.to_string()))?;
+            if frontend
+                .voice_playback_status()
+                .active_playback_id
+                .as_deref()
+                == Some(playback_id)
+            {
+                frontend
+                    .cancel_voice_playback(playback_id)
+                    .map_err(|error| failed(TEXT_TO_SPEECH, &error.to_string()))?;
+            }
         }
         Ok(json!({"playback_id": playback_id, "accepted": true, "cancelled": true}))
     }

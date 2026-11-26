@@ -138,6 +138,61 @@ fn workspace_segments_and_cancellation_leave_floating_playback_intact() {
 }
 
 #[test]
+fn cancelling_completed_workspace_playback_is_benign() {
+    let services = services();
+    services.install_speech_synthesizer(Arc::new(StreamingSynthesizer));
+    speak(
+        &services,
+        "workspace:voice",
+        "completed-turn",
+        "Finished response",
+    );
+    assert!(
+        services
+            .report_voice_playback_status("completed-turn", VoicePlaybackStatus::Completed)
+            .unwrap()
+            .is_some()
+    );
+    let cancelled = services
+        .invoke(
+            "builtin.assistant",
+            TEXT_TO_SPEECH,
+            json!({
+                "session_id": "workspace:voice", "playback_id": "completed-turn", "cancel": true
+            }),
+        )
+        .expect("completed workspace cancellation is a no-op");
+    assert_eq!(cancelled["accepted"], true);
+}
+
+#[test]
+fn cancelling_unknown_playback_leaves_the_active_turn_intact() {
+    let services = services();
+    services.install_speech_synthesizer(Arc::new(StreamingSynthesizer));
+    speak(&services, "floating", "active-turn", "Current response");
+    let cancelled = services
+        .invoke(
+            "builtin.assistant",
+            TEXT_TO_SPEECH,
+            json!({
+                "session_id": "workspace:voice", "playback_id": "never-seen", "cancel": true
+            }),
+        )
+        .expect("unknown playback cancellation is a no-op");
+    assert_eq!(cancelled["accepted"], true);
+    assert_eq!(
+        services
+            .frontend
+            .lock()
+            .unwrap()
+            .voice_playback_status()
+            .active_playback_id
+            .as_deref(),
+        Some("active-turn")
+    );
+}
+
+#[test]
 fn four_held_workspace_llm_requests_leave_an_independent_floating_slot() {
     let (entered, entries) = mpsc::channel();
     let (release, held) = mpsc::channel();
