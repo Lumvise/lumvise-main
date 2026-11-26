@@ -72,6 +72,8 @@ mod semantic_seed;
 #[path = "knowledge_protocol/structure_seed.rs"]
 mod structure_seed;
 mod support;
+#[path = "knowledge_protocol/user_regressions.rs"]
+mod user_regressions;
 
 use support::{ControlledTestInvoke, fast_runtime_config, make_tree_writable};
 

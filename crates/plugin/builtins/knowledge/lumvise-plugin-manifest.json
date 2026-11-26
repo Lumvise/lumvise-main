@@ -3080,7 +3080,7 @@
     {
       "id": "search_knowledge",
       "name": "Search Knowledge",
-      "description": "Search readable project knowledge with explicit current project_root and optional narrow semantic_element_id/type filters before creating or changing a record. Only active records are returned by default; include_inactive: true adds resolved, superseded, archived and expired ones. Results contain IDs/titles/scores/status, not full content: follow with get_knowledge to restore requirements or specifications. Search reports and context through search_documents. Inspect vector/lexical mode; no result is not proof that related knowledge never existed. `outdated` marks a note whose anchor code was rewritten (`distance` = changed fingerprint bits, above 8 of 64) or removed since the note was last written: check it against the current code, then update it, or confirm it unchanged with update_knowledge carrying only artifact_id and expected_revision.",
+      "description": "Search readable project knowledge with explicit current project_root and optional narrow semantic_element_id/type filters before creating or changing a record. Unfiltered searches include report/context documents through the document search path; element/type filters select artifacts only. Only active records are returned by default; include_inactive: true adds resolved, superseded, archived and expired ones. Results are merged by relevance score with a 0.60 cutoff. Hits carry kind artifact or document and IDs/titles/scores/status, not full content: follow artifact_id with get_knowledge, or document_id and project_root with get_document. Inspect vector/lexical/mixed mode; no result is not proof that related knowledge never existed. `outdated` marks a note whose anchor code was rewritten (`distance` = changed fingerprint bits, above 8 of 64) or removed since the note was last written: check it against the current code, then update it, or confirm it unchanged with update_knowledge carrying only artifact_id and expected_revision.",
       "kind": "mcp_tool",
       "input_schema": {
         "type": "object",
@@ -3162,74 +3162,128 @@
             "type": "string",
             "enum": [
               "vector",
-              "lexical"
+              "lexical",
+              "mixed"
             ]
           },
           "results": {
             "type": "array",
             "items": {
-              "type": "object",
-              "required": [
-                "artifact_id",
-                "semantic_element_id",
-                "knowledge_type",
-                "title",
-                "status",
-                "score"
-              ],
-              "properties": {
-                "artifact_id": {
-                  "type": "string"
-                },
-                "semantic_element_id": {
-                  "type": "string"
-                },
-                "knowledge_type": {
-                  "type": "string",
-                  "enum": [
-                    "requirements",
-                    "specification",
-                    "media"
-                  ]
-                },
-                "title": {
-                  "type": "string"
-                },
-                "status": {
-                  "type": "string",
-                  "enum": [
-                    "active",
-                    "resolved",
-                    "superseded",
-                    "archived"
-                  ]
-                },
-                "score": {
-                  "type": "number"
-                },
-                "outdated": {
+              "anyOf": [
+                {
                   "type": "object",
                   "required": [
-                    "reason"
+                    "artifact_id",
+                    "semantic_element_id",
+                    "knowledge_type",
+                    "title",
+                    "status",
+                    "score"
                   ],
-                  "additionalProperties": false,
                   "properties": {
-                    "reason": {
+                    "artifact_id": {
+                      "type": "string"
+                    },
+                    "semantic_element_id": {
+                      "type": "string"
+                    },
+                    "knowledge_type": {
                       "type": "string",
                       "enum": [
-                        "rewritten",
-                        "removed"
+                        "requirements",
+                        "specification",
+                        "media"
                       ]
                     },
-                    "distance": {
-                      "type": "integer",
-                      "minimum": 0,
-                      "maximum": 64
+                    "title": {
+                      "type": "string"
+                    },
+                    "status": {
+                      "type": "string",
+                      "enum": [
+                        "active",
+                        "resolved",
+                        "superseded",
+                        "archived"
+                      ]
+                    },
+                    "score": {
+                      "type": "number"
+                    },
+                    "outdated": {
+                      "type": "object",
+                      "required": [
+                        "reason"
+                      ],
+                      "additionalProperties": false,
+                      "properties": {
+                        "reason": {
+                          "type": "string",
+                          "enum": [
+                            "rewritten",
+                            "removed"
+                          ]
+                        },
+                        "distance": {
+                          "type": "integer",
+                          "minimum": 0,
+                          "maximum": 64
+                        }
+                      }
+                    },
+                    "kind": {
+                      "const": "artifact"
                     }
-                  }
+                  },
+                  "additionalProperties": false
+                },
+                {
+                  "type": "object",
+                  "required": [
+                    "kind",
+                    "document_id",
+                    "project_root",
+                    "semantic_element_id",
+                    "document_kind",
+                    "title",
+                    "status",
+                    "score"
+                  ],
+                  "properties": {
+                    "document_id": {
+                      "type": "string"
+                    },
+                    "project_root": {
+                      "type": "string"
+                    },
+                    "semantic_element_id": {
+                      "type": "string"
+                    },
+                    "document_kind": {
+                      "type": "string"
+                    },
+                    "title": {
+                      "type": "string"
+                    },
+                    "kind": {
+                      "const": "document"
+                    },
+                    "status": {
+                      "type": "string",
+                      "enum": [
+                        "active",
+                        "resolved",
+                        "superseded",
+                        "archived"
+                      ]
+                    },
+                    "score": {
+                      "type": "number"
+                    }
+                  },
+                  "additionalProperties": false
                 }
-              },
-              "additionalProperties": false
+              ]
             }
           }
         },
@@ -3387,7 +3441,7 @@
     {
       "id": "get_semantic_element",
       "name": "Get semantic element",
-      "description": "Read an existing semantic_element_id for anchor inspection. This ID-only request has no project_root field; use an ID already discovered within the current project. The public element view omits project_root, so retain and verify the originating discovery scope.",
+      "description": "Read an existing semantic_element_id for anchor inspection. Filesystem producer IDs follow the published working revision; revision: IDs retain their exact historical body. This ID-only request has no project_root field; use an ID already discovered within the current project. The public element view omits project_root, so retain and verify the originating discovery scope.",
       "kind": "mcp_tool",
       "input_schema": {
         "type": "object",
@@ -5089,7 +5143,7 @@
     {
       "id": "knowledge.search",
       "name": "Assistant Knowledge search",
-      "description": "Search readable project knowledge with explicit current project_root and optional narrow semantic_element_id/type filters before creating or changing a record. Only active records are returned by default; include_inactive: true adds resolved, superseded, archived and expired ones. Results contain IDs/titles/scores/status, not full content: follow with get_knowledge to restore requirements or specifications. Search reports and context through search_documents. Inspect vector/lexical mode; no result is not proof that related knowledge never existed. `outdated` marks a note whose anchor code was rewritten (`distance` = changed fingerprint bits, above 8 of 64) or removed since the note was last written: check it against the current code, then update it, or confirm it unchanged with update_knowledge carrying only artifact_id and expected_revision.",
+      "description": "Search readable project knowledge with explicit current project_root and optional narrow semantic_element_id/type filters before creating or changing a record. Unfiltered searches include report/context documents through the document search path; element/type filters select artifacts only. Only active records are returned by default; include_inactive: true adds resolved, superseded, archived and expired ones. Results are merged by relevance score with a 0.60 cutoff. Hits carry kind artifact or document and IDs/titles/scores/status, not full content: follow artifact_id with get_knowledge, or document_id and project_root with get_document. Inspect vector/lexical/mixed mode; no result is not proof that related knowledge never existed. `outdated` marks a note whose anchor code was rewritten (`distance` = changed fingerprint bits, above 8 of 64) or removed since the note was last written: check it against the current code, then update it, or confirm it unchanged with update_knowledge carrying only artifact_id and expected_revision.",
       "kind": "scoped_mcp_tool",
       "scope": "assistant_session",
       "input_schema": {
@@ -5181,74 +5235,128 @@
             "type": "string",
             "enum": [
               "vector",
-              "lexical"
+              "lexical",
+              "mixed"
             ]
           },
           "results": {
             "type": "array",
             "items": {
-              "type": "object",
-              "required": [
-                "artifact_id",
-                "semantic_element_id",
-                "knowledge_type",
-                "title",
-                "status",
-                "score"
-              ],
-              "properties": {
-                "artifact_id": {
-                  "type": "string"
-                },
-                "semantic_element_id": {
-                  "type": "string"
-                },
-                "knowledge_type": {
-                  "type": "string",
-                  "enum": [
-                    "requirements",
-                    "specification",
-                    "media"
-                  ]
-                },
-                "title": {
-                  "type": "string"
-                },
-                "status": {
-                  "type": "string",
-                  "enum": [
-                    "active",
-                    "resolved",
-                    "superseded",
-                    "archived"
-                  ]
-                },
-                "score": {
-                  "type": "number"
-                },
-                "outdated": {
+              "anyOf": [
+                {
                   "type": "object",
                   "required": [
-                    "reason"
+                    "artifact_id",
+                    "semantic_element_id",
+                    "knowledge_type",
+                    "title",
+                    "status",
+                    "score"
                   ],
-                  "additionalProperties": false,
                   "properties": {
-                    "reason": {
+                    "artifact_id": {
+                      "type": "string"
+                    },
+                    "semantic_element_id": {
+                      "type": "string"
+                    },
+                    "knowledge_type": {
                       "type": "string",
                       "enum": [
-                        "rewritten",
-                        "removed"
+                        "requirements",
+                        "specification",
+                        "media"
                       ]
                     },
-                    "distance": {
-                      "type": "integer",
-                      "minimum": 0,
-                      "maximum": 64
+                    "title": {
+                      "type": "string"
+                    },
+                    "status": {
+                      "type": "string",
+                      "enum": [
+                        "active",
+                        "resolved",
+                        "superseded",
+                        "archived"
+                      ]
+                    },
+                    "score": {
+                      "type": "number"
+                    },
+                    "outdated": {
+                      "type": "object",
+                      "required": [
+                        "reason"
+                      ],
+                      "additionalProperties": false,
+                      "properties": {
+                        "reason": {
+                          "type": "string",
+                          "enum": [
+                            "rewritten",
+                            "removed"
+                          ]
+                        },
+                        "distance": {
+                          "type": "integer",
+                          "minimum": 0,
+                          "maximum": 64
+                        }
+                      }
+                    },
+                    "kind": {
+                      "const": "artifact"
                     }
-                  }
+                  },
+                  "additionalProperties": false
+                },
+                {
+                  "type": "object",
+                  "required": [
+                    "kind",
+                    "document_id",
+                    "project_root",
+                    "semantic_element_id",
+                    "document_kind",
+                    "title",
+                    "status",
+                    "score"
+                  ],
+                  "properties": {
+                    "document_id": {
+                      "type": "string"
+                    },
+                    "project_root": {
+                      "type": "string"
+                    },
+                    "semantic_element_id": {
+                      "type": "string"
+                    },
+                    "document_kind": {
+                      "type": "string"
+                    },
+                    "title": {
+                      "type": "string"
+                    },
+                    "kind": {
+                      "const": "document"
+                    },
+                    "status": {
+                      "type": "string",
+                      "enum": [
+                        "active",
+                        "resolved",
+                        "superseded",
+                        "archived"
+                      ]
+                    },
+                    "score": {
+                      "type": "number"
+                    }
+                  },
+                  "additionalProperties": false
                 }
-              },
-              "additionalProperties": false
+              ]
             }
           }
         },
@@ -5961,7 +6069,7 @@
     {
       "id": "knowledge.get_element",
       "name": "Assistant semantic element read",
-      "description": "Read an existing semantic_element_id for anchor inspection. This ID-only request has no project_root field; use an ID already discovered within the current project. The public element view omits project_root, so retain and verify the originating discovery scope.",
+      "description": "Read an existing semantic_element_id for anchor inspection. Filesystem producer IDs follow the published working revision; revision: IDs retain their exact historical body. This ID-only request has no project_root field; use an ID already discovered within the current project. The public element view omits project_root, so retain and verify the originating discovery scope.",
       "kind": "scoped_mcp_tool",
       "scope": "assistant_session",
       "input_schema": {

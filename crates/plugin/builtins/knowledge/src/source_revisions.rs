@@ -7,6 +7,64 @@ use lumvise_semantic_revisions::SemanticRevisionRemap;
 use serde_json::json;
 use std::collections::{BTreeMap, BTreeSet};
 
+const MAX_READ_VIEW_RETRIES: usize = 3;
+
+/// Recaptures only interrupted read views; callers must keep writes outside this scope.
+/// Example: `read_view(context, |context| load_snapshot_and_families(context))`.
+pub(crate) fn read_view<T>(
+    context: &mut PluginContext<'_>,
+    mut read: impl FnMut(&mut PluginContext<'_>) -> Result<T, PluginError>,
+) -> Result<T, PluginError> {
+    let mut remaining = MAX_READ_VIEW_RETRIES;
+    loop {
+        let mut error = match read(context) {
+            Ok(value) => return Ok(value),
+            Err(error) => error,
+        };
+        if !stale_read_view(&error) {
+            return Err(error);
+        }
+        if remaining == 0 {
+            error.retryable = true;
+            return Err(error);
+        }
+        remaining -= 1;
+    }
+}
+
+fn stale_read_view(error: &PluginError) -> bool {
+    error.code == "host_capability_execution_failed"
+        && error
+            .message
+            .starts_with("storage.semantic operation failed: invalid value ")
+        && error
+            .message
+            .contains("; expected the captured read commit Some(")
+        && error
+            .message
+            .ends_with("); reload the read view without changing a write base")
+}
+
+/// Filesystem producer IDs follow the working family; exact revisions keep their historical body.
+/// Example: `read_element(context, "filesystem:repo:src/lib.rs:function:run:")` reads current lines.
+pub(crate) fn read_element(
+    context: &mut PluginContext<'_>,
+    id: &str,
+) -> Result<serde_json::Value, PluginError> {
+    let element = crate::storage::required_semantic_element(context, id)?;
+    if !id.starts_with("filesystem:") {
+        return Ok(element);
+    }
+    let root = crate::required_input(&element, "project_root")?;
+    let sources = SelectedSources::load(context, &root, BTreeSet::from([id.to_owned()]), None)?;
+    let selected = sources.resolve(id).ok_or_else(|| PluginError::new(
+        "semantic_element_not_found",
+        format!("semantic element `{id}` has no selected revision in `{root}`; expected a published working source"),
+        false,
+    ))?;
+    crate::storage::required_semantic_element(context, selected)
+}
+
 #[derive(Default)]
 pub(crate) struct SelectedSources {
     requested: BTreeSet<String>,

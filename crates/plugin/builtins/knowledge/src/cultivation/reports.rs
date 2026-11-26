@@ -557,21 +557,12 @@ fn refresh_selected_report(
     existing: Option<KnowledgeDocument>,
     context: &mut PluginContext<'_>,
 ) -> Result<(), PluginError> {
-    let selected = crate::source_revisions::SelectedSources::load(
-        context,
-        root,
-        BTreeSet::from([target_id.to_owned()]),
-        None,
-    )?;
-    let current_target = selected.resolve(target_id);
-    let subgraph = match current_target {
-        Some(current) => storage::selective_subgraph(context, root, current)?,
-        None => None,
-    };
+    let (subgraph, known, sources) = crate::source_revisions::read_view(context, |context| {
+        report_read_view(root, target_id, context)
+    })?;
     let target = subgraph.as_ref().and_then(|graph| {
         graph.elements.iter().find(|element| {
-            Some(element.semantic_element_id.as_str()) == current_target
-                && element.lifecycle == "active"
+            element.semantic_element_id == graph.root_element_id && element.lifecycle == "active"
         })
     });
     let Some(target) = target.cloned() else {
@@ -592,13 +583,6 @@ fn refresh_selected_report(
         return remember_intent(root, target_id, &result, context);
     };
     let subgraph = subgraph.expect("active source subgraph");
-    let known = documents::known_source_documents(context, root)?;
-    let sources = crate::source_revisions::SelectedSources::load(
-        context,
-        root,
-        crate::source_revisions::document_source_ids(&known),
-        Some(subgraph.commit_version),
-    )?;
     let source_documents = source_documents_for_scope(&known, &subgraph.elements, &sources);
     let documents = scoped_documents(&source_documents, &subgraph.elements);
     let fingerprint =
@@ -628,4 +612,36 @@ fn refresh_selected_report(
     };
     let result = publish_report(&scoped, false, context)?;
     remember_intent(root, target_id, &result, context)
+}
+
+fn report_read_view(
+    root: &str,
+    target_id: &str,
+    context: &mut PluginContext<'_>,
+) -> Result<
+    (
+        Option<semantic_context::SelectiveSubgraph>,
+        Vec<KnowledgeDocument>,
+        crate::source_revisions::SelectedSources,
+    ),
+    PluginError,
+> {
+    let selected = crate::source_revisions::SelectedSources::load(
+        context,
+        root,
+        BTreeSet::from([target_id.to_owned()]),
+        None,
+    )?;
+    let subgraph = match selected.resolve(target_id) {
+        Some(current) => storage::selective_subgraph(context, root, current)?,
+        None => None,
+    };
+    let known = documents::known_source_documents(context, root)?;
+    let sources = crate::source_revisions::SelectedSources::load(
+        context,
+        root,
+        crate::source_revisions::document_source_ids(&known),
+        subgraph.as_ref().map(|graph| graph.commit_version),
+    )?;
+    Ok((subgraph, known, sources))
 }

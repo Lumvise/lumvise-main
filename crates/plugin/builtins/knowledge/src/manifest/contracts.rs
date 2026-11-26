@@ -332,12 +332,17 @@ pub(crate) fn element_schema() -> Value {
 fn search_output_schema() -> Value {
     closed_object(
         &["mode", "results"],
-        json!({"mode": {"type": "string", "enum": ["vector", "lexical"]},
-            "results": array(closed_object(
+        json!({"mode": {"type": "string", "enum": ["vector", "lexical", "mixed"]},
+            "results": array(json!({"anyOf":[closed_object(
                 &["artifact_id", "semantic_element_id", "knowledge_type", "title", "status", "score"],
                 json!({"artifact_id": string(), "semantic_element_id": string(),
                     "knowledge_type": knowledge_kind(), "title": string(),
-                    "status": knowledge_status(), "score": number(), "outdated": outdated_signal()}))) }),
+                    "status": knowledge_status(), "score": number(), "outdated": outdated_signal(),
+                    "kind":{"const":"artifact"}})),
+                closed_object(&["kind", "document_id", "project_root", "semantic_element_id", "document_kind", "title", "status", "score"],
+                    json!({"kind":{"const":"document"}, "document_id":string(), "project_root":string(),
+                        "semantic_element_id":string(), "document_kind":string(), "title":string(),
+                        "status":knowledge_status(), "score":number()}))]})) }),
     )
 }
 

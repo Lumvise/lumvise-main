@@ -192,6 +192,13 @@ fn scoped_c4_context(
     request: &C4Request,
     context: &mut PluginContext<'_>,
 ) -> Result<ScopedC4Context, PluginError> {
+    crate::source_revisions::read_view(context, |context| load_scoped_c4_context(request, context))
+}
+
+fn load_scoped_c4_context(
+    request: &C4Request,
+    context: &mut PluginContext<'_>,
+) -> Result<ScopedC4Context, PluginError> {
     let snapshot = semantic_context::load_document_snapshot(context, &request.project_root)?;
     let semantic = snapshot.semantic;
     let mut source_ids = crate::source_revisions::document_source_ids(&snapshot.known_documents);

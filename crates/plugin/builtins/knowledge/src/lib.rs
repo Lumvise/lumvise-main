@@ -204,7 +204,7 @@ fn search(
 
 fn get_element(input: Value, context: &mut PluginContext<'_>) -> Result<Value, PluginError> {
     let element_id = required_input(&input, "semantic_element_id")?;
-    let element = storage::required_semantic_element(context, &element_id)?;
+    let element = source_revisions::read_element(context, &element_id)?;
     Ok(json!({"element": storage::public_semantic_element(&element)}))
 }
 

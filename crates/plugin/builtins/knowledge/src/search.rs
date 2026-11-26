@@ -10,6 +10,15 @@ const EMBED_BATCH_SIZE: usize = 64;
 // Match neural.embed's input contract without dropping long artifact content.
 const EMBED_TEXT_BYTES: usize = 32 * 1024;
 const EMBED_REQUEST_BYTES: usize = 256 * 1024;
+// Related fixture hits score 0.60–0.80; the reported unrelated requirements score 0.53.
+const MIN_SEARCH_RELEVANCE_SCORE: f32 = 0.60;
+
+#[derive(Deserialize)]
+struct DocumentSearchResults {
+    mode: String,
+    documents: Vec<lumvise_contracts::KnowledgeDocument>,
+    scores: BTreeMap<String, f32>,
+}
 
 #[derive(Clone, Deserialize, Serialize)]
 struct KnowledgeTextVector {
@@ -138,31 +147,44 @@ pub(crate) fn search(
         .collect::<Vec<_>>();
     let (mode, mut results) = vector_results(request, &artifacts, context, vectors)
         .unwrap_or_else(|| ("lexical", lexical_results(request, &artifacts)));
-    // Literal title/tag/content matches must remain discoverable even when
-    // an embedding model ranks unrelated records above them.
-    let literal_scores = artifacts
-        .iter()
-        .map(|item| {
-            (
-                item.artifact_id.as_str(),
-                lexical_score(item, &request.query).unwrap_or_default(),
-            )
-        })
-        .collect::<BTreeMap<_, _>>();
-    results.sort_by(|left, right| {
-        let score = |item: &Value| {
-            literal_scores
-                .get(item["artifact_id"].as_str().unwrap_or_default())
-                .copied()
-                .unwrap_or_default()
-        };
-        score(right)
-            .total_cmp(&score(left))
-            .then_with(|| result_order(left, right))
+    let document_mode = append_documents(request, context, vectors, &mut results)?;
+    results.retain(|hit| {
+        hit["score"].as_f64().unwrap_or_default() >= f64::from(MIN_SEARCH_RELEVANCE_SCORE)
     });
+    results.sort_by(|left, right| result_order(left, right, &request.query));
     results.truncate(request.limit.unwrap_or(20));
     mark_results(context, &artifacts, &mut results);
+    let mode = document_mode
+        .filter(|document_mode| document_mode != mode)
+        .map_or(mode, |_| "mixed");
     Ok(json!({"mode": mode, "results": results}))
+}
+
+fn append_documents(
+    request: &SearchRequest,
+    context: &mut PluginContext<'_>,
+    vectors: &KnowledgeSearchVectors,
+    results: &mut Vec<Value>,
+) -> Result<Option<String>, PluginError> {
+    if request.semantic_element_id.is_some() || request.knowledge_type.is_some() {
+        return Ok(None);
+    }
+    let output = crate::documents::invoke(
+        "search_documents",
+        json!({
+            "query":request.query, "project_root":request.project_root, "include_inactive":request.include_inactive.unwrap_or(false)
+        }),
+        context,
+        vectors,
+    )?;
+    let documents: DocumentSearchResults = crate::parse(output, "ranked Knowledge documents")?;
+    results.extend(documents.documents.iter().map(|document| json!({
+        "kind":"document", "document_id":document.document_id, "project_root":document.project_root,
+        "semantic_element_id":document.semantic_element_id, "document_kind":document.document_kind,
+        "title":document.title, "status":document.lifecycle.status,
+        "score":documents.scores.get(&document.document_id).copied().unwrap_or_default()
+    })));
+    Ok(Some(documents.mode))
 }
 
 /// Marks only the returned hits, so anchor lookups scale with the result limit, not the candidates.
@@ -220,12 +242,17 @@ fn vector_results(
         .map(|artifact| (artifact.artifact_id.clone(), searchable_text(artifact)))
         .collect::<Vec<_>>();
     let scores = vectors.rank_texts(&request.query, &texts, context)?;
+    // Literal title/tag/content matches must remain discoverable even when
+    // an embedding model ranks unrelated records above them.
     let results = artifacts
         .iter()
         .filter_map(|artifact| {
-            scores
-                .get(&artifact.artifact_id)
-                .map(|score| result(artifact, *score))
+            scores.get(&artifact.artifact_id).map(|score| {
+                result(
+                    artifact,
+                    score.max(lexical_score(artifact, &request.query).unwrap_or_default()),
+                )
+            })
         })
         .collect();
     Some(("vector", results))
@@ -500,7 +527,7 @@ fn lexical_score(artifact: &KnowledgeArtifact, query: &str) -> Option<f32> {
             .iter()
             .any(|tag| tag.to_ascii_lowercase().contains(&query))
     {
-        return Some(0.5);
+        return Some(MIN_SEARCH_RELEVANCE_SCORE);
     }
     None
 }
@@ -516,6 +543,7 @@ fn searchable_text(artifact: &KnowledgeArtifact) -> String {
 
 fn result(artifact: &KnowledgeArtifact, score: f32) -> Value {
     json!({
+        "kind": "artifact",
         "artifact_id": artifact.artifact_id,
         "semantic_element_id": artifact.semantic_element_id,
         "knowledge_type": artifact.knowledge_type,
@@ -525,12 +553,25 @@ fn result(artifact: &KnowledgeArtifact, score: f32) -> Value {
     })
 }
 
-fn result_order(left: &Value, right: &Value) -> Ordering {
+fn result_order(left: &Value, right: &Value, query: &str) -> Ordering {
     let left_score = left["score"].as_f64().unwrap_or_default();
     let right_score = right["score"].as_f64().unwrap_or_default();
-    right_score.total_cmp(&left_score).then_with(|| {
-        left["artifact_id"]
+    let exact_title = |hit: &Value| {
+        hit["title"]
             .as_str()
-            .cmp(&right["artifact_id"].as_str())
-    })
+            .is_some_and(|title| title.eq_ignore_ascii_case(query.trim()))
+    };
+    right_score
+        .total_cmp(&left_score)
+        .then_with(|| exact_title(right).cmp(&exact_title(left)))
+        .then_with(|| {
+            left["artifact_id"]
+                .as_str()
+                .or(left["document_id"].as_str())
+                .cmp(
+                    &right["artifact_id"]
+                        .as_str()
+                        .or(right["document_id"].as_str()),
+                )
+        })
 }
