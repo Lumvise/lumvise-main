@@ -87,19 +87,22 @@ pub(crate) fn required_mcp_instance(conn: &Connection, instance_id: &str) -> Res
 
 /// Returns instances with a heartbeat inside the active window, newest first.
 pub(crate) fn active_mcp_instances(conn: &Connection) -> Result<Vec<McpInstance>> {
-    let cutoff = (Utc::now() - chrono::Duration::seconds(ACTIVE_WINDOW_SECONDS)).to_rfc3339();
-    let mut statement = conn.prepare_cached(&select_sql(
-        "WHERE last_heartbeat_at > ?1 ORDER BY updated_at DESC",
-    ))?;
-    let rows = statement.query_map(params![cutoff], instance_row)?;
-    rows.map(|row| row.map_err(Into::into)).collect()
+    all_mcp_instances(conn)
 }
 
 /// Returns every registered instance, newest first.
 pub(crate) fn all_mcp_instances(conn: &Connection) -> Result<Vec<McpInstance>> {
+    prune_expired_instances(conn)?;
     let mut statement = conn.prepare_cached(&select_sql("ORDER BY updated_at DESC"))?;
     let rows = statement.query_map([], instance_row)?;
     rows.map(|row| row.map_err(Into::into)).collect()
+}
+
+fn prune_expired_instances(conn: &Connection) -> Result<()> {
+    let cutoff = (Utc::now() - chrono::Duration::seconds(ACTIVE_WINDOW_SECONDS)).to_rfc3339();
+    conn.prepare_cached("DELETE FROM mcp_instances WHERE last_heartbeat_at <= ?1")?
+        .execute(params![cutoff])?;
+    Ok(())
 }
 
 /// Removes one instance registration.
@@ -134,6 +137,71 @@ fn instance_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<McpInstance> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{LocalPersistence, RelationalOperation, RelationalPersistence, RelationalResult};
+    use lumvise_resource_routing::InvocationControl;
+
+    fn execute_registry(
+        persistence: &LocalPersistence,
+        operation: RelationalOperation,
+    ) -> RelationalResult {
+        persistence
+            .execute(operation, &InvocationControl::sixty_seconds())
+            .unwrap()
+    }
+
+    fn registered_portable_instance(persistence: &LocalPersistence, id: &str) {
+        let registration = RelationalOperation::RegisterMcpInstance {
+            instance_id: id.into(),
+            project_root: "/repo".into(),
+            display_name: id.into(),
+            capabilities_json: "[]".into(),
+            control_channel_json: None,
+        };
+        execute_registry(persistence, registration);
+        let heartbeat = RelationalOperation::HeartbeatMcpInstance {
+            instance_id: id.into(),
+            project_root: "/repo".into(),
+            status: "ready".into(),
+        };
+        execute_registry(persistence, heartbeat);
+    }
+
+    fn expire_registry_fixture(persistence: &LocalPersistence) {
+        persistence.core.conn.write_conn().execute(
+            "UPDATE mcp_instances SET last_heartbeat_at = '2000-01-01T00:00:00+00:00' WHERE instance_id = 'stale'", [],
+        ).unwrap();
+    }
+
+    fn assert_fresh_registry(persistence: &LocalPersistence, active: bool) {
+        let operation = if active {
+            RelationalOperation::ActiveMcpInstances
+        } else {
+            RelationalOperation::AllMcpInstances
+        };
+        let RelationalResult::McpInstances(instances) = execute_registry(persistence, operation)
+        else {
+            panic!("expected MCP instances")
+        };
+        assert_eq!(instances.len(), 1, "active={active}: {instances:?}");
+        assert_eq!(instances[0].instance_id, "fresh");
+        assert_eq!(instances[0].status, "ready");
+        assert!(
+            required_mcp_instance(&persistence.core.conn.read_conn(), "stale").is_err(),
+            "expired row must be deleted"
+        );
+    }
+
+    #[test]
+    fn instance_listing_prunes_stale_ready_rows_and_preserves_fresh_rows() {
+        for active in [false, true] {
+            let directory = tempfile::tempdir().unwrap();
+            let persistence = LocalPersistence::open(directory.path().join("registry.db")).unwrap();
+            registered_portable_instance(&persistence, "stale");
+            registered_portable_instance(&persistence, "fresh");
+            expire_registry_fixture(&persistence);
+            assert_fresh_registry(&persistence, active);
+        }
+    }
 
     fn memory_conn() -> Connection {
         let conn = Connection::open_in_memory().unwrap();

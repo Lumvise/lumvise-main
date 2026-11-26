@@ -940,10 +940,10 @@ impl RelationalPersistence for LocalPersistence {
                 ))
             }
             RelationalOperation::ActiveMcpInstances => Ok(RelationalResult::McpInstances(
-                mcp_instances::active_mcp_instances(&self.core.conn.read_conn())?,
+                mcp_instances::active_mcp_instances(&self.core.conn.write_conn())?,
             )),
             RelationalOperation::AllMcpInstances => Ok(RelationalResult::McpInstances(
-                mcp_instances::all_mcp_instances(&self.core.conn.read_conn())?,
+                mcp_instances::all_mcp_instances(&self.core.conn.write_conn())?,
             )),
             RelationalOperation::DeregisterMcpInstance { instance_id } => {
                 mcp_instances::deregister_mcp_instance(&self.core.conn.write_conn(), &instance_id)?;
