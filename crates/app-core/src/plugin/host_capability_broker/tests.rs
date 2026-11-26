@@ -28,6 +28,59 @@ fn broker_with_local_persistence() -> AppCoreHostCapabilityBroker {
     AppCoreHostCapabilityBroker::new(semantic, relational)
 }
 
+#[test]
+fn unbound_mcp_project_tool_names_set_current_project_without_changing_denial_code() {
+    let app = app_with_default_broker();
+    app.mcp_session_membership
+        .register("unbound-client", "/repo")
+        .unwrap();
+    app.mcp_session_membership
+        .heartbeat("unbound-client", "/repo", "unavailable")
+        .unwrap();
+    let denied = project_source_denial(&app, "unbound-client", None);
+    assert_eq!(
+        denied,
+        "Host Capability `runtime.knowledge_scope` failed with `knowledge_scope_denied`: no project is bound; call set_current_project first"
+    );
+    assert!(
+        project_source_denial(&app, "unbound-client", Some(1))
+            .contains("expected live captured project")
+    );
+    assert!(
+        project_source_denial(&app, "unknown-client", None)
+            .contains("expected registered live project membership")
+    );
+    app.mcp_session_membership
+        .register("unbound-client", "/repo")
+        .unwrap();
+    assert!(
+        project_source_denial(&app, "unbound-client", None)
+            .contains("expected live captured project")
+    );
+}
+
+fn project_source_denial(app: &AppCore, connection: &str, epoch: Option<u64>) -> String {
+    let context = PluginInvocationContext::new(
+        "project-read",
+        "mcp",
+        lumvise_plugin_runtime::PluginInvocationClass::Foreground,
+        Instant::now() + Duration::from_secs(60),
+    )
+    .with_route_identity(
+        connection,
+        Some(lumvise_contracts::KNOWLEDGE_MCP_SCOPE.into()),
+    )
+    .with_scope_epoch(epoch)
+    .with_mcp_origin(lumvise_plugin_runtime::PluginMcpOrigin::unidentified(
+        connection,
+    ))
+    .enter_plugin("builtin.semantic", "search_code");
+    app.default_plugin_host_capability_broker().unwrap().invoke_controlled(
+        request("builtin.semantic", "project.source", json!({"operation":"search", "project_root":"/repo", "paths":[], "pattern":"needle"})),
+        &context,
+    ).unwrap_err().to_string()
+}
+
 struct UnexpectedImportPublisher;
 
 impl HostPluginInvoker for UnexpectedImportPublisher {

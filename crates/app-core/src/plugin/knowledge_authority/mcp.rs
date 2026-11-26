@@ -13,7 +13,7 @@ impl KnowledgeAuthority {
         let binding = self
             .mcp_membership
             .scope(connection, context.scope_epoch())
-            .map_err(|error| invalid(&json!(connection), &error))?;
+            .map_err(|error| self.mcp_scope_denial(context, connection, &error))?;
         let authority = self.identity(control)?;
         let grant = resolve_grant(semantic, &binding.project_root, &authority, control)?;
         let project = grant.project.clone();
@@ -30,6 +30,28 @@ impl KnowledgeAuthority {
             .scope(connection, context.scope_epoch())
             .map_err(|error| invalid(&json!(connection), &error))?;
         Ok(mcp_access(authority, project, grant))
+    }
+
+    fn mcp_scope_denial(
+        &self,
+        context: &PluginInvocationContext,
+        connection: &str,
+        expected: &str,
+    ) -> HostCapabilityError {
+        if context.scope_epoch().is_none()
+            && self
+                .mcp_membership
+                .roots()
+                .is_ok_and(|roots| roots.get(connection) == Some(&None))
+        {
+            return HostCapabilityError::new(
+                CAPABILITY,
+                "knowledge_scope_denied",
+                "no project is bound; call set_current_project first",
+                false,
+            );
+        }
+        invalid(&json!(connection), expected)
     }
 }
 
