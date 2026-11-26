@@ -55,11 +55,6 @@
  name: (identifier) @name.definition.callable.function
  value: [(function_expression) (arrow_function)]) @definition.callable.function
 
-(lexical_declaration
- (variable_declarator
-  name: (identifier) @name.definition.callable.function
-  value: (arrow_function))) @definition.callable.function
-
 (call_expression
  function: [
    (identifier) @name.reference.callable

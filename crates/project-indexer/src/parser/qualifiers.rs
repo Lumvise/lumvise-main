@@ -3,6 +3,9 @@ use crate::ReferenceQualifier;
 use tree_sitter::Node;
 
 pub(super) fn reference_qualifier(node: Node<'_>, text: &str) -> ReferenceQualifier {
+    if let Some(qualifier) = rust_import_qualifier(node, text) {
+        return qualifier;
+    }
     let Some(parent) = node.parent() else {
         return ReferenceQualifier::Unqualified;
     };
@@ -23,6 +26,60 @@ pub(super) fn reference_qualifier(node: Node<'_>, text: &str) -> ReferenceQualif
         return ReferenceQualifier::Receiver(text[parent.byte_range()].into());
     };
     qualify(&text[prefix.byte_range()], receiver, node, text)
+}
+
+pub(super) fn rust_type_use(node: Node<'_>, text: &str) -> bool {
+    let Some(parent) = node.parent() else {
+        return false;
+    };
+    if parent.kind() == "scoped_type_identifier" || node.kind() == "identifier" {
+        return true;
+    }
+    if parent.child_by_field_name("name") == Some(node) {
+        return false;
+    }
+    let mut ancestor = Some(parent);
+    while let Some(scope) = ancestor {
+        if rust_binds_type(scope, &text[node.byte_range()], text) {
+            return false;
+        }
+        ancestor = scope.parent();
+    }
+    true
+}
+
+fn rust_binds_type(scope: Node<'_>, name: &str, text: &str) -> bool {
+    let Some(parameters) = scope.child_by_field_name("type_parameters") else {
+        return false;
+    };
+    let mut cursor = parameters.walk();
+    parameters.named_children(&mut cursor).any(|parameter| {
+        parameter.kind() == "type_parameter"
+            && parameter
+                .child_by_field_name("name")
+                .is_some_and(|binding| &text[binding.byte_range()] == name)
+    })
+}
+
+fn rust_import_qualifier(mut node: Node<'_>, text: &str) -> Option<ReferenceQualifier> {
+    let mut scopes = Vec::new();
+    while let Some(parent) = node.parent() {
+        if parent.kind() == "use_declaration" {
+            scopes.reverse();
+            return Some(if scopes.is_empty() {
+                ReferenceQualifier::Unqualified
+            } else {
+                ReferenceQualifier::Scope(scopes.join("::"))
+            });
+        }
+        if matches!(parent.kind(), "scoped_identifier" | "scoped_use_list")
+            && let Some(path) = parent.child_by_field_name("path")
+        {
+            scopes.push(&text[path.byte_range()]);
+        }
+        node = parent;
+    }
+    None
 }
 
 fn qualify(prefix: &str, receiver: bool, node: Node<'_>, text: &str) -> ReferenceQualifier {

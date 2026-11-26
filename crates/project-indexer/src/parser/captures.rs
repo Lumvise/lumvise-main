@@ -41,6 +41,9 @@ fn collect_match(
             insert_definition(definitions, definition(kind, capture.node, body, text));
         }
         if let Some(kind) = tag.strip_prefix("name.reference.") {
+            if kind == "rust.type" && !super::qualifiers::rust_type_use(capture.node, text) {
+                continue;
+            }
             let reference = reference(kind, capture.node, text);
             references.insert(
                 (

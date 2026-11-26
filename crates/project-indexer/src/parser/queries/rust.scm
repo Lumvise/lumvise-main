@@ -74,14 +74,28 @@
 (macro_invocation
     macro: (identifier) @name.reference.callable.macro) @reference.callable.macro
 
-; implementations
+; Type paths in signatures, fields, impls and generic arguments share call resolution.
+; Declaration names and locally bound type parameters are filtered during capture.
+(type_identifier) @name.reference.rust.type
 
-(impl_item
-    trait: (type_identifier) @name.reference.container.type) @reference.container.type
+; Import leaves use the same module qualifier evidence as explicit type paths.
+(use_declaration
+    argument: (identifier) @name.reference.rust.type)
 
-(impl_item
-    type: (type_identifier) @name.reference.container.type
-    !trait) @reference.container.type
+(use_declaration
+    argument: (scoped_identifier
+        name: (identifier) @name.reference.rust.type))
+
+(use_list (identifier) @name.reference.rust.type)
+
+(use_list
+    (scoped_identifier name: (identifier) @name.reference.rust.type))
+
+(use_as_clause
+    path: (identifier) @name.reference.rust.type)
+
+(use_as_clause
+    path: (scoped_identifier name: (identifier) @name.reference.rust.type))
 
 ; Keep qualified calls available for project reference resolution.
 (call_expression
