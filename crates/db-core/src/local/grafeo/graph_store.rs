@@ -39,6 +39,7 @@ pub(crate) struct GraphState {
     last_checkpoint_error: Mutex<Option<String>>,
     work: GraphWork,
     projection_cache: Mutex<VecDeque<CachedProjection>>,
+    project_roots_cache: Mutex<Option<(u64, Vec<String>)>>,
     element_lookup: Mutex<SemanticElementLookup>,
     path_index: Mutex<ElementPathIndex>,
     revision_path_index: Mutex<ElementPathIndex>,
@@ -106,6 +107,8 @@ impl<T> GraphTransactionCompletion<T> {
 #[derive(Default)]
 struct GraphWork {
     #[cfg(test)]
+    project_root_nodes_scanned: AtomicUsize,
+    #[cfg(test)]
     gate_find_nodes_by_property: AtomicUsize,
     #[cfg(test)]
     stable_read_attempts: AtomicUsize,
@@ -169,6 +172,7 @@ impl GraphStore {
             automatic_checkpoint: Mutex::new(AutomaticCheckpoint::default()),
             last_checkpoint_error: Mutex::new(None),
             projection_cache: Mutex::new(VecDeque::with_capacity(PROJECTION_CACHE_CAPACITY)),
+            project_roots_cache: Mutex::new(None),
             element_lookup: Mutex::new(SemanticElementLookup::default()),
             path_index: Mutex::new(ElementPathIndex::default()),
             revision_path_index: Mutex::new(ElementPathIndex::revision_headers()),
@@ -534,10 +538,7 @@ impl GraphState {
         if changed_entities == 0 {
             return false;
         }
-        self.projection_cache
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .clear();
+        self.invalidate_graph_read_caches();
         let previous = self.committed_semantic_entities.load(Ordering::Acquire);
         let current = previous.saturating_add(changed_entities);
         self.committed_semantic_entities
@@ -653,14 +654,22 @@ impl GraphState {
     }
 
     fn invalidate_projection_cache_after_publication_failure(&self, error: &DbError) {
+        self.invalidate_graph_read_caches();
+        *self
+            .semantic_publication_failure
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(error.to_string());
+    }
+
+    fn invalidate_graph_read_caches(&self) {
         self.projection_cache
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .clear();
         *self
-            .semantic_publication_failure
+            .project_roots_cache
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(error.to_string());
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
     }
 
     #[cfg(test)]
@@ -887,6 +896,7 @@ impl<'graph> GraphTransaction<'graph> {
 }
 
 mod path_reads;
+mod project_roots;
 mod publication;
 
 #[cfg(test)]

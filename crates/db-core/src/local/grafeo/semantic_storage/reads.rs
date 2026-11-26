@@ -1,6 +1,4 @@
 use super::*;
-use crate::local::grafeo::committed_columns::CommittedPropertyRows;
-use crate::local::grafeo::graph_reads::{CommittedGraph, GrafeoResult};
 
 pub(crate) struct PzSnapshotData {
     pub(crate) revision_state: Option<crate::SemanticRevisionState>,
@@ -801,37 +799,7 @@ impl<'db> SemanticStorage<'db> {
     /// assert!(matches!(result, SemanticResult::ProjectRoots(roots) if roots.is_empty()));
     /// ```
     pub fn semantic_project_roots(&self) -> Result<Vec<String>> {
-        let roots = self.graph.read(|graph| -> Result<Vec<String>> {
-            let snapshot = graph.committed_snapshot()?;
-            let view = snapshot.view();
-            let element_ids = snapshot.nodes_by_label("SemanticElement", view).db()?;
-            let project_root_key = "project_root".into();
-            let active_key = "active".into();
-            let project_roots = snapshot
-                .node_property_batch(&element_ids, &project_root_key, view)
-                .db()?
-                .committed_nodes(&snapshot, &element_ids)?;
-            let active = snapshot
-                .node_property_batch(&element_ids, &active_key, view)
-                .db()?
-                .committed_nodes(&snapshot, &element_ids)?;
-            Ok(project_roots
-                .into_iter()
-                .zip(active)
-                .filter_map(|(project_root, active)| {
-                    if active != Some(GrafeoValue::Bool(true)) {
-                        return None;
-                    }
-                    let Some(GrafeoValue::String(project_root)) = project_root else {
-                        return None;
-                    };
-                    (!project_root.trim().is_empty()).then(|| project_root.to_string())
-                })
-                .collect::<BTreeSet<_>>()
-                .into_iter()
-                .collect())
-        })?;
-        Ok(roots)
+        self.graph.project_roots()
     }
 }
 
