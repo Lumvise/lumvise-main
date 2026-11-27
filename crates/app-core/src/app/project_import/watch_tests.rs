@@ -288,7 +288,9 @@ fn real_watch_ignores_generated_files_and_nested_ignore_rules() {
     let mut watches = ProjectFileWatchSet::default();
     fixture.sync(&mut watches);
     let mut refreshes = FakeProjectRefresh::default();
-    refreshes.observe(&mut watches, Duration::from_millis(400));
+    // FSEvents may deliver the setup writes above late; drain them before counting.
+    refreshes.observe(&mut watches, Duration::from_secs(3));
+    refreshes.roots.clear();
     std::fs::write(root.join("target/built.rs"), "generated").unwrap();
     std::fs::write(root.join("src/skip.rs"), "ignored").unwrap();
     refreshes.observe(&mut watches, Duration::from_secs(4));
