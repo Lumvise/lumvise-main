@@ -12,6 +12,7 @@ use std::{
 mod tests;
 
 const MAX_CACHED_PROJECTS: usize = 2;
+const MAX_SNAPSHOT_LOAD_RETRIES: usize = 2;
 static SNAPSHOTS: Mutex<SnapshotCache> = Mutex::new(SnapshotCache {
     entries: VecDeque::new(),
 });
@@ -36,7 +37,11 @@ impl CachedProject {
         if let Some(snapshot) = &self.snapshots[usize::from(live_search)] {
             return Ok(Arc::clone(snapshot));
         }
-        let snapshot = Arc::new(read_current(&self.project_root, live_search, context)?);
+        let snapshot = Arc::new(read_stable_snapshot(
+            &self.project_root,
+            live_search,
+            context,
+        )?);
         if self.commit_version != snapshot.commit_version {
             self.snapshots = [None, None];
             self.commit_version = snapshot.commit_version;
@@ -99,6 +104,22 @@ impl SnapshotCache {
         self.entries.push_back(project);
         while self.entries.len() > MAX_CACHED_PROJECTS {
             self.entries.pop_front();
+        }
+    }
+}
+
+fn read_stable_snapshot(
+    project_root: &str,
+    live_search: bool,
+    context: &mut PluginContext<'_>,
+) -> Result<Snapshot, PluginError> {
+    let mut remaining = MAX_SNAPSHOT_LOAD_RETRIES;
+    loop {
+        match read_current(project_root, live_search, context) {
+            Err(error) if error.code == "analysis_snapshot_changed" && remaining > 0 => {
+                remaining -= 1;
+            }
+            result => return result,
         }
     }
 }

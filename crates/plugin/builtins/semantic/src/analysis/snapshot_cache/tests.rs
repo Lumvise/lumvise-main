@@ -4,7 +4,7 @@ use serde_json::Value;
 
 struct PublishingHost {
     revisions: VecDeque<i64>,
-    snapshot_revision: i64,
+    snapshot_revisions: VecDeque<i64>,
     snapshot_loads: usize,
 }
 
@@ -17,9 +17,11 @@ impl HostCallTransport for PublishingHost {
             }
             "project_snapshot" | "search_project_structure" => {
                 self.snapshot_loads += 1;
+                let snapshot_revision = self.snapshot_revisions.pop_front().unwrap();
                 Ok(
-                    json!({"project_root":"/publication", "commit_version":self.snapshot_revision,
-                    "published_at":"now", "elements":[], "relationships":[], "artifacts":[]}),
+                    json!({"project_root":"/publication", "commit_version":snapshot_revision,
+                    "published_at":"now", "elements":[], "relationships":[],
+                    "artifacts":[{"revision":snapshot_revision}]}),
                 )
             }
             unexpected => {
@@ -33,7 +35,7 @@ impl HostCallTransport for PublishingHost {
 fn publication_during_load_cannot_leave_an_older_view_cached() {
     let mut host = PublishingHost {
         revisions: VecDeque::from([7, 7, 7, 8, 8, 8]),
-        snapshot_revision: 7,
+        snapshot_revisions: VecDeque::from([7, 8, 8]),
         snapshot_loads: 0,
     };
     let mut cache = SnapshotCache {
@@ -50,7 +52,6 @@ fn publication_during_load_cannot_leave_an_older_view_cached() {
             .commit_version,
         7
     );
-    host.snapshot_revision = 8;
     assert_eq!(
         cache
             .load(
@@ -78,34 +79,61 @@ fn publication_during_load_cannot_leave_an_older_view_cached() {
 
 #[test]
 fn publication_after_snapshot_read_rejects_stale_records_and_retries() {
-    let mut host = PublishingHost {
-        revisions: VecDeque::from([7, 8, 8, 8]),
-        snapshot_revision: 7,
-        snapshot_loads: 0,
-    };
-    let mut cache = SnapshotCache {
-        entries: VecDeque::new(),
-    };
-    let error = cache
-        .load(
-            "/publication",
-            false,
-            &mut PluginContext::for_test(&mut host),
-        )
-        .unwrap_err();
-    assert_eq!(error.code, "analysis_snapshot_changed");
-    assert!(error.retryable);
-    host.snapshot_revision = 8;
-    assert_eq!(
-        cache
+    for live_search in [false, true] {
+        let mut host = PublishingHost {
+            revisions: VecDeque::from([7, 8, 8, 8]),
+            snapshot_revisions: VecDeque::from([7, 8]),
+            snapshot_loads: 0,
+        };
+        let mut cache = SnapshotCache {
+            entries: VecDeque::new(),
+        };
+        let snapshot = cache
             .load(
                 "/publication",
-                false,
-                &mut PluginContext::for_test(&mut host)
+                live_search,
+                &mut PluginContext::for_test(&mut host),
             )
-            .unwrap()
-            .commit_version,
-        8
-    );
-    assert_eq!(host.snapshot_loads, 2);
+            .unwrap();
+        assert_eq!(snapshot.commit_version, 8);
+        assert_eq!(snapshot.artifacts, vec![json!({"revision":8})]);
+        let cached = cache
+            .load(
+                "/publication",
+                live_search,
+                &mut PluginContext::for_test(&mut host),
+            )
+            .unwrap();
+        assert!(Arc::ptr_eq(&snapshot, &cached));
+        assert_eq!(host.snapshot_loads, 2);
+    }
+}
+
+#[test]
+fn publication_keeps_moving_returns_retryable_error_after_two_retries() {
+    for live_search in [false, true] {
+        let mut host = PublishingHost {
+            revisions: VecDeque::from([7, 8, 9, 10]),
+            snapshot_revisions: VecDeque::from([7, 8, 9]),
+            snapshot_loads: 0,
+        };
+        let mut cache = SnapshotCache {
+            entries: VecDeque::new(),
+        };
+        let error = cache
+            .load(
+                "/publication",
+                live_search,
+                &mut PluginContext::for_test(&mut host),
+            )
+            .unwrap_err();
+        assert_eq!(error.code, "analysis_snapshot_changed");
+        assert!(error.retryable);
+        assert_eq!(
+            error.message,
+            "snapshot `/publication` at revision 9; expected project `/publication` at current commit_version 10; retry analysis"
+        );
+        assert_eq!(host.snapshot_loads, 3);
+        assert!(cache.entries.is_empty());
+    }
 }
