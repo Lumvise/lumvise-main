@@ -147,6 +147,8 @@ fn read_aliases_do_not_request_write_access_and_scoped_write_aliases_use_the_sam
         "knowledge.update",
         "document.create",
         "document.update",
+        "ensure_c4_nucleus",
+        "generate_knowledge",
     ] {
         authority
             .authorize_connector_request(
@@ -171,6 +173,27 @@ fn read_aliases_do_not_request_write_access_and_scoped_write_aliases_use_the_sam
             )
             .is_err()
     );
+}
+
+#[test]
+fn c4_writes_without_a_grant_require_connector_approval() {
+    let app = AppCore::in_memory().unwrap();
+    let (_id, context) = connected(&app);
+    let authority = app.connector_authority();
+    let control = InvocationControl::sixty_seconds();
+    for export in ["ensure_c4_nucleus", "generate_knowledge"] {
+        let error = authority
+            .authorize_connector_request(
+                app.semantic.as_ref(),
+                &context,
+                "builtin.knowledge",
+                export,
+                &json!({"project_root":"/repo"}),
+                &control,
+            )
+            .unwrap_err();
+        assert!(error.to_string().contains("`connector_approval_required`"));
+    }
 }
 
 fn connected(app: &AppCore) -> (String, PluginInvocationContext) {

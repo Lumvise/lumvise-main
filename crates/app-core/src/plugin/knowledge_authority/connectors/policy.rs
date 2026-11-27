@@ -217,9 +217,8 @@ fn search_index_rebuild_vectors(
 
 fn write_operation(export: &str) -> Option<ConnectorKnowledgeOperation> {
     match export {
-        "create_document" | "document.create" | "create_knowledge" | "knowledge.create" => {
-            Some(ConnectorKnowledgeOperation::Create)
-        }
+        "create_document" | "document.create" | "create_knowledge" | "knowledge.create"
+        | "ensure_c4_nucleus" | "generate_knowledge" => Some(ConnectorKnowledgeOperation::Create),
         "update_document" | "document.update" | "update_knowledge" | "knowledge.update" => {
             Some(ConnectorKnowledgeOperation::Update)
         }
