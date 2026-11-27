@@ -4,6 +4,7 @@ use crate::llm_providers::contract::ProviderCallControl;
 use crate::llm_providers::{LlmRequest, LlmResponse};
 use crate::process::ProcessFailureDiagnostics;
 use serde_json::Value;
+use std::ffi::{OsStr, OsString};
 use std::io::{BufRead, Read, Write};
 use std::path::Path;
 use std::process::{Child, ChildStderr, ChildStdout, Command, ExitStatus, Stdio};
@@ -11,8 +12,10 @@ use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
 
+#[derive(Clone)]
 pub struct ProviderCommandRunner {
     spawn: SpawnConfig,
+    environment: Vec<(OsString, OsString)>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -50,7 +53,16 @@ impl LlmCommandTransport for ProviderCommandTransport {
 impl ProviderCommandRunner {
     pub fn new(spawn: SpawnConfig) -> Result<Self> {
         spawn.validate()?;
-        Ok(Self { spawn })
+        Ok(Self {
+            spawn,
+            environment: Vec::new(),
+        })
+    }
+
+    pub(crate) fn with_env(mut self, key: impl AsRef<OsStr>, value: impl AsRef<OsStr>) -> Self {
+        self.environment
+            .push((key.as_ref().to_owned(), value.as_ref().to_owned()));
+        self
     }
 
     pub fn run(&self, args: Vec<String>, stdin: Option<&str>) -> Result<ProviderCommandOutput> {
@@ -64,6 +76,7 @@ impl ProviderCommandRunner {
         cwd: Option<&Path>,
     ) -> Result<ProviderCommandOutput> {
         let mut command = Command::new(&self.spawn.command);
+        command.envs(self.environment.iter().cloned());
         command.args(self.spawn.args.iter().chain(args.iter()));
         if let Some(cwd) = cwd {
             command.current_dir(cwd);
@@ -112,6 +125,7 @@ impl ProviderCommandRunner {
         control: &dyn ProviderCallControl,
     ) -> Result<ProviderCommandOutput> {
         let mut command = Command::new(&self.spawn.command);
+        command.envs(self.environment.iter().cloned());
         command.args(self.spawn.args.iter().chain(args.iter()));
         if let Some(cwd) = cwd {
             command.current_dir(cwd);
@@ -189,6 +203,7 @@ impl ProviderCommandRunner {
         cwd: Option<&Path>,
     ) -> Result<Child> {
         let mut command = Command::new(&self.spawn.command);
+        command.envs(self.environment.iter().cloned());
         command.args(self.spawn.args.iter().chain(args.iter()));
         if let Some(cwd) = cwd {
             command.current_dir(cwd);

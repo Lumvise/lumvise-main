@@ -48,7 +48,7 @@ impl CodexAppServerSession {
         let workdir = codex_assistant_workdir()?;
         let mut command = Command::new(&spawn.command);
         command.current_dir(&workdir);
-        let codex_home = isolated_codex_home(request)?;
+        let codex_home = Some(isolated_codex_home(Some(request))?);
         if let Some(codex_home) = &codex_home {
             command.env("CODEX_HOME", codex_home);
         }

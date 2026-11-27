@@ -1,3 +1,5 @@
+//! Owns Codex provider calls and CLI isolation. External generation callers may use
+//! `CodexCliIsolation` and `codex_assistant_workdir`; config/auth helpers remain internal.
 use crate::config::LlmProviderConfig;
 use crate::error::{NeuralError, Result};
 use crate::llm_providers::adapter::LlmTransportKind;
@@ -23,6 +25,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 pub mod api;
 mod app_server;
+mod isolation;
+pub use isolation::CodexCliIsolation;
 pub mod live;
 mod persistent;
 use app_server::CodexAppServerSession;
@@ -205,6 +209,7 @@ impl CodexProvider {
             *guard = Some(CodexHotSession::spawn(
                 self.client_runner()?.command(),
                 &self.config,
+                request,
             )?);
         }
         if let Some(session) = guard.as_mut() {
@@ -225,16 +230,18 @@ impl CodexProvider {
         request: &LlmRequest,
         control: Option<&dyn ProviderCallControl>,
     ) -> Result<CodexTurnOutput> {
+        let isolation = CodexCliIsolation::for_request(Some(request))?;
+        let runner = self
+            .client_runner()?
+            .clone()
+            .with_env("CODEX_HOME", &isolation.home);
         let output_path = unique_output_path("codex-output");
-        let args = codex_stateless_args(
-            &self.config,
-            request,
-            &output_path,
-            &codex_assistant_workdir()?,
-        );
+        let args = codex_stateless_args(&self.config, request, &output_path, &isolation.workdir);
         let output = match control {
-            Some(control) => self.client_runner()?.run_cancellable(args, None, control),
-            None => self.client_runner()?.run(args, None),
+            Some(control) => {
+                runner.run_with_cwd_cancellable(args, None, Some(&isolation.workdir), control)
+            }
+            None => runner.run_with_cwd(args, None, Some(&isolation.workdir)),
         };
         let file_output = std::fs::read_to_string(&output_path).unwrap_or_default();
         let _ = std::fs::remove_file(&output_path);
@@ -329,19 +336,19 @@ fn codex_app_server_process_args(config: &LlmProviderConfig, request: &LlmReques
     args
 }
 
-fn isolated_codex_home(request: &LlmRequest) -> Result<Option<PathBuf>> {
-    let Some(source_home) = resolve_existing_codex_home() else {
-        return Ok(None);
-    };
+fn isolated_codex_home(request: Option<&LlmRequest>) -> Result<PathBuf> {
+    let source_home = resolve_existing_codex_home();
     let target_home = unique_codex_home_path();
     std::fs::create_dir_all(&target_home).map_err(|source| NeuralError::Io {
         value: target_home.display().to_string(),
         expected: "temporary Codex home directory".to_string(),
         source,
     })?;
-    copy_codex_auth_file(&source_home, &target_home)?;
-    write_isolated_codex_config(&source_home, &target_home, request)?;
-    Ok(Some(target_home))
+    if let Some(source_home) = &source_home {
+        copy_codex_auth_file(source_home, &target_home)?;
+    }
+    write_isolated_codex_config(source_home.as_deref(), &target_home, request)?;
+    Ok(target_home)
 }
 
 fn resolve_existing_codex_home() -> Option<PathBuf> {
@@ -371,7 +378,8 @@ fn codex_home_from(
 /// folder: project data reaches it only through Lumvise MCP tools. The provider
 /// receives no state root, so this is a fixed per-user temp path; nothing writes
 /// project files into it.
-fn codex_assistant_workdir() -> Result<PathBuf> {
+/// Example: `codex_assistant_workdir()?` also isolates generation CLIs from project config.
+pub fn codex_assistant_workdir() -> Result<PathBuf> {
     let workdir = std::env::temp_dir().join("lumvise-assistant-engine");
     std::fs::create_dir_all(&workdir).map_err(|source| NeuralError::Io {
         value: workdir.display().to_string(),
@@ -404,14 +412,17 @@ fn copy_codex_auth_file(source_home: &Path, target_home: &Path) -> Result<()> {
 }
 
 fn write_isolated_codex_config(
-    source_home: &Path,
+    source_home: Option<&Path>,
     target_home: &Path,
-    request: &LlmRequest,
+    request: Option<&LlmRequest>,
 ) -> Result<()> {
-    let source = source_home.join("config.toml");
-    let config = std::fs::read_to_string(&source).unwrap_or_default();
+    let config = source_home
+        .and_then(|home| std::fs::read_to_string(home.join("config.toml")).ok())
+        .unwrap_or_default();
     let mut isolated = sanitize_codex_config_for_assistant(&config);
-    isolated.push_str(&codex_mcp_config_toml(request));
+    if let Some(request) = request {
+        isolated.push_str(&codex_mcp_config_toml(request));
+    }
     std::fs::write(target_home.join("config.toml"), isolated).map_err(|error| NeuralError::Io {
         value: target_home.display().to_string(),
         expected: "writable isolated Codex config.toml".to_string(),

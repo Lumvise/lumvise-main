@@ -5,6 +5,7 @@ use crate::llm_providers::capabilities::claude_provider_capabilities;
 use crate::llm_providers::claude::api::ClaudeDirectApiTransport;
 use crate::llm_providers::cli_output::json_field_text;
 use crate::llm_providers::cli_stream::CliJsonTextStreamState;
+use crate::llm_providers::codex::codex_assistant_workdir;
 use crate::llm_providers::command_runner::{
     ProviderCommandRunner, cli_spawn, model_args as command_model_args,
     prompt_text as command_prompt_text, replace_arg_value, response, selected_model,
@@ -83,9 +84,10 @@ impl LlmProvider for ClaudeProvider {
         validate_llm_request(request)?;
         let snapshots = ClaudeImageSnapshotFiles::new(&self.config, request)?;
         let session_id = claude_session_id(request);
-        let output = self.client_runner()?.run(
+        let output = self.client_runner()?.run_with_cwd(
             claude_args(&self.config, request, &snapshots, &session_id),
             None,
+            Some(&codex_assistant_workdir()?),
         )?;
         let content = json_field_text("Claude", &output.stdout, "result")?;
         Ok(response(
@@ -121,9 +123,10 @@ impl LlmProvider for ClaudeProvider {
         validate_llm_request(request)?;
         let snapshots = ClaudeImageSnapshotFiles::new(&self.config, request)?;
         let session_id = claude_session_id(request);
-        let output = self.client_runner()?.run_cancellable(
+        let output = self.client_runner()?.run_with_cwd_cancellable(
             claude_args(&self.config, request, &snapshots, &session_id),
             None,
+            Some(&codex_assistant_workdir()?),
             control,
         )?;
         let content = json_field_text("Claude", &output.stdout, "result")?;
@@ -151,9 +154,10 @@ impl LlmProvider for ClaudeProvider {
         on_event(LlmStreamEvent::Session {
             provider_session_id: session_id.clone(),
         })?;
-        self.client_runner()?.run_stdout_lines(
+        self.client_runner()?.run_stdout_lines_with_cwd(
             claude_stream_args(&self.config, request, &snapshots, &session_id),
             None,
+            Some(&codex_assistant_workdir()?),
             &mut |line| state.push_line("Claude", &line, on_event),
         )?;
         if state.cancelled() {
@@ -235,8 +239,8 @@ fn claude_mcp_args(config: &LlmProviderConfig, request: &LlmRequest) -> Vec<Stri
 }
 
 /// Keeps app-owned turns and probes from starting personal MCP processes.
-/// An availability probe uses `isolated_mcp_args(&[])`.
-pub(super) fn isolated_mcp_args(servers: &[LlmMcpServerConfig]) -> Vec<String> {
+/// Example: an availability probe uses `isolated_mcp_args(&[])`.
+pub fn isolated_mcp_args(servers: &[LlmMcpServerConfig]) -> Vec<String> {
     vec![
         "--mcp-config".to_string(),
         claude_mcp_config_json(servers),

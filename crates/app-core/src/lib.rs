@@ -33,6 +33,8 @@ pub use endpoints::{
 };
 pub use error::{AppCoreError, Result};
 pub use lumvise_frontend_core::{CanvasElement, CanvasPatch, CanvasRevisionRecord, CanvasSnapshot};
+pub use lumvise_neural_core::llm_providers::claude::isolated_mcp_args;
+pub use lumvise_neural_core::llm_providers::codex::{CodexCliIsolation, codex_assistant_workdir};
 pub use lumvise_plugin_runtime::UninstallPolicy as CompiledPluginUninstallPolicy;
 pub use plugin::{
     AppCoreHostCapabilityBroker, ChangeHookCycleReport, ChangeHookRun, HostExtension,

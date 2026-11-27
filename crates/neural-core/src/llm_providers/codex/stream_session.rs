@@ -1,6 +1,6 @@
 use super::{
     CODEX_ERROR_PREFIX, CODEX_MARKER_PREFIX, CODEX_NO_SESSION, CODEX_SESSION_PREFIX,
-    CodexStreamState, codex_assistant_workdir, codex_stateless_args, decorate_hot_error,
+    CodexCliIsolation, CodexStreamState, codex_stateless_args, decorate_hot_error,
     emit_codex_json_line, hot_closed, hot_shell_script, missing_pipe, missing_spawn,
     parse_codex_output, write_prompt_file,
 };
@@ -23,6 +23,7 @@ pub(super) struct CodexStreamProcess {
     started_at: Instant,
     command_display: String,
     timeout: Duration,
+    _isolation: CodexCliIsolation,
 }
 
 impl CodexStreamProcess {
@@ -36,11 +37,16 @@ impl CodexStreamProcess {
             .spawn
             .as_ref()
             .ok_or_else(|| missing_spawn("codex"))?;
-        let workdir = codex_assistant_workdir()?;
+        let isolation = CodexCliIsolation::for_request(Some(request))?;
         let mut command = Command::new(&spawn.command);
-        command.current_dir(&workdir);
+        isolation.apply(&mut command);
         command.args(spawn.args.iter());
-        command.args(codex_stateless_args(config, request, output_path, &workdir));
+        command.args(codex_stateless_args(
+            config,
+            request,
+            output_path,
+            &isolation.workdir,
+        ));
         command.stdin(Stdio::null());
         command.stdout(Stdio::piped());
         command.stderr(
@@ -67,6 +73,7 @@ impl CodexStreamProcess {
             started_at: Instant::now(),
             command_display: spawn.display_command(),
             timeout: spawn.timeout(),
+            _isolation: isolation,
         })
     }
 
@@ -169,6 +176,7 @@ pub(super) struct CodexHotSession {
     stdout: BufReader<ChildStdout>,
     sequence: u64,
     provider_session_id: Option<String>,
+    _isolation: CodexCliIsolation,
 }
 
 pub(super) struct CodexTurnOutput {
@@ -177,10 +185,15 @@ pub(super) struct CodexTurnOutput {
 }
 
 impl CodexHotSession {
-    pub(super) fn spawn(command: &str, config: &LlmProviderConfig) -> Result<Self> {
+    pub(super) fn spawn(
+        command: &str,
+        config: &LlmProviderConfig,
+        request: &LlmRequest,
+    ) -> Result<Self> {
+        let isolation = CodexCliIsolation::for_request(Some(request))?;
         let mut shell = Command::new("sh");
+        isolation.apply(&mut shell);
         shell
-            .current_dir(codex_assistant_workdir()?)
             .arg("-c")
             .arg(hot_shell_script(command, config))
             .stdin(Stdio::piped())
@@ -200,6 +213,7 @@ impl CodexHotSession {
             stdout: BufReader::new(stdout),
             sequence: 0,
             provider_session_id: None,
+            _isolation: isolation,
         })
     }
 

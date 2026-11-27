@@ -651,3 +651,6 @@ fn explicit_model_keeps_native_codex_on_stateless_dispatch() {
     fixture.assert_argument_pairs(&[["--model", "request-model"], ["--sandbox", "read-only"]]);
     assert!(provider.hot_session.lock().unwrap().is_none());
 }
+
+#[cfg(unix)]
+mod isolation_tests;

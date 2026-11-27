@@ -5,7 +5,9 @@
 //! and publishes progress/results through the credentialed App Bridge.
 
 use crate::AppBridgeConfig;
-use lumvise_app_core::SemanticArtifactTask;
+use lumvise_app_core::{
+    CodexCliIsolation, SemanticArtifactTask, codex_assistant_workdir, isolated_mcp_args,
+};
 use lumvise_mcp_core::app_bridge_transport::{AppBridgeHttpMethod, AppBridgeHttpTransport};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -623,12 +625,14 @@ async fn run_native_llm(
     let engine = NativeLlmEngine::parse(engine_hint)?;
     let output_path = native_llm_output_path(&request.target_id());
     let prompt = request.prompt();
-    let (command, args) = engine.command_and_args(project_root, &output_path, prompt);
-    let mut native_llm = Command::new(&command);
-    native_llm.args(args).current_dir(project_root);
+    let (native_llm, _isolation) = engine.generation_command(project_root, &output_path, prompt)?;
     // CREATE_NO_WINDOW: no console window for the LLM CLI.
     #[cfg(windows)]
-    native_llm.creation_flags(0x0800_0000);
+    let native_llm = {
+        let mut command = native_llm;
+        command.creation_flags(0x0800_0000);
+        command
+    };
     let output = native_command::capture_native_command(native_llm, EXECUTION_DEADLINE)
         .await
         .map_err(|error| format!("native {} LLM: {error}", engine.name()))?;
@@ -687,12 +691,29 @@ impl NativeLlmEngine {
         }
     }
 
-    fn command_and_args(
+    fn generation_command(
         self,
         project_root: &Path,
         output_path: &Path,
         prompt: String,
-    ) -> (String, Vec<String>) {
+    ) -> Result<(Command, Option<CodexCliIsolation>), String> {
+        let (executable, args) = self.command_and_args(output_path, prompt);
+        let mut command = Command::new(executable);
+        command.args(args);
+        if matches!(self, Self::Gemini) {
+            command.current_dir(project_root);
+            return Ok((command, None));
+        }
+        if matches!(self, Self::Claude) {
+            command.current_dir(codex_assistant_workdir().map_err(|error| error.to_string())?);
+            return Ok((command, None));
+        }
+        let isolation = CodexCliIsolation::for_generation().map_err(|error| error.to_string())?;
+        isolation.apply(command.as_std_mut());
+        Ok((command, Some(isolation)))
+    }
+
+    fn command_and_args(self, output_path: &Path, prompt: String) -> (String, Vec<String>) {
         match self {
             Self::Codex => (
                 command_from_env("LUMVISE_NATIVE_LLM_CODEX_COMMAND", "codex"),
@@ -704,8 +725,6 @@ impl NativeLlmEngine {
                     "--skip-git-repo-check".into(),
                     "--sandbox".into(),
                     "read-only".into(),
-                    "-C".into(),
-                    project_root.to_string_lossy().into_owned(),
                     "--json".into(),
                     "-o".into(),
                     output_path.to_string_lossy().into_owned(),
@@ -721,7 +740,10 @@ impl NativeLlmEngine {
                     "json".into(),
                     "--permission-mode".into(),
                     "plan".into(),
-                ],
+                ]
+                .into_iter()
+                .chain(isolated_mcp_args(&[]))
+                .collect(),
             ),
             Self::Gemini => (
                 command_from_env("LUMVISE_NATIVE_LLM_GEMINI_COMMAND", "gemini"),
