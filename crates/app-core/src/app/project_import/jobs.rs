@@ -54,6 +54,7 @@ struct PreparedImport {
     skipped: Vec<(String, String)>,
     files_scanned: usize,
     replay: Option<FrozenIndexPublication>,
+    more_chunks: bool,
 }
 
 struct FailedPreparation {
@@ -409,6 +410,7 @@ fn prepare_import_session(
             skipped: vec![],
             files_scanned: 0,
             replay: Some(frozen),
+            more_chunks: false,
         }),
         Ok(ImportSourcePreparation::Scan(before, scope)) => {
             prepare_import_projection(session, before, scope, route, root, cancel, progress)
@@ -448,6 +450,7 @@ fn prepare_import_projection(
             before: Some(before),
             skipped: scan.skipped,
             replay: None,
+            more_chunks: false,
         }),
         Err(reason) => Err(FailedPreparation { session, reason }),
     }
@@ -526,6 +529,7 @@ fn advance_import_publication(
                     skipped: vec![],
                     files_scanned: 0,
                     replay: None,
+                    more_chunks: false,
                 });
                 state.receiver = None;
                 return Err(error_response("500 Internal Server Error", failed.reason));
@@ -589,6 +593,12 @@ fn freeze_import_projection(
     let Some(batch) = prepared.batch.take() else {
         return Ok(());
     };
+    let projected_paths = batch
+        .semantic_elements
+        .iter()
+        .map(|element| &element.path)
+        .collect::<BTreeSet<_>>()
+        .len();
     let failed: Vec<_> = prepared
         .failures
         .iter()
@@ -614,6 +624,10 @@ fn freeze_import_projection(
             execution.control,
         )
         .map_err(revisions::source_failure)?;
+    prepared.more_chunks = state
+        .frozen
+        .as_ref()
+        .is_some_and(|frozen| frozen.inventory.len() < projected_paths);
     Ok(())
 }
 
@@ -678,6 +692,13 @@ fn acknowledge_import_job(
         .prepared
         .take()
         .ok_or_else(|| import_state_unavailable("prepared import"))?;
+    if prepared.more_chunks {
+        // Keep the scanner's old baseline until every durable path chunk and caller update lands.
+        prepared
+            .session
+            .complete_refresh_attempt(&Ok(Value::Null), Instant::now(), &job.route);
+        return spawn_import_preparation(service, job, state, prepared.session);
+    }
     let Some(scan) = prepared.scan.take() else {
         // A lost reply replays the frozen write first, then scans current files.
         return spawn_import_preparation(service, job, state, prepared.session);

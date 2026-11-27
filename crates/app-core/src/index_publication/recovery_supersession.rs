@@ -60,7 +60,7 @@ impl IndexPublicationJournal {
         Ok(Some((commit, observed)))
     }
 
-    fn require_same_unaccepted_commit(
+    pub(super) fn require_same_unaccepted_commit(
         &self,
         operation: &str,
         commit: i64,

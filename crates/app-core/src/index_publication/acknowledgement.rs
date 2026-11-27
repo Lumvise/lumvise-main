@@ -122,7 +122,7 @@ impl IndexPublicationJournal {
         Ok(self.pending_deletions(identity, &self.descriptor(identity, control)?))
     }
 
-    fn acknowledged_connections(
+    pub(super) fn acknowledged_connections(
         &self,
         ids: &[String],
         control: &InvocationControl,

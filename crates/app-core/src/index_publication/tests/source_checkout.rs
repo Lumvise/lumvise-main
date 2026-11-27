@@ -1,4 +1,5 @@
 //! Real source parsing and durable bases, with a controlled normalized-publication boundary.
+mod chunking;
 mod recovery;
 
 use super::*;

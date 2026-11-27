@@ -1,10 +1,81 @@
 //! Owns audited replacement of frozen source intent made impossible by approved loss recovery.
-//! Source checkout may call `supersede_recovered_pending`; descriptors and pages remain immutable.
+//! Source checkout may supersede impossible recovery or oversized unaccepted intent; pages stay immutable.
 use super::*;
 use lumvise_db_core::{SemanticRecordRef, SemanticRevisionRecordHeader};
 use std::collections::{BTreeMap, BTreeSet};
 
 impl IndexPublicationJournal {
+    pub(super) fn supersede_oversized_pending(
+        &self,
+        publication: &FrozenIndexPublication,
+        control: &InvocationControl,
+    ) -> Result<bool> {
+        if !oversized_incremental(publication)?
+            || self
+                .recovered_publication(&publication.operation_id, control)?
+                .is_some()
+        {
+            return Ok(false);
+        }
+        let Some(commit) = self.unaccepted_recovery_commit(&publication.operation_id, control)?
+        else {
+            return Ok(false);
+        };
+        self.require_unchanged_producer(publication, control)?;
+        self.require_same_unaccepted_commit(&publication.operation_id, commit, control)?;
+        self.commit_oversized_supersession(publication, commit, control)?;
+        Ok(true)
+    }
+
+    fn require_unchanged_producer(
+        &self,
+        publication: &FrozenIndexPublication,
+        control: &InvocationControl,
+    ) -> Result<()> {
+        let base = publication
+            .observation()?
+            .producer_base
+            .as_ref()
+            .ok_or_else(|| {
+                invalid_checkpoint(&publication.operation_id, "an incremental producer base")
+            })?;
+        let observed = self.observe_recovered_scope(&publication.partition(), control)?;
+        if self.header(control)?.producer_generation != base.expected_generation
+            || observed
+                .producer
+                .as_ref()
+                .is_none_or(|producer| producer.selection.generation != base.expected_generation)
+        {
+            return Err(invalid_checkpoint(
+                &publication.operation_id,
+                format!(
+                    "unchanged producer generation {} before oversized supersession",
+                    base.expected_generation
+                ),
+            ));
+        }
+        Ok(())
+    }
+
+    fn commit_oversized_supersession(
+        &self,
+        publication: &FrozenIndexPublication,
+        commit: i64,
+        control: &InvocationControl,
+    ) -> Result<()> {
+        self.commit_source_supersession(
+            publication,
+            RecoveredSourceSupersession {
+                operation_id: publication.operation_id.clone(),
+                frozen_digest: pending::publication_digest(publication)?,
+                inspected_commit_version: commit,
+                blocked_headers: vec![],
+                scoped_conflict: None,
+            },
+            control,
+        )
+    }
+
     pub(super) fn require_not_superseded(
         &self,
         operation: &str,
@@ -165,6 +236,36 @@ impl IndexPublicationJournal {
             control,
         )
     }
+}
+
+fn oversized_incremental(publication: &FrozenIndexPublication) -> Result<bool> {
+    Ok(publication.batch.semantic_elements.len()
+        > source_projection::INCREMENTAL_PUBLICATION_ELEMENT_CAP
+        && publication
+            .observation()?
+            .producer_base
+            .as_ref()
+            .is_some_and(|base| base.expected_generation > 0)
+        && publication.inventory.len() > 1
+        && splittable(&publication.batch.replace_paths))
+}
+
+// Only several independent replace scopes can be re-chunked; a provider-wide replacement (no
+// paths) or one directory scope with its subtree would be frozen again unchanged.
+fn splittable(replace_paths: &[String]) -> bool {
+    let scopes: std::collections::BTreeSet<&str> = replace_paths
+        .iter()
+        .map(|path| path.trim_end_matches('/'))
+        .collect();
+    scopes
+        .iter()
+        .filter(|scope| {
+            !scope
+                .match_indices('/')
+                .any(|(end, _)| scopes.contains(&scope[..end]))
+        })
+        .nth(1)
+        .is_some()
 }
 
 fn retain_recovered_header(

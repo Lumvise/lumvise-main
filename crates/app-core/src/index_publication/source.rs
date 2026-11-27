@@ -165,6 +165,13 @@ impl IndexSourceCheckout {
         {
             return Ok(None);
         }
+        if unavailable.is_empty()
+            && self
+                .journal
+                .supersede_oversized_pending(&publication, control)?
+        {
+            return Ok(None);
+        }
         Ok(Some(publication))
     }
 
@@ -264,8 +271,15 @@ impl IndexSourceCheckout {
             changed_paths(&inventory, &before.inventory)
         };
         changed.extend(successfully_projected_invalidations);
-        changed.extend(source_projection::affected_callers(&batch, &changed));
         changed.retain(|path| !protected.contains(path.as_str()));
+        let mut callers = source_projection::affected_callers(&batch, &changed);
+        if !initial && before.invalidated_paths.is_empty() && recovery.is_none() {
+            callers.extend(self.outdated_callers(&batch, control)?);
+            callers.retain(|path| !protected.contains(path.as_str()));
+            changed = source_projection::bounded_changed_paths(&batch, &changed, &callers);
+        } else {
+            changed.extend(callers);
+        }
         let mut removed = removed_paths(&batch, full, &inventory, &before.inventory);
         removed.retain(|path| !protected.contains(path.as_str()));
         if changed.is_empty()
@@ -526,6 +540,28 @@ impl IndexSourceCheckout {
             }
         }
         Ok(())
+    }
+
+    fn outdated_callers(
+        &self,
+        batch: &IndexBatchRequest,
+        control: &InvocationControl,
+    ) -> Result<BTreeSet<String>> {
+        let paths = self.journal.rows.scan::<CheckpointPath>("path/", control)?;
+        let connections = paths
+            .iter()
+            .flat_map(|path| path.connections.keys().cloned())
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect::<Vec<_>>();
+        let connections = self
+            .journal
+            .acknowledged_connections(&connections, control)?;
+        Ok(source_projection::outdated_callers(
+            batch,
+            &paths,
+            &connections,
+        ))
     }
 
     fn rewrite_reference(
