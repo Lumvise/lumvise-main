@@ -4,6 +4,71 @@ use serde_json::json;
 #[path = "snapshot_cache.rs"]
 mod snapshot_cache;
 
+#[test]
+fn search_code_skips_binary_documents_with_parsed_markdown_metadata() {
+    let workspace = tempfile::tempdir().unwrap();
+    let batch = document_search_fixture(workspace.path());
+    let search = search_fixture_project(workspace.path(), batch);
+    assert_eq!(search["failure_count"], 0, "{search}");
+    assert_eq!(search["failures"], json!([]));
+    let matched_paths: Vec<_> = search["matches"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|found| found["path"].as_str().unwrap())
+        .collect();
+    assert_eq!(matched_paths, ["notes.ipynb", "report.xml", "table.csv"]);
+}
+
+fn document_search_fixture(workspace: &std::path::Path) -> serde_json::Value {
+    use lumvise_project_indexer::{
+        FilesystemProjectSource, ProjectIndexer, ScanScope, SemanticIndexProjection,
+        TreeSitterProjectParser,
+    };
+    for &(path, bytes) in DOCUMENT_SEARCH_FILES {
+        std::fs::write(workspace.join(path), bytes).unwrap();
+    }
+    let source = FilesystemProjectSource::open(workspace).unwrap();
+    let scan = ProjectIndexer::new(source, TreeSitterProjectParser::default())
+        .prepare(ScanScope::Full)
+        .unwrap();
+    let mut projection = SemanticIndexProjection::new(workspace, "documents").unwrap();
+    serde_json::to_value(projection.project(&scan).unwrap()).unwrap()
+}
+
+// Real conversion output keeps the raw file kind/status as file/parsed, including CSV.
+const DOCUMENT_SEARCH_FILES: &[(&str, &[u8])] = &[
+    (
+        "illustrated.docx",
+        include_bytes!("../../../../../project-indexer/tests/fixtures/documents/illustrated.docx"),
+    ),
+    (
+        "illustrated.pptx",
+        include_bytes!("../../../../../project-indexer/tests/fixtures/documents/illustrated.pptx"),
+    ),
+    (
+        "illustrated.xlsx",
+        include_bytes!("../../../../../project-indexer/tests/fixtures/documents/illustrated.xlsx"),
+    ),
+    (
+        "basic_text_image.pdf",
+        include_bytes!(
+            "../../../../../project-indexer/tests/fixtures/documents/basic_text_image.pdf"
+        ),
+    ),
+    (
+        "REPORT.DOCX",
+        include_bytes!("../../../../../project-indexer/tests/fixtures/documents/report.docx"),
+    ),
+    ("legacy.xls", b"\xff"),
+    ("table.csv", b"Name,Value\nneedle,12\n"),
+    (
+        "notes.ipynb",
+        br##"{"cells":[{"cell_type":"markdown","source":["# needle\n"]}]}"##,
+    ),
+    ("report.xml", b"<report>needle</report>"),
+];
+
 #[cfg(unix)]
 #[test]
 fn search_code_reports_only_real_text_read_failures() {

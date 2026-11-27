@@ -254,7 +254,16 @@ pub(super) fn search(
         .elements
         .iter()
         .filter(|file| {
+            // Converted Markdown is searchable elsewhere; these raw formats are binary.
             matches!(
+                file.path
+                    .rsplit('.')
+                    .next()
+                    .unwrap_or("")
+                    .to_ascii_lowercase()
+                    .as_str(),
+                "pdf" | "docx" | "pptx" | "xlsx" | "xls"
+            ) || matches!(
                 file.element_kind.as_str(),
                 "image" | "audio" | "video" | "document" | "binary"
             ) || (file.element_kind == "file"
