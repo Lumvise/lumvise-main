@@ -28,6 +28,16 @@ fn search_code_reports_only_real_text_read_failures() {
         search["total"], 4,
         "text statuses and files without metadata remain searchable"
     );
+    let matched_paths: Vec<_> = search["matches"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|found| found["path"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        matched_paths,
+        ["bundle.js", "code.rs", "legacy.rs", "notes.txt"]
+    );
 }
 
 fn source_failure_fixture(root: &str) -> serde_json::Value {
@@ -35,36 +45,44 @@ fn source_failure_fixture(root: &str) -> serde_json::Value {
     batch["project_root"] = json!(root);
     batch["semantic_relationships"] = json!([]);
     batch["semantic_elements"] = json!([]);
-    for (path, status) in [
-        ("image.png", "image"),
-        ("movie.mp4", "video"),
-        ("sound.mp3", "audio"),
-        ("binary.bin", "binary"),
-        ("unknown.bin", "unsupported"),
-        ("future.bin", "future_media"),
-        ("manual.pdf", "converted"),
-        ("@documents/report", "plain_text"),
-        ("unreadable.rs", "parsed"),
-        ("code.rs", "parsed"),
-        ("notes.txt", "plain_text"),
-        ("bundle.js", "minified"),
-        ("legacy.rs", ""),
-    ] {
+    let files: &[(&str, &str, &str, &[u8])] = &[
+        ("image.png", "image", "", b"\x89PNG\r\n\x1a\n"),
+        ("icon.ico", "image", "", b"\x00\x00\x01\x00\xff"),
+        ("drawing.svg", "image", "plain_text", b"needle"),
+        ("movie.mp4", "video", "", b"\x00\x00\x00\x18ftypmp42\xff"),
+        ("sound.mp3", "audio", "", b"ID3\xff"),
+        ("binary.bin", "binary", "", b"\xff"),
+        ("manual.pdf", "document", "parsed", b"\xff"),
+        ("report.docx", "document", "", b"\xff"),
+        ("slides.pptx", "document", "", b"\xff"),
+        ("table.xlsx", "document", "", b"\xff"),
+        ("opaque.bin", "file", "binary", b"\xff"),
+        ("unknown.bin", "file", "unsupported", b"\xff"),
+        ("future.bin", "file", "future_media", b"\xff"),
+        ("converted.pdf", "file", "converted", b"\xff"),
+        ("@documents/report", "file", "plain_text", b"needle"),
+        ("unreadable.rs", "file", "parsed", b"needle"),
+        ("code.rs", "file", "parsed", b"needle"),
+        ("notes.txt", "file", "plain_text", b"needle"),
+        ("bundle.js", "file", "minified", b"needle"),
+        ("legacy.rs", "file", "", b"needle"),
+    ];
+    for &(path, kind, status, bytes) in files {
         if !path.starts_with('@') && path != "unreadable.rs" {
-            let bytes: &[u8] = match status {
-                "image" => b"\x89PNG\r\n\x1a\n",
-                "video" => b"\0\0\0\x18ftypmp42\xff",
-                "audio" => b"ID3\xff",
-                "binary" | "unsupported" | "future_media" | "converted" => b"\xff",
-                _ => b"needle",
-            };
             std::fs::write(std::path::Path::new(root).join(path), bytes).unwrap();
         }
         batch["semantic_elements"].as_array_mut().unwrap().push(json!({
             "semantic_source_id":"source-main", "semantic_element_id":format!("file:{path}"),
-            "path":path, "semantic_element_type":"file", "semantic_element_name":path,
+            "path":path, "semantic_element_type":kind, "semantic_element_name":path,
             "metadata":if status.is_empty() { json!({}) } else { json!({"extraction":{"status":status}}) }}));
     }
+    batch["semantic_elements"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({
+        "semantic_source_id":"source-main", "semantic_element_id":"section:manual",
+        "path":"manual.pdf", "semantic_element_type":"section", "semantic_element_name":"manual",
+        "start_line":1, "end_line":1 }));
     batch
 }
 

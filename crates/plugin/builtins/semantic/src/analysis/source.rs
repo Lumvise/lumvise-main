@@ -253,12 +253,15 @@ pub(super) fn search(
     let non_text_paths: BTreeSet<_> = snapshot
         .elements
         .iter()
-        .filter(|element| element.element_kind == "file")
         .filter(|file| {
-            !matches!(
-                extraction_status(file),
-                None | Some("parsed" | "plain_text" | "minified")
-            )
+            matches!(
+                file.element_kind.as_str(),
+                "image" | "audio" | "video" | "document" | "binary"
+            ) || (file.element_kind == "file"
+                && !matches!(
+                    extraction_status(file),
+                    None | Some("parsed" | "plain_text" | "minified")
+                ))
         })
         .map(|file| file.path.as_str())
         .collect();
