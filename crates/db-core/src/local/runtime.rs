@@ -41,6 +41,36 @@ pub struct DbCore {
     pub(crate) change_buffer: Arc<Mutex<ChangeBuffer>>,
     pub(crate) change_hook_operations: Mutex<()>,
     clock: Arc<dyn Clock>,
+    // Declared after `graph` so the graph closes before its temporary files are removed.
+    _temporary_graph: Option<TemporaryGraphFiles>,
+}
+
+/// Removes an in-memory database's temporary graph file, WAL and lock siblings on drop.
+struct TemporaryGraphFiles(PathBuf);
+
+impl Drop for TemporaryGraphFiles {
+    fn drop(&mut self) {
+        let (Some(directory), Some(name)) = (self.0.parent(), self.0.file_name()) else {
+            return;
+        };
+        let Ok(entries) = std::fs::read_dir(directory) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            if entry
+                .file_name()
+                .to_string_lossy()
+                .starts_with(&*name.to_string_lossy())
+            {
+                let path = entry.path();
+                let _ = if path.is_dir() {
+                    std::fs::remove_dir_all(&path)
+                } else {
+                    std::fs::remove_file(&path)
+                };
+            }
+        }
+    }
 }
 
 impl DbCore {
@@ -88,6 +118,7 @@ impl DbCore {
             clock,
             change_buffer: Arc::new(Mutex::new(ChangeBuffer::new(latest_published_revision))),
             change_hook_operations: Mutex::new(()),
+            _temporary_graph: None,
         };
         db.storage_manager()
             .semantic_storage()
@@ -114,6 +145,7 @@ impl DbCore {
     pub fn in_memory_with_clock(clock: Arc<dyn Clock>) -> Result<Self> {
         let conn = Arc::new(SqlConnections::in_memory()?);
         let graph_path = in_memory_graph_path();
+        let temporary_graph = TemporaryGraphFiles(graph_path.clone());
         let graph = open_graph_database(&graph_path)?;
         let graph_store = GraphStore::new(graph);
         graph_store.checkpoint()?;
@@ -129,6 +161,7 @@ impl DbCore {
             clock,
             change_buffer: Arc::new(Mutex::new(ChangeBuffer::new(latest_published_revision))),
             change_hook_operations: Mutex::new(()),
+            _temporary_graph: Some(temporary_graph),
         };
         Ok(db)
     }
@@ -465,6 +498,23 @@ mod tests {
     use std::process::Command;
 
     const RECOVERY_CHILD_DATABASE: &str = "LUMVISE_RECOVERY_CHECKPOINT_CHILD_DATABASE";
+
+    #[test]
+    fn dropping_an_in_memory_database_removes_its_temporary_graph_files() {
+        let db = DbCore::in_memory().unwrap();
+        let path = db._temporary_graph.as_ref().unwrap().0.clone();
+        let name = path.file_name().unwrap().to_string_lossy().into_owned();
+        let siblings = || {
+            std::fs::read_dir(path.parent().unwrap())
+                .unwrap()
+                .flatten()
+                .filter(|entry| entry.file_name().to_string_lossy().starts_with(&name))
+                .count()
+        };
+        assert!(siblings() > 0, "the graph lives on disk while open");
+        drop(db);
+        assert_eq!(siblings(), 0, "graph file, WAL and locks are removed");
+    }
 
     #[test]
     fn startup_phase_preserves_success_and_failure() {
