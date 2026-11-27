@@ -1,6 +1,9 @@
 use super::*;
 use serde_json::json;
 
+#[path = "snapshot_cache.rs"]
+mod snapshot_cache;
+
 #[cfg(unix)]
 #[test]
 fn search_code_reports_only_real_text_read_failures() {

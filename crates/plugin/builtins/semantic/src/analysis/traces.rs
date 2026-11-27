@@ -5,6 +5,7 @@ use lumvise_plugin_sdk::{PluginContext, PluginError};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
 const TABLE: &str = "code_runtime_traces";
 
@@ -81,11 +82,16 @@ pub(super) fn ingest(
 }
 
 pub(super) fn extend(
-    snapshot: &mut Snapshot,
+    snapshot: &mut Arc<Snapshot>,
     context: &mut PluginContext<'_>,
 ) -> Result<(), PluginError> {
     let prefix = storage::project_prefix(&snapshot.project_root, "runtime_trace");
     let traces: Vec<RuntimeTrace> = storage::list(context, TABLE, Some(&prefix))?;
+    if traces.is_empty() {
+        return Ok(());
+    }
+    // Runtime observations change independently of publication; never retain them in the cache.
+    let snapshot = Arc::make_mut(snapshot);
     let ids: BTreeSet<_> = snapshot
         .elements
         .iter()

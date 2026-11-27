@@ -4,6 +4,7 @@
 mod graph;
 pub(crate) mod manifest;
 mod metrics;
+mod snapshot_cache;
 mod source;
 #[cfg(test)]
 mod tests;
@@ -99,16 +100,8 @@ fn active_snapshot(
     request: &Request,
     context: &mut PluginContext<'_>,
     live_search: bool,
-) -> Result<Snapshot, PluginError> {
-    let mut snapshot: Snapshot = if live_search {
-        storage::search_project_structure(context, &request.project_root)?
-    } else {
-        storage::project_snapshot(
-            context,
-            &json!({"project_root":request.project_root}),
-            Some("code_intelligence"),
-        )?
-    };
+) -> Result<std::sync::Arc<Snapshot>, PluginError> {
+    let snapshot = snapshot_cache::load(&request.project_root, live_search, context)?;
     if request
         .expected_commit_version
         .is_some_and(|version| version != snapshot.commit_version)
@@ -118,17 +111,6 @@ fn active_snapshot(
             "current commit_version; restart pagination after index changes",
         ));
     }
-    snapshot.elements.retain(|element| {
-        element
-            .lifecycle
-            .as_deref()
-            .is_none_or(|value| value == "active")
-    });
-    snapshot.relationships.retain(|edge| {
-        edge.lifecycle
-            .as_deref()
-            .is_none_or(|value| value == "active")
-    });
     Ok(snapshot)
 }
 

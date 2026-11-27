@@ -318,7 +318,11 @@ fn exports() -> Vec<ExportDescriptor> {
                     "max_depth": nullable(integer()), "include_inactive": nullable(boolean())
                 }),
             ),
-            tree_output(),
+            {
+                let mut output = tree_output();
+                output["properties"]["depth_limited"] = boolean();
+                output
+            },
         ),
         descriptor(
             Invocation::DependencyTree,

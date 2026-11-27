@@ -7,8 +7,7 @@ use std::ops::Range;
 
 use crate::{
     models::{
-        DEFAULT_TREE_DEPTH, ElementAtLocationRequest, SemanticElement, SemanticRelationship,
-        SemanticTreeRequest,
+        ElementAtLocationRequest, SemanticElement, SemanticRelationship, SemanticTreeRequest,
     },
     parse, require_non_empty, serialize_response,
     storage::{self, SEARCH_INDEX_STATE},
@@ -19,6 +18,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 const MAX_STRUCTURAL_DEPTH: usize = 128;
+const DEFAULT_SEMANTIC_TREE_DEPTH: usize = 3;
 
 pub(crate) fn semantic_tree(
     input: Value,
@@ -39,7 +39,7 @@ pub(crate) fn semantic_tree(
         (Some(root), None) => (json!({"project_root": root}), None),
         _ => return Err(invalid_input("", "project_root or semantic_element_id")),
     };
-    let max_depth = structural_depth(request.max_depth, DEFAULT_TREE_DEPTH)?;
+    let max_depth = structural_depth(request.max_depth, DEFAULT_SEMANTIC_TREE_DEPTH)?;
     let snapshot = storage::structure_snapshot::<SemanticElement, SemanticRelationship>(
         context,
         &scope,
@@ -77,6 +77,7 @@ pub(crate) fn semantic_tree(
         "semantic_element_id": request.semantic_element_id,
         "total_nodes": visible_ids.len(),
         "max_depth": max_depth,
+        "depth_limited": true,
         "roots": nodes,
         "commit_version": snapshot.commit_version,
         "published_at": snapshot.published_at

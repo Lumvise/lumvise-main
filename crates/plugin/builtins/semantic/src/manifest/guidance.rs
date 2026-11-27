@@ -20,7 +20,7 @@ const EXPORT_GUIDANCE: &[(&str, &str)] = &[
     ),
     (
         "get_semantic_tree",
-        "Discover project containment with explicit project_root, then retain this project's semantic_element_id values. Agent workflow: locate the owner, inspect get_dependency_tree/trace_path and get_git_impact, read current source and check_index_coverage before editing. Verify changes with focused tests and refresh through the supported compiled project indexer; never fabricate ingest batches. This tree shows indexed structure, not proof that current source is fresh.",
+        "Discover project containment with explicit project_root, then retain this project's semantic_element_id values. max_depth defaults to 3; depth_limited marks this bounded view. Agent workflow: locate the owner, inspect get_dependency_tree/trace_path and get_git_impact, read current source and check_index_coverage before editing. Verify changes with focused tests and refresh through the supported compiled project indexer; never fabricate ingest batches. This tree shows indexed structure, not proof that current source is fresh.",
     ),
     (
         "get_dependency_tree",

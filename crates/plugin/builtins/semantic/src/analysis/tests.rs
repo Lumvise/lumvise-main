@@ -2,6 +2,9 @@ use crate::SemanticPlugin;
 use lumvise_plugin_sdk::{HostCallTransport, PluginApplication, PluginContext, PluginError};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, VecDeque};
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+static NEXT_CODE_PROJECT: AtomicUsize = AtomicUsize::new(0);
 
 struct FakeCodeHost {
     snapshot: Value,
@@ -26,14 +29,18 @@ impl FakeCodeHost {
         let relationships:Vec<_> = [("a","b","calls"),("b","a","calls"),("b","c","calls"),("c","d","uses_type")]
             .into_iter().map(|(source,target,label)| json!({"source_element_id":source,"target_element_id":target,"relationship_kind":"semantic","label":label})).collect();
         Self {
-            snapshot: json!({"project_root":"/project","commit_version":7,"published_at":"now","elements":elements,"relationships":relationships,"artifacts":[]}),
+            snapshot: json!({"project_root":format!("/code-project-{}", NEXT_CODE_PROJECT.fetch_add(1, Ordering::Relaxed)),"commit_version":7,"published_at":"now","elements":elements,"relationships":relationships,"artifacts":[]}),
             rows: BTreeMap::new(),
             calls: Vec::new(),
             scoped_snapshots: VecDeque::new(),
         }
     }
     fn invoke(&mut self, id: &str, mut input: Value) -> Result<Value, PluginError> {
-        input["project_root"] = json!("/project");
+        input["project_root"] = if id == "get_code_snippet" {
+            json!("/project")
+        } else {
+            self.snapshot["project_root"].clone()
+        };
         SemanticPlugin.dispatch(id, input, &mut PluginContext::for_test(self))
     }
 }
@@ -50,6 +57,9 @@ impl HostCallTransport for FakeCodeHost {
             ));
         }
         match (capability, input["operation"].as_str().unwrap()) {
+            ("storage.semantic", "semantic_revision") => {
+                Ok(json!({"commit_version": self.snapshot["commit_version"]}))
+            }
             ("storage.semantic", "project_snapshot") => Ok(self.snapshot.clone()),
             ("storage.semantic", "search_project_structure") => Ok(self.snapshot.clone()),
             ("storage.semantic", "search_element_candidates") => Ok(json!({"elements":[]})),
@@ -257,6 +267,7 @@ fn schema_metrics_and_coverage_report_observed_evidence() {
     let coverage = host.invoke("check_index_coverage", json!({})).unwrap();
     assert_eq!(coverage["status_counts"]["parsed"], 1);
     host.snapshot["elements"][0]["metadata"] = Value::Null;
+    host.snapshot["commit_version"] = json!(8);
     assert_eq!(
         host.invoke("check_index_coverage", json!({})).unwrap()["status_counts"]["unknown"],
         1
