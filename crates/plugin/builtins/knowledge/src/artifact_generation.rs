@@ -176,7 +176,11 @@ fn record_ungeneratable(
 ) -> Result<(), PluginError> {
     let invalid = elements
         .iter()
-        .filter(|element| element.lifecycle == "active" && target_input(element).is_none())
+        .filter(|element| {
+            element.lifecycle == "active"
+                && !is_folder_component(element)
+                && target_input(element).is_none()
+        })
         .collect::<Vec<_>>();
     if invalid.is_empty() {
         return Ok(());
@@ -286,6 +290,7 @@ pub(crate) fn missing_element_ids(
         .iter()
         .filter(|element| {
             element.lifecycle == "active"
+                && !is_folder_component(element)
                 && (target_input(element).is_none() || needs_generation(element, artifacts))
         })
         .map(|element| element.semantic_element_id.clone())
@@ -616,9 +621,17 @@ fn matching_element_ids(
 }
 
 fn failure_matches(failure: &ArtifactGenerationFailure, element: &SemanticElement) -> bool {
+    // f23df2c recorded folders as invalid sources; their summaries come from descendants.
+    if failure.reason_code == "invalid_generation_target" && is_folder_component(element) {
+        return false;
+    }
     failure.project_root == element.project_root
         && failure.semantic_element_id == element.semantic_element_id
         && failure.content_fingerprint == element.content_fingerprint.as_deref().unwrap_or_default()
+}
+
+fn is_folder_component(element: &SemanticElement) -> bool {
+    matches!(element.element_kind.as_str(), "folder" | "directory")
 }
 
 fn failure_matches_elements(

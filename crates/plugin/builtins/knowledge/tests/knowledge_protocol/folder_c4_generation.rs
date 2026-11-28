@@ -8,6 +8,7 @@ struct FolderSummaryBroker {
     storage: MemoryStorageBroker,
     submissions: Mutex<Vec<Value>>,
     completed: Mutex<HashSet<String>>,
+    missing_source_text: Mutex<bool>,
 }
 
 impl HostCapabilityBroker for FolderSummaryBroker {
@@ -30,6 +31,16 @@ impl HostCapabilityBroker for FolderSummaryBroker {
             request.capability_id.as_str(),
             request.input["operation"].as_str(),
         ) {
+            ("runtime.project_execution", Some("submit"))
+                if *self.missing_source_text.lock().unwrap() =>
+            {
+                Err(HostCapabilityError::new(
+                    "runtime.project_execution",
+                    "host_capability_execution_failed",
+                    "source `src/read.rs` is missing; expected readable indexed source text",
+                    false,
+                ))
+            }
             ("runtime.project_execution", Some("submit")) => {
                 let input = request.input["input"].clone();
                 let job_id = input["semantic_element_id"].clone();
@@ -120,8 +131,8 @@ fn folder_source(id: &str, path: &str, parent: Option<&str>, kind: &str) -> Sema
     element.name = path.rsplit('/').next().unwrap().into();
     element.element_kind = kind.into();
     element.parent_element_id = parent.map(str::to_owned);
-    element.content_fingerprint = Some("fp1:0000000000000001:folder-fixture".into());
-    if kind != "folder" {
+    if !matches!(kind, "folder" | "directory") {
+        element.content_fingerprint = Some("fp1:0000000000000001:folder-fixture".into());
         element.start_line = Some(1);
         element.end_line = Some(20);
     }
@@ -185,7 +196,7 @@ fn ensure_folder(system: &PluginSystem, target: &str) -> Value {
     invoke_value(
         system,
         ENSURE_C4_EXPORT_ID,
-        json!({"project_root":"/project", "target_id":target}),
+        json!({"project_root":"/project", "target_path":target}),
     )
 }
 
@@ -194,8 +205,23 @@ fn nested_folder_c4_stays_pending_until_file_summaries_publish() {
     let workspace = tempfile::tempdir().unwrap();
     let broker = Arc::new(FolderSummaryBroker::default());
     seed_folder_scope(&broker);
+    broker.storage.sync_elements(
+        "/project",
+        vec![folder_source(
+            "folder:empty",
+            "src/empty",
+            Some("folder:src"),
+            "folder",
+        )],
+    );
     let system = start_folder_knowledge(&workspace, broker.clone());
-    let pending = ensure_folder(&system, "folder:src");
+    let pending = ensure_folder(&system, "src");
+    assert!(
+        broker
+            .rows_in("knowledge_functional_artifact_failures")
+            .is_empty(),
+        "folders must aggregate children, never record source-generation failures"
+    );
     assert_eq!(
         pending["status"],
         "pending",
@@ -210,11 +236,6 @@ fn nested_folder_c4_stays_pending_until_file_summaries_publish() {
     assert_eq!(
         broker.rows_in("knowledge_functional_artifact_jobs").len(),
         3
-    );
-    assert!(
-        broker
-            .rows_in("knowledge_functional_artifact_failures")
-            .is_empty()
     );
     assert_partial_publication(&system, &broker);
     assert_finished_folder(&system, &broker);
@@ -244,7 +265,7 @@ fn assert_partial_publication(system: &PluginSystem, broker: &FolderSummaryBroke
         json!({"delivery_id":"folder-c4-poll","scheduled_at_unix_seconds":0}),
     );
     assert_eq!(polled["completed"], 1);
-    let response = ensure_folder(system, "folder:src");
+    let response = ensure_folder(system, "src");
     assert_eq!(response["status"], "pending");
     assert_pending_files(&response, &["file:send", "file:store"]);
     assert_eq!(
@@ -266,7 +287,7 @@ fn assert_finished_folder(system: &PluginSystem, broker: &FolderSummaryBroker) {
     );
     assert_eq!(polled["completed"], 2);
     assert_eq!(polled["pending"], 0);
-    let ready = ensure_folder(system, "folder:src");
+    let ready = ensure_folder(system, "src");
     assert_eq!(ready["status"], "ready", "{ready}");
     let body = ready["document"]["content"].as_str().unwrap();
     assert!(
@@ -274,7 +295,7 @@ fn assert_finished_folder(system: &PluginSystem, broker: &FolderSummaryBroker) {
         "{body}"
     );
     assert!(body.contains("Job: Store sensor history"), "{body}");
-    assert!(!body.contains("Not generated yet"), "{body}");
+    assert_eq!(body.matches("**Job:**").count(), 2, "{body}");
     assert_child_links(system, body);
     assert!(
         broker
@@ -292,13 +313,13 @@ fn assert_child_links(system: &PluginSystem, body: &str) {
         body.contains("href='Lumvise Knowledge/project/Reports/src/alpha/C4 Architecture'"),
         "{body}"
     );
-    let child = ensure_folder(system, "folder:alpha");
+    let child = ensure_folder(system, "src/alpha");
     assert_eq!(child["status"], "ready", "{child}");
     assert_eq!(
         child["document"]["metadata"]["obsidian"]["path"],
         "src/alpha/C4 Architecture.md"
     );
-    let nested = ensure_folder(system, "folder:nested");
+    let nested = ensure_folder(system, "src/alpha/nested");
     assert_eq!(nested["status"], "ready", "{nested}");
     let body = nested["document"]["content"].as_str().unwrap();
     assert!(body.contains("Job: Read sensor samples"), "{body}");
@@ -306,26 +327,132 @@ fn assert_child_links(system: &PluginSystem, body: &str) {
 }
 
 #[test]
-fn folder_c4_records_ungeneratable_components_instead_of_reporting_ready() {
+fn folder_c4_ignores_stale_invalid_folder_failures_without_retry() {
     let workspace = tempfile::tempdir().unwrap();
     let broker = Arc::new(FolderSummaryBroker::default());
-    let mut empty = folder_source("folder:empty", "src/empty", Some("folder:src"), "folder");
-    empty.content_fingerprint = None;
     broker.storage.sync_elements(
         "/project",
-        vec![folder_source("folder:src", "src", None, "folder"), empty],
+        vec![
+            folder_source("folder:src", "src", None, "folder"),
+            folder_source("folder:empty", "src/empty", Some("folder:src"), "folder"),
+            folder_source("file:read", "src/read.rs", Some("folder:src"), "file"),
+        ],
     );
+    seed_stale_folder_failure(&broker);
     let system = start_folder_knowledge(&workspace, broker.clone());
-    let response = ensure_folder(&system, "folder:src");
-    assert_eq!(response["status"], "not_ready");
-    assert!(broker.submitted_ids().is_empty());
-    let failures = broker.rows_in("knowledge_functional_artifact_failures");
-    assert_eq!(failures.len(), 1);
-    assert_eq!(failures[0]["semantic_element_id"], "folder:empty");
-    assert_eq!(failures[0]["reason_code"], "invalid_generation_target");
+    let pending = ensure_folder(&system, "src");
+    broker.completed.lock().unwrap().insert("file:read".into());
+    let response = ensure_folder(&system, "src");
+    assert_eq!(response["status"], "ready", "{response}");
+    assert_eq!(pending["failed_element_ids"], json!([]), "{pending}");
+    assert_eq!(broker.submitted_ids(), ["file:read"]);
     system.stop(PLUGIN_ID).unwrap();
     system.uninstall(PLUGIN_ID).unwrap();
     make_tree_writable(workspace.path());
+}
+
+fn seed_stale_folder_failure(broker: &FolderSummaryBroker) {
+    let client = hex::encode(Sha256::digest(b"signed-knowledge-test-client"));
+    broker.storage.rows.lock().unwrap().insert(
+        (PLUGIN_ID.into(), "knowledge_functional_artifact_failures".into()),
+        BTreeMap::from([(format!("client:{client}:/project\0folder:empty"), json!({
+            "project_root":"/project", "semantic_element_id":"folder:empty",
+            "content_fingerprint":"", "reason_code":"invalid_generation_target",
+            "reason":"Folder src/empty has lines None..None and fingerprint None; expected indexed source text"
+        }))]),
+    );
+    assert_eq!(
+        broker
+            .rows_in("knowledge_functional_artifact_failures")
+            .len(),
+        1
+    );
+}
+
+#[test]
+fn folder_c4_records_ungeneratable_files() {
+    for path in ["src/read.rs", "src/read.bin"] {
+        let workspace = tempfile::tempdir().unwrap();
+        let broker = Arc::new(FolderSummaryBroker::default());
+        let mut source = folder_source("file:read", path, Some("folder:src"), "file");
+        if path.ends_with(".rs") {
+            source.start_line = None;
+            source.end_line = None;
+        }
+        broker.storage.sync_elements(
+            "/project",
+            vec![folder_source("folder:src", "src", None, "folder"), source],
+        );
+        let system = start_folder_knowledge(&workspace, broker.clone());
+        assert_ungeneratable_file_recorded(&system, &broker);
+        system.stop(PLUGIN_ID).unwrap();
+        system.uninstall(PLUGIN_ID).unwrap();
+        make_tree_writable(workspace.path());
+    }
+}
+
+fn assert_ungeneratable_file_recorded(system: &PluginSystem, broker: &FolderSummaryBroker) {
+    let response = ensure_folder(system, "src");
+    assert_eq!(response["status"], "not_ready");
+    assert_eq!(response["reason_code"], "invalid_generation_target");
+    assert!(broker.submitted_ids().is_empty());
+    let failures = broker.rows_in("knowledge_functional_artifact_failures");
+    assert_eq!(failures.len(), 1);
+    assert_eq!(failures[0]["semantic_element_id"], "file:read");
+    assert_eq!(failures[0]["reason_code"], "invalid_generation_target");
+    assert_eq!(ensure_folder(system, "src")["status"], "not_ready");
+    assert_eq!(
+        broker.rows_in("knowledge_functional_artifact_failures"),
+        failures
+    );
+}
+
+#[test]
+fn folder_c4_requires_explicit_retry_when_source_text_becomes_available() {
+    let workspace = tempfile::tempdir().unwrap();
+    let broker = Arc::new(FolderSummaryBroker::default());
+    broker.storage.sync_elements(
+        "/project",
+        vec![
+            folder_source("folder:src", "src", None, "folder"),
+            folder_source("file:read", "src/read.rs", Some("folder:src"), "file"),
+        ],
+    );
+    let system = start_folder_knowledge(&workspace, broker.clone());
+    *broker.missing_source_text.lock().unwrap() = true;
+    let failed = ensure_folder(&system, "src");
+    assert_eq!(failed["status"], "not_ready", "{failed}");
+    assert_eq!(
+        failed["reason_code"],
+        "submit_host_capability_execution_failed"
+    );
+    let failures = broker.rows_in("knowledge_functional_artifact_failures");
+    assert_eq!(failures.len(), 1);
+    assert_eq!(failures[0]["semantic_element_id"], "file:read");
+    *broker.missing_source_text.lock().unwrap() = false;
+    assert_file_retry_required(&system, &broker);
+    system.stop(PLUGIN_ID).unwrap();
+    system.uninstall(PLUGIN_ID).unwrap();
+    make_tree_writable(workspace.path());
+}
+
+fn assert_file_retry_required(system: &PluginSystem, broker: &FolderSummaryBroker) {
+    assert_eq!(ensure_folder(system, "src")["status"], "not_ready");
+    assert!(broker.submitted_ids().is_empty());
+    let response = invoke_value(
+        system,
+        ENSURE_C4_EXPORT_ID,
+        json!({"project_root":"/project", "target_path":"src", "retry_failed":true}),
+    );
+    assert_eq!(response["status"], "pending", "{response}");
+    assert_eq!(broker.submitted_ids(), ["file:read"]);
+    assert!(
+        broker
+            .rows_in("knowledge_functional_artifact_failures")
+            .is_empty()
+    );
+    broker.completed.lock().unwrap().insert("file:read".into());
+    assert_eq!(ensure_folder(system, "src")["status"], "ready");
 }
 
 #[test]
@@ -334,11 +461,11 @@ fn folder_c4_remains_pending_when_summaries_exist_but_submitted_jobs_are_running
     let broker = Arc::new(FolderSummaryBroker::default());
     seed_folder_scope(&broker);
     let system = start_folder_knowledge(&workspace, broker.clone());
-    assert_eq!(ensure_folder(&system, "folder:src")["status"], "pending");
+    assert_eq!(ensure_folder(&system, "src")["status"], "pending");
     for id in ["file:read", "file:send", "file:store"] {
         create_available_summary(&system, id);
     }
-    let response = ensure_folder(&system, "folder:src");
+    let response = ensure_folder(&system, "src");
     assert_eq!(response["status"], "pending");
     assert_pending_files(&response, &["file:read", "file:send", "file:store"]);
     assert_eq!(
@@ -383,7 +510,7 @@ fn folder_c4_respects_the_existing_120_element_scope_budget() {
     }));
     broker.storage.sync_elements("/project", elements);
     let system = start_folder_knowledge(&workspace, broker.clone());
-    let response = ensure_folder(&system, "folder:src");
+    let response = ensure_folder(&system, "src");
     assert_eq!(response["status"], "pending", "{response}");
     assert_eq!(broker.submitted_ids().len(), 118);
     assert_eq!(broker.submitted_ids().last().unwrap(), "file:117");
