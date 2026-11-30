@@ -16,7 +16,6 @@ use crate::llm_providers::tool_invocation::mcp_message_url;
 use crate::llm_providers::{LlmProviderCapabilities, LlmRequest, LlmResponse, LlmStreamEvent};
 use crate::process::StreamControl;
 use serde_json::json;
-use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::Mutex;
@@ -777,23 +776,12 @@ fn codex_client_config_args(config: &LlmProviderConfig, request: &LlmRequest) ->
 }
 
 fn codex_mcp_server_args(request: &LlmRequest) -> Vec<String> {
-    let requested = request
+    // CODEX_HOME already omits personal servers; disabling them here recreates
+    // transportless entries that Codex rejects before executing the prompt.
+    request
         .mcp_servers
         .iter()
-        .map(|server| server.name.as_str())
-        .collect::<BTreeSet<_>>();
-    let disabled = load_codex_active_mcp_server_names()
-        .into_iter()
-        .filter(|name| !requested.contains(name.as_str()))
-        .map(|name| format!("mcp_servers.{name}.enabled=false"))
-        .flat_map(|entry| ["-c".to_string(), entry]);
-    disabled
-        .chain(
-            request
-                .mcp_servers
-                .iter()
-                .flat_map(codex_mcp_server_config_args),
-        )
+        .flat_map(codex_mcp_server_config_args)
         .collect()
 }
 
@@ -810,85 +798,6 @@ fn codex_mcp_server_config_args(server: &crate::llm_providers::LlmMcpServerConfi
     .into_iter()
     .flat_map(|entry| ["-c".to_string(), entry])
     .collect()
-}
-
-fn load_codex_active_mcp_server_names() -> Vec<String> {
-    let Some(config_path) = resolve_codex_config_path() else {
-        return Vec::new();
-    };
-    let Ok(config) = std::fs::read_to_string(config_path) else {
-        return Vec::new();
-    };
-    parse_codex_active_mcp_servers(&config)
-}
-
-fn resolve_codex_config_path() -> Option<PathBuf> {
-    resolve_existing_codex_home().map(|home| home.join("config.toml"))
-}
-
-fn parse_codex_active_mcp_servers(config: &str) -> Vec<String> {
-    let mut servers = Vec::new();
-    let mut current_server = None;
-    for raw_line in config.lines() {
-        let line = strip_toml_comment(raw_line);
-        let trimmed = line.trim();
-        if trimmed.starts_with('[') && trimmed.ends_with(']') {
-            current_server = parse_codex_mcp_header(trimmed);
-            if let Some(name) = &current_server {
-                servers.push((name.clone(), true));
-            }
-            continue;
-        }
-        if trimmed.starts_with("enabled")
-            && trimmed.contains("false")
-            && let Some(name) = current_server.as_deref()
-            && let Some((_, enabled)) = servers.iter_mut().find(|(server, _)| server == name)
-        {
-            *enabled = false;
-        }
-    }
-    servers
-        .into_iter()
-        .filter_map(|(name, enabled)| {
-            (enabled && codex_bare_config_key_segment(&name)).then_some(name)
-        })
-        .collect()
-}
-
-fn parse_codex_mcp_header(trimmed: &str) -> Option<String> {
-    let section = trimmed.trim_start_matches('[').trim_end_matches(']').trim();
-    let rest = section.strip_prefix("mcp_servers.")?;
-    if rest.contains('.') || rest.is_empty() {
-        return None;
-    }
-    Some(rest.trim_matches('"').to_string())
-}
-
-fn strip_toml_comment(line: &str) -> String {
-    let mut in_string = false;
-    let mut escaped = false;
-    let mut result = String::new();
-    for ch in line.chars() {
-        if in_string {
-            result.push(ch);
-            if escaped {
-                escaped = false;
-            } else if ch == '\\' {
-                escaped = true;
-            } else if ch == '"' {
-                in_string = false;
-            }
-            continue;
-        }
-        if ch == '#' {
-            break;
-        }
-        if ch == '"' {
-            in_string = true;
-        }
-        result.push(ch);
-    }
-    result
 }
 
 fn codex_bare_config_key_segment(value: &str) -> bool {

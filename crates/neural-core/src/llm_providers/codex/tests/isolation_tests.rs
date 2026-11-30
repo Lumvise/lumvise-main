@@ -18,7 +18,17 @@ impl FakeCodexLogin {
         std::fs::write(folder.path().join("personal/auth.json"), "fixture-login").unwrap();
         std::fs::write(
             folder.path().join("personal/config.toml"),
-            "[mcp_servers.lovable]\nurl = 'https://mcp.lovable.dev/mcp'\n",
+            r#"[mcp_servers.background-job]
+command = "uvx"
+args = ["mcp-background-job"]
+[mcp_servers.background-job.env]
+TOKEN = "personal-secret"
+[mcp_servers.lovable]
+url = "https://mcp.lovable.dev/mcp"
+[mcp_servers."quoted.server"]
+command = "personal-tool"
+env = { TOKEN = "inline-secret" }
+"#,
         )
         .unwrap();
         std::fs::write(folder.path().join("codex"), Self::script()).unwrap();
@@ -52,6 +62,8 @@ esac
 [ "$PWD" != "$LUMVISE_CODEX_LOGIN_FIXTURE" ] || exit 92
 cmp "$CODEX_HOME/auth.json" "$LUMVISE_CODEX_LOGIN_FIXTURE/personal/auth.json" || exit 93
 if grep -q 'lovable' "$CODEX_HOME/config.toml"; then exit 94; fi
+cp "$CODEX_HOME/config.toml" "$LUMVISE_CODEX_LOGIN_FIXTURE/spawn-config.toml"
+printf '%s\n' "$@" > "$LUMVISE_CODEX_LOGIN_FIXTURE/spawn-args"
 while [ "$#" -gt 0 ]; do
   if [ "$1" = '-o' ]; then shift; printf 'isolated summary' > "$1"; fi
   shift
@@ -60,14 +72,27 @@ printf '%s\n' '{"type":"item.completed","item":{"type":"agent_message","text":"i
 "#
     }
 
-    fn verify_in_child(&self) {
+    fn verify_in_child(&self, test_name: &str) {
         let output = std::process::Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", "llm_providers::codex::tests::isolation_tests::codex_generation_turns_isolate_personal_config_and_preserve_auth", "--nocapture"])
+            .args(["--exact", test_name, "--nocapture"])
             .env("LUMVISE_CODEX_LOGIN_FIXTURE", self.folder.path())
+            .env("TMPDIR", self.folder.path())
             .env("CODEX_HOME", self.folder.path().join("personal"))
-            .env("CLAUDE_CONFIG_DIR", self.folder.path().join("claude-personal"))
+            .env(
+                "CLAUDE_CONFIG_DIR",
+                self.folder.path().join("claude-personal"),
+            )
+            .env(
+                "PATH",
+                format!(
+                    "{}:{}",
+                    self.folder.path().display(),
+                    std::env::var("PATH").unwrap_or_default()
+                ),
+            )
             .current_dir(self.folder.path())
-            .output().unwrap();
+            .output()
+            .unwrap();
         assert!(
             output.status.success(),
             "{}\n{}",
@@ -91,7 +116,9 @@ impl ProviderCallControl for GenerationDeadline {
 #[test]
 fn codex_generation_turns_isolate_personal_config_and_preserve_auth() {
     let Some(fixture) = std::env::var_os("LUMVISE_CODEX_LOGIN_FIXTURE") else {
-        return FakeCodexLogin::new().verify_in_child();
+        return FakeCodexLogin::new().verify_in_child(
+            "llm_providers::codex::tests::isolation_tests::codex_generation_turns_isolate_personal_config_and_preserve_auth",
+        );
     };
     let fixture = PathBuf::from(fixture);
     let mut config = test_config(String::new());
@@ -145,5 +172,52 @@ fn codex_generation_turns_isolate_personal_config_and_preserve_auth() {
     assert_eq!(
         provider.complete(&request).unwrap().content,
         "isolated summary"
+    );
+}
+
+#[test]
+fn codex_spawn_config_excludes_personal_mcp_transports() {
+    let Some(fixture) = std::env::var_os("LUMVISE_CODEX_LOGIN_FIXTURE") else {
+        return FakeCodexLogin::new().verify_in_child(
+            "llm_providers::codex::tests::isolation_tests::codex_spawn_config_excludes_personal_mcp_transports",
+        );
+    };
+    verify_personal_codex_transports(Path::new(&fixture));
+}
+
+fn verify_personal_codex_transports(fixture: &Path) {
+    let mut config = test_config(String::new());
+    config.spawn.as_mut().unwrap().command = "codex".into();
+    config.spawn.as_mut().unwrap().args.clear();
+    let provider = CodexProvider::new(config, Arc::new(NoHttpClient)).unwrap();
+    let mut request = test_request();
+    request.mcp_servers.clear();
+    request.model = Some("generation-model".into());
+    let completion = provider.complete(&request).unwrap();
+    assert_eq!(completion.content, "isolated summary");
+    assert_spawn_config_has_no_personal_servers(fixture);
+    provider
+        .stream(&request, StreamControl::unbounded())
+        .unwrap();
+    assert_spawn_config_has_no_personal_servers(fixture);
+}
+
+fn assert_spawn_config_has_no_personal_servers(fixture: &Path) {
+    let config = std::fs::read_to_string(fixture.join("spawn-config.toml")).unwrap();
+    assert_codex_config_excludes_mcp(&config);
+    let args = std::fs::read_to_string(fixture.join("spawn-args")).unwrap();
+    let lines: Vec<&str> = args.lines().collect();
+    for pair in lines.windows(2).filter(|pair| pair[0] == "-c") {
+        assert_codex_config_excludes_mcp(pair[1]);
+    }
+}
+
+fn assert_codex_config_excludes_mcp(config: &str) {
+    let parsed: toml::Table = config
+        .parse()
+        .expect("spawned Codex config/override must parse");
+    assert!(
+        !parsed.contains_key("mcp_servers"),
+        "personal server in spawned config/override: {config}"
     );
 }

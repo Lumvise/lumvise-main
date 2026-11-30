@@ -52,30 +52,6 @@ fn stateless_stream_returns_when_descendant_keeps_stdout_open() {
 }
 
 #[test]
-fn parse_active_codex_mcp_servers_ignores_disabled_and_nested_sections() {
-    let config = r#"
-[mcp_servers.context7]
-enabled = true
-
-[mcp_servers.lumvise-assistant]
-url = "http://127.0.0.1"
-
-[mcp_servers.disabled-one]
-enabled = false
-
-[mcp_servers.context7.tools.lookup]
-approval_mode = "approve"
-"#;
-
-    let servers = parse_codex_active_mcp_servers(config);
-
-    assert_eq!(
-        servers,
-        vec!["context7".to_string(), "lumvise-assistant".to_string()]
-    );
-}
-
-#[test]
 fn isolated_codex_config_keeps_only_engine_tables() {
     let config = r#"
 model = "gpt-5"
@@ -365,13 +341,6 @@ fn codex_home_precedence_and_platform_fallback() {
             expected.map(PathBuf::from)
         );
     }
-}
-
-#[test]
-fn codex_config_path_uses_the_resolved_home() {
-    let home = resolve_existing_codex_home();
-    let config = resolve_codex_config_path();
-    assert_eq!(config, home.map(|path| path.join("config.toml")));
 }
 
 struct CancelledCodexCall;

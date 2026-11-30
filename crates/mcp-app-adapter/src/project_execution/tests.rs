@@ -42,14 +42,11 @@ impl FakeGenerationCli {
         Self { folder }
     }
 
-    fn verify_in_child(&self) {
-        let output = std::process::Command::new(std::env::current_exe().unwrap())
-            .args([
-                "--exact",
-                "project_execution::tests::generation_commands_isolate_personal_mcp_and_keep_login",
-                "--nocapture",
-            ])
+    fn verify_in_child(&self, test_name: &str) {
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", test_name, "--nocapture"])
             .env("LUMVISE_GENERATION_FIXTURE", self.folder.path())
+            .env("TMPDIR", self.folder.path())
             .env("CODEX_HOME", self.folder.path().join("user-codex"))
             .env("CLAUDE_CONFIG_DIR", self.folder.path().join("user-claude"))
             .env(
@@ -63,8 +60,14 @@ impl FakeGenerationCli {
             .env_remove("LUMVISE_NATIVE_LLM_CODEX_COMMAND")
             .env_remove("LUMVISE_NATIVE_LLM_CLAUDE_COMMAND")
             .current_dir(self.folder.path().join("project"))
-            .output()
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
             .unwrap();
+        // An active MCP connection keeps its input open for the entire generation.
+        let _protocol_input = child.stdin.take().unwrap();
+        let output = child.wait_with_output().unwrap();
         assert!(
             output.status.success(),
             "{}\n{}",
@@ -78,7 +81,9 @@ impl FakeGenerationCli {
 #[test]
 fn generation_commands_isolate_personal_mcp_and_keep_login() {
     let Some(fixture) = std::env::var_os("LUMVISE_GENERATION_FIXTURE") else {
-        return FakeGenerationCli::new().verify_in_child();
+        return FakeGenerationCli::new().verify_in_child(
+            "project_execution::tests::generation_commands_isolate_personal_mcp_and_keep_login",
+        );
     };
     let fixture = PathBuf::from(fixture);
     let runtime = tokio::runtime::Builder::new_current_thread()
@@ -128,6 +133,52 @@ fn generation_commands_isolate_personal_mcp_and_keep_login() {
             "isolated login directory leaked"
         );
     }
+}
+
+#[cfg(unix)]
+#[test]
+fn generation_clis_receive_eof_while_mcp_stdin_stays_open() {
+    let Some(fixture) = std::env::var_os("LUMVISE_GENERATION_FIXTURE") else {
+        return FakeGenerationCli::new().verify_in_child(
+            "project_execution::tests::generation_clis_receive_eof_while_mcp_stdin_stays_open",
+        );
+    };
+    verify_eof_generation_clis(Path::new(&fixture));
+}
+
+#[cfg(unix)]
+fn verify_eof_generation_clis(fixture: &Path) {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let mut failures = Vec::new();
+    for engine in [NativeLlmEngine::Codex, NativeLlmEngine::Claude] {
+        if let Err(error) = verify_eof_generation_cli(&runtime, engine, fixture) {
+            failures.push(format!("{}: {error}", engine.name()));
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+#[cfg(unix)]
+fn verify_eof_generation_cli(
+    runtime: &tokio::runtime::Runtime,
+    engine: NativeLlmEngine,
+    fixture: &Path,
+) -> Result<(), String> {
+    let project = fixture.join("project");
+    let output_path = fixture.join("output.json");
+    let (command, _isolation) = engine
+        .generation_command(&project, &output_path, "analyze source".into())
+        .unwrap();
+    let output = runtime.block_on(native_command::capture_native_command(
+        command,
+        Duration::from_millis(800),
+    ))?;
+    assert!(output.status.success(), "{}: {:?}", engine.name(), output);
+    assert_eq!(output.stdout, b"{\"result\":\"generated summary\"}\n");
+    Ok(())
 }
 
 #[test]

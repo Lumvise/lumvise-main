@@ -23,4 +23,6 @@ case "$0" in
     [ -r "$CLAUDE_CONFIG_DIR/.credentials.json" ] || fail 'Claude login home lost'
     ;;
 esac
+# Match headless CLIs that read additional input before generating their answer.
+cat > /dev/null
 printf '%s\n' '{"result":"generated summary"}'
