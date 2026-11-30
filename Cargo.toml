@@ -121,6 +121,10 @@ opt-level = 2
 [profile.dev.package.lumvise-app-core]
 opt-level = 2
 
+# Complete semantic snapshots cross this codec on every analysis cache miss.
+[profile.dev.package.lumvise-plugin-protocol]
+opt-level = 2
+
 # Image fingerprint resizing otherwise dominates development imports.
 [profile.dev.package.image]
 opt-level = 2
