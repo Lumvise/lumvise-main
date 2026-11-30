@@ -12,6 +12,9 @@ use std::path::Path;
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::thread::{self, JoinHandle};
 
+#[path = "bridge_only_routing/scoped_catalog.rs"]
+mod scoped_catalog;
+
 #[derive(Debug, PartialEq)]
 struct BridgeRequest {
     request_line: String,
@@ -456,10 +459,7 @@ fn discovery_exposes_background_context_answers_without_starting_a_session() {
             "input_schema":{"type":"object"},"availability":"ready"
         }));
     }
-    let bridge = FakeBridge::start(vec![
-        BridgeResponse::Json(surface),
-        BridgeResponse::Json(assistant_scoped_surface()),
-    ]);
+    let bridge = FakeBridge::start(vec![BridgeResponse::Json(surface)]);
     let root = tempfile::tempdir().unwrap();
     let (server, _owner) = server_for_bridge(&bridge.base_url, root.path());
     let result = response_value(
@@ -673,7 +673,7 @@ fn assert_catalog_guidance(server: &lumvise_mcp_core::LumviseMcpServer, expected
 }
 
 #[test]
-fn stable_assistant_catalog_routes_named_and_generic_calls_through_the_session_binding() {
+fn bound_assistant_catalog_routes_named_and_generic_calls_through_the_session_binding() {
     let completed = |output_json: &[u8]| AppBridgeInvocationResponseV3 {
         protocol_major: APP_BRIDGE_PROTOCOL_MAJOR,
         request_id: "fixture".into(),
@@ -689,7 +689,6 @@ fn stable_assistant_catalog_routes_named_and_generic_calls_through_the_session_b
         completed(br#"{"decision":"assistant_segment_accepted","playback":{"accepted":true}}"#);
     let fake_bridge = FakeBridge::start(vec![
         BridgeResponse::Json(assistant_plugin_surface()),
-        BridgeResponse::Json(assistant_scoped_surface()),
         BridgeResponse::Protobuf(started.encode_to_vec()),
         BridgeResponse::Json(assistant_plugin_surface()),
         BridgeResponse::Json(assistant_scoped_surface()),
@@ -761,13 +760,14 @@ fn stable_assistant_catalog_routes_named_and_generic_calls_through_the_session_b
         "{generic_response}"
     );
     assert_eq!(
-        initial_catalog["result"]["tools"],
-        catalog["result"]["tools"]
+        initial_catalog["result"]["tools"].as_array().unwrap().len(),
+        5,
+        "regular catalog contains four meta tools and Assistant start"
     );
     let requests = fake_bridge.finish();
-    let start = AppBridgeInvocationRequestV3::decode(requests[2].body.as_slice()).unwrap();
-    let respond = AppBridgeInvocationRequestV3::decode(requests[5].body.as_slice()).unwrap();
-    let generic = AppBridgeInvocationRequestV3::decode(requests[6].body.as_slice()).unwrap();
+    let start = AppBridgeInvocationRequestV3::decode(requests[1].body.as_slice()).unwrap();
+    let respond = AppBridgeInvocationRequestV3::decode(requests[4].body.as_slice()).unwrap();
+    let generic = AppBridgeInvocationRequestV3::decode(requests[5].body.as_slice()).unwrap();
     assert_eq!(generic.scope_id.as_deref(), Some("assistant_session"));
     assert_eq!(generic.scope_epoch, Some(27));
     assert_eq!(generic.owner_id, "builtin.assistant");

@@ -183,10 +183,7 @@ impl LumviseMcpApplication {
         for tool in &mut bridge_tools {
             expose_session_driver(tool);
         }
-        if bridge_tools
-            .iter()
-            .any(|tool| tool["name"] == START_ASSISTANT_TOOL)
-        {
+        if self.bound_assistant_session()?.is_some() {
             let mut scoped_tools = self
                 .app_bridge
                 .scoped_plugin_tools(ASSISTANT_SCOPE_ID)

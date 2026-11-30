@@ -105,7 +105,7 @@ impl Drop for CompiledMcpFixture {
 }
 
 #[test]
-fn assistant_catalog_includes_knowledge_structure_reads() {
+fn assistant_catalog_includes_all_scoped_knowledge_aliases() {
     let manifest: PluginManifest = serde_json::from_str(include_str!(
         "../../plugin/builtins/knowledge/lumvise-plugin-manifest.json"
     ))
@@ -123,7 +123,18 @@ fn assistant_catalog_includes_knowledge_structure_reads() {
         .plugin_endpoints()
         .scoped_mcp_tools("assistant_session")
         .unwrap();
-    for name in ["knowledge.get_tree", "knowledge.get_dependencies"] {
+    for name in [
+        "knowledge.create",
+        "knowledge.find_elements",
+        "knowledge.get",
+        "knowledge.get_dependencies",
+        "knowledge.get_element",
+        "knowledge.get_tree",
+        "knowledge.list_dependents",
+        "knowledge.list_for_element",
+        "knowledge.search",
+        "knowledge.update",
+    ] {
         assert!(
             catalog.iter().any(|tool| tool.tool_name == name),
             "missing {name}"
