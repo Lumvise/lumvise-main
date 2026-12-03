@@ -2,9 +2,10 @@ use crate::config::SpawnConfig;
 use crate::error::{NeuralError, Result};
 use crate::process::{
     ProcessFailureDiagnostics, SpawnedEnvelope, SpawnedEnvelopeKind, StreamControl,
+    SupervisedChild, await_pipe, cli_command, read_pipe, write_stdin,
 };
 use prost::Message;
-use std::io::{BufReader, Read, Write};
+use std::io::{self, BufReader, Read};
 use std::process::{Command, Stdio};
 use std::sync::mpsc;
 use std::thread;
@@ -90,36 +91,40 @@ impl SpawnedWorker {
         on_envelope: &mut dyn FnMut(SpawnedEnvelope) -> Result<()>,
     ) -> Result<()> {
         request.require_supported_major()?;
+        let mut deadline = WorkerDeadline::new(self, Some(control));
         let mut child = spawn_child(self.command_builder(), &self.config)?;
-        write_child_stdin(&mut child, framed_envelope(&request), &self.config)?;
-        let stdout = take_child_stdout(&mut child)?;
-        let receiver = spawn_frame_reader(stdout);
-        consume_protobuf_stream(
-            &mut child,
-            &self.config,
-            self.deadline,
-            &request,
-            control,
-            receiver,
-            on_envelope,
-        )
+        let receiver = spawn_frame_reader(take_child_stdout(&mut child)?);
+        let _stderr = read_pipe(child.stderr.take().expect("piped worker stderr"));
+        let result =
+            write_child_stdin(&mut child, framed_envelope(&request), &deadline).and_then(|()| {
+                consume_protobuf_stream(&mut child, &mut deadline, &request, receiver, on_envelope)
+            });
+        match result {
+            Err(NeuralError::ProcessCancelled { .. }) => Ok(()),
+            result => result,
+        }
     }
 
     fn run_bytes(&self, input: Vec<u8>) -> Result<ProcessOutput> {
+        let deadline = WorkerDeadline::new(self, None);
         let mut child = spawn_child(self.command_builder(), &self.config)?;
-        write_child_stdin(&mut child, input, &self.config)?;
         let readers = start_output_readers(&mut child)?;
-        wait_with_timeout(
-            child,
-            readers,
-            &self.config,
-            self.deadline,
-            self.reported_deadline,
-        )
+        write_child_stdin(&mut child, input, &deadline)?;
+        let stdout = receive_pipe(&readers.stdout, &deadline, "stdout")?;
+        let stderr = receive_pipe(&readers.stderr, &deadline, "stderr")?;
+        let status = wait_for_exit(&mut child, &deadline)?;
+        if status.success() {
+            return Ok(ProcessOutput { stdout });
+        }
+        Err(NeuralError::ProcessFailed {
+            command: self.config.display_command(),
+            status: status.to_string(),
+            diagnostics: ProcessFailureDiagnostics::from_streams(&stdout, &stderr),
+        })
     }
 
     fn command_builder(&self) -> Command {
-        let mut command = Command::new(&self.config.command);
+        let mut command = cli_command(&self.config.command, &[]);
         command.args(&self.config.args);
         command.stdin(Stdio::piped());
         command.stdout(Stdio::piped());
@@ -189,31 +194,22 @@ fn spawn_frame_reader(
 }
 
 fn consume_protobuf_stream(
-    child: &mut std::process::Child,
-    config: &SpawnConfig,
-    deadline: Duration,
+    child: &mut SupervisedChild,
+    deadline: &mut WorkerDeadline<'_>,
     request: &SpawnedEnvelope,
-    control: StreamControl,
     receiver: mpsc::Receiver<Result<Option<Vec<u8>>>>,
     on_envelope: &mut dyn FnMut(SpawnedEnvelope) -> Result<()>,
 ) -> Result<()> {
-    let started = Instant::now();
-    let mut event_count = 0;
     loop {
-        timeout_child_if_needed(child, config, deadline, deadline, started)?;
-        if control.should_cancel_after(event_count) {
-            terminate_child(child);
-            return Ok(());
-        }
-        match receiver.recv_timeout(std::time::Duration::from_millis(5)) {
+        match receiver.recv_timeout(deadline.remaining()?) {
             Ok(Ok(Some(frame))) => {
                 let envelope = decode_envelope(&frame)?;
                 validate_response_envelope(request, &envelope)?;
-                event_count += 1;
+                deadline.event_count += 1;
                 on_envelope(envelope)?;
             }
             Ok(Ok(None)) | Err(mpsc::RecvTimeoutError::Disconnected) => {
-                return wait_for_running_child_success(child, config);
+                return wait_for_running_child_success(child, deadline);
             }
             Ok(Err(error)) => return Err(error),
             Err(mpsc::RecvTimeoutError::Timeout) => {}
@@ -250,27 +246,18 @@ fn frame_io_error(source: std::io::Error) -> NeuralError {
 }
 
 fn wait_for_running_child_success(
-    child: &mut std::process::Child,
-    config: &SpawnConfig,
+    child: &mut SupervisedChild,
+    deadline: &WorkerDeadline<'_>,
 ) -> Result<()> {
-    let status = child.wait().map_err(|source| NeuralError::Io {
-        value: config.display_command(),
-        expected: "process exit status".into(),
-        source,
-    })?;
+    let status = wait_for_exit(child, deadline)?;
     if status.success() {
         return Ok(());
     }
     Err(NeuralError::ProcessFailed {
-        command: config.display_command(),
+        command: deadline.config.display_command(),
         status: status.to_string(),
         diagnostics: ProcessFailureDiagnostics::silent(),
     })
-}
-
-fn terminate_child(child: &mut std::process::Child) {
-    let _ = child.kill();
-    let _ = child.wait();
 }
 
 struct ProcessOutput {
@@ -278,17 +265,13 @@ struct ProcessOutput {
 }
 
 struct ProcessReaders {
-    stdout: mpsc::Receiver<std::io::Result<Vec<u8>>>,
-    stderr: mpsc::Receiver<std::io::Result<Vec<u8>>>,
+    stdout: mpsc::Receiver<io::Result<Vec<u8>>>,
+    stderr: mpsc::Receiver<io::Result<Vec<u8>>>,
 }
 
-fn spawn_child(mut command: Command, config: &SpawnConfig) -> Result<std::process::Child> {
-    super::hide_console_window(&mut command);
-    command.spawn().map_err(|source| NeuralError::Io {
-        value: config.display_command(),
-        expected: "spawned process".to_string(),
-        source,
-    })
+fn spawn_child(command: Command, config: &SpawnConfig) -> Result<SupervisedChild> {
+    SupervisedChild::spawn(command)
+        .map_err(|source| worker_io_error(config, "spawned process", source))
 }
 
 fn take_child_stdout(child: &mut std::process::Child) -> Result<std::process::ChildStdout> {
@@ -311,135 +294,110 @@ fn start_output_readers(child: &mut std::process::Child) -> Result<ProcessReader
             expected: "piped process stderr".into(),
         })?;
     Ok(ProcessReaders {
-        stdout: spawn_pipe_reader(stdout),
-        stderr: spawn_pipe_reader(stderr),
+        stdout: read_pipe(stdout),
+        stderr: read_pipe(stderr),
     })
 }
 
-fn spawn_pipe_reader(
-    mut pipe: impl Read + Send + 'static,
-) -> mpsc::Receiver<std::io::Result<Vec<u8>>> {
-    let (sender, receiver) = mpsc::channel();
-    thread::spawn(move || {
-        let mut bytes = Vec::new();
-        let result = pipe.read_to_end(&mut bytes).map(|_| bytes);
-        let _ = sender.send(result);
-    });
-    receiver
+struct WorkerDeadline<'a> {
+    config: &'a SpawnConfig,
+    start: Instant,
+    deadline: Duration,
+    reported_deadline: Duration,
+    stream: Option<StreamControl>,
+    event_count: usize,
+}
+
+impl<'a> WorkerDeadline<'a> {
+    fn new(worker: &'a SpawnedWorker, stream: Option<StreamControl>) -> Self {
+        Self {
+            config: &worker.config,
+            start: Instant::now(),
+            deadline: worker.deadline,
+            reported_deadline: worker.reported_deadline,
+            stream,
+            event_count: 0,
+        }
+    }
+
+    fn remaining(&self) -> Result<Duration> {
+        if self
+            .stream
+            .as_ref()
+            .is_some_and(|control| control.should_cancel_after(self.event_count))
+        {
+            return Err(NeuralError::ProcessCancelled {
+                command: self.config.display_command(),
+            });
+        }
+        let mut remaining = self.deadline.saturating_sub(self.start.elapsed());
+        if let Some(duration) = self.stream.as_ref().and_then(StreamControl::remaining) {
+            remaining = remaining.min(duration);
+        }
+        if remaining.is_zero() {
+            return Err(NeuralError::ProcessTimeout {
+                command: self.config.display_command(),
+                timeout_ms: u64::try_from(self.reported_deadline.as_millis()).unwrap_or(u64::MAX),
+            });
+        }
+        Ok(remaining.min(Duration::from_millis(5)))
+    }
 }
 
 fn write_child_stdin(
-    child: &mut std::process::Child,
+    child: &mut SupervisedChild,
     bytes: Vec<u8>,
-    config: &SpawnConfig,
+    deadline: &WorkerDeadline<'_>,
 ) -> Result<()> {
-    let mut stdin = child
+    let stdin = child
         .stdin
         .take()
         .ok_or_else(|| NeuralError::MissingValue {
-            value: "stdin".to_string(),
-            expected: "piped process stdin".to_string(),
+            value: deadline.config.display_command(),
+            expected: "piped process stdin".into(),
         })?;
-    stdin.write_all(&bytes).map_err(|source| NeuralError::Io {
-        value: config.display_command(),
-        expected: "writable process stdin".to_string(),
-        source,
-    })?;
-    drop(stdin);
+    let writer = write_stdin(stdin, bytes);
+    drop(receive_pipe(&writer, deadline, "writable process stdin")?);
     Ok(())
 }
 
-fn wait_with_timeout(
-    mut child: std::process::Child,
-    readers: ProcessReaders,
-    config: &SpawnConfig,
-    deadline: Duration,
-    reported_deadline: Duration,
-) -> Result<ProcessOutput> {
-    let start = Instant::now();
+fn wait_for_exit(
+    child: &mut SupervisedChild,
+    deadline: &WorkerDeadline<'_>,
+) -> Result<std::process::ExitStatus> {
     loop {
-        if let Err(error) =
-            timeout_child_if_needed(&mut child, config, deadline, reported_deadline, start)
+        let remaining = deadline.remaining()?;
+        if let Some(status) = child
+            .try_wait()
+            .map_err(|source| worker_io_error(deadline.config, "process exit status", source))?
         {
-            drain_output_readers(readers, config)?;
-            return Err(error);
+            return Ok(status);
         }
-        if let Some(status) = child_status(&mut child, config)? {
-            return collect_process_output(status, readers, config);
-        }
-        thread::sleep(std::time::Duration::from_millis(5));
+        thread::sleep(remaining);
     }
 }
 
-fn timeout_child_if_needed(
-    child: &mut std::process::Child,
-    config: &SpawnConfig,
-    deadline: Duration,
-    reported_deadline: Duration,
-    start: Instant,
-) -> Result<()> {
-    if start.elapsed() <= deadline {
-        return Ok(());
-    }
-    let _ = child.kill();
-    let _ = child.wait();
-    Err(NeuralError::ProcessTimeout {
-        command: config.display_command(),
-        timeout_ms: u64::try_from(reported_deadline.as_millis()).unwrap_or(u64::MAX),
-    })
-}
-
-fn child_status(
-    child: &mut std::process::Child,
-    config: &SpawnConfig,
-) -> Result<Option<std::process::ExitStatus>> {
-    child.try_wait().map_err(|source| NeuralError::Io {
-        value: config.display_command(),
-        expected: "process exit status".to_string(),
-        source,
-    })
-}
-
-fn collect_process_output(
-    status: std::process::ExitStatus,
-    readers: ProcessReaders,
-    config: &SpawnConfig,
-) -> Result<ProcessOutput> {
-    let (stdout, stderr) = drain_output_readers(readers, config)?;
-    if status.success() {
-        return Ok(ProcessOutput { stdout });
-    }
-    Err(NeuralError::ProcessFailed {
-        command: config.display_command(),
-        status: status.to_string(),
-        diagnostics: ProcessFailureDiagnostics::from_streams(&stdout, &stderr),
-    })
-}
-
-fn drain_output_readers(
-    readers: ProcessReaders,
-    config: &SpawnConfig,
-) -> Result<(Vec<u8>, Vec<u8>)> {
-    Ok((
-        receive_pipe(readers.stdout, config, "stdout")?,
-        receive_pipe(readers.stderr, config, "stderr")?,
-    ))
-}
-
-fn receive_pipe(
-    receiver: mpsc::Receiver<std::io::Result<Vec<u8>>>,
-    config: &SpawnConfig,
+fn receive_pipe<T>(
+    receiver: &mpsc::Receiver<io::Result<T>>,
+    deadline: &WorkerDeadline<'_>,
     pipe_name: &str,
-) -> Result<Vec<u8>> {
-    receiver
-        .recv()
-        .map_err(|_| NeuralError::MissingValue {
-            value: pipe_name.into(),
-            expected: "spawned process pipe reader result".into(),
-        })?
-        .map_err(|source| NeuralError::Io {
-            value: config.display_command(),
-            expected: format!("readable process {pipe_name}"),
-            source,
-        })
+) -> Result<T> {
+    await_pipe(
+        receiver,
+        &deadline.config.display_command(),
+        pipe_name,
+        || deadline.remaining(),
+    )
 }
+
+fn worker_io_error(config: &SpawnConfig, expected: &str, source: io::Error) -> NeuralError {
+    NeuralError::Io {
+        value: config.display_command(),
+        expected: expected.into(),
+        source,
+    }
+}
+
+#[cfg(all(test, unix))]
+#[path = "spawned_worker_tests.rs"]
+mod tests;

@@ -10,7 +10,13 @@ use std::sync::{Arc, Mutex, MutexGuard, TryLockError};
 use std::time::{Duration, Instant};
 
 type CodexSessionSlot = Mutex<Option<CodexAppServerSession>>;
-pub(super) type CodexSessions = HashMap<String, Arc<CodexSessionSlot>>;
+pub(super) type CodexSessions = HashMap<String, CodexSessionEntry>;
+const MAX_IDLE_CODEX_SERVERS: usize = 8;
+
+pub(super) struct CodexSessionEntry {
+    slot: Arc<CodexSessionSlot>,
+    last_used: Instant,
+}
 
 pub(super) struct CodexInvocation<'a> {
     started: Instant,
@@ -20,7 +26,7 @@ pub(super) struct CodexInvocation<'a> {
 }
 
 impl<'a> CodexInvocation<'a> {
-    fn new(
+    pub(super) fn new(
         timeout: Duration,
         caller: Option<&'a dyn ProviderCallControl>,
         stream: StreamControl,
@@ -41,7 +47,11 @@ impl<'a> CodexInvocation<'a> {
                 command: command.into(),
             });
         }
-        if self.started.elapsed() >= self.timeout
+        if self
+            .stream
+            .remaining()
+            .is_some_and(|remaining| remaining.is_zero())
+            || self.started.elapsed() >= self.timeout
             || self.caller.is_some_and(|caller| caller.is_expired())
         {
             return Err(NeuralError::ProcessTimeout {
@@ -49,6 +59,27 @@ impl<'a> CodexInvocation<'a> {
                 timeout_ms: self.timeout.as_millis() as u64,
             });
         }
+        Ok(())
+    }
+
+    pub(super) fn write(
+        &self,
+        stdin: &mut Option<std::process::ChildStdin>,
+        bytes: Vec<u8>,
+        command: &str,
+    ) -> Result<()> {
+        self.check(command)?;
+        let pipe = stdin.take().ok_or_else(|| super::missing_pipe("stdin"))?;
+        let writer = crate::process::write_stdin(pipe, bytes);
+        *stdin = Some(crate::process::await_pipe(
+            &writer,
+            command,
+            "writable Codex stdin",
+            || {
+                self.check(command)?;
+                Ok(Duration::from_millis(5))
+            },
+        )?);
         Ok(())
     }
 }
@@ -68,15 +99,33 @@ impl CodexProvider {
             .ok_or_else(|| super::missing_spawn("codex"))?
             .timeout();
         let invocation = CodexInvocation::new(timeout, caller, stream);
+        let invocation = &invocation;
+        invocation.check(&self.config.provider_id)?;
+        if request
+            .conversation_id
+            .as_deref()
+            .is_none_or(|id| id.trim().is_empty())
+        {
+            // A one-shot owns its process locally, including failures during initialization.
+            let mut session = CodexAppServerSession::spawn(&self.config, request, invocation)?;
+            return session.run_turn(request, invocation, on_event);
+        }
         let key = codex_app_server_key(request);
         let slot = self.app_server_session_slot(&key)?;
-        let mut session = self.lock_app_server_session(&slot, &invocation)?;
-        self.prepare_app_server_session(&mut session, request, &invocation)?;
-        let active = session.as_mut().ok_or_else(|| missing_session(&key))?;
-        let result = active.run_turn(request, &invocation, on_event);
-        if result.is_err() {
-            session.take();
-        }
+        let result = (|| {
+            let mut session = self.lock_app_server_session(&slot, invocation)?;
+            self.prepare_app_server_session(&mut session, request, invocation)?;
+            let result = session
+                .as_mut()
+                .ok_or_else(|| missing_session(&key))?
+                .run_turn(request, invocation, on_event);
+            if result.is_err() {
+                session.take();
+            }
+            result
+        })();
+        drop(slot);
+        self.release_app_server_session(&key, result.is_err())?;
         result
     }
 
@@ -88,11 +137,29 @@ impl CodexProvider {
             .app_server_sessions
             .lock()
             .map_err(|_| missing_session("poisoned session registry"))?;
-        Ok(Arc::clone(
-            sessions
-                .entry(key.into())
-                .or_insert_with(|| Arc::new(Mutex::new(None))),
-        ))
+        let entry = sessions
+            .entry(key.into())
+            .or_insert_with(|| CodexSessionEntry {
+                slot: Arc::new(Mutex::new(None)),
+                last_used: Instant::now(),
+            });
+        Ok(Arc::clone(&entry.slot))
+    }
+
+    fn release_app_server_session(&self, key: &str, failed: bool) -> Result<()> {
+        let evicted = {
+            let mut sessions = self
+                .app_server_sessions
+                .lock()
+                .map_err(|_| missing_session("poisoned session registry"))?;
+            if let Some(entry) = sessions.get_mut(key) {
+                entry.last_used = Instant::now();
+            }
+            evict_idle_sessions(&mut sessions, failed.then_some(key))
+        };
+        // Dropping an evicted entry kills/reaps its child outside the registry lock.
+        drop(evicted);
+        Ok(())
     }
 
     fn lock_app_server_session<'a>(
@@ -132,6 +199,34 @@ impl CodexProvider {
         )?);
         Ok(())
     }
+}
+
+fn evict_idle_sessions(
+    sessions: &mut CodexSessions,
+    failed: Option<&str>,
+) -> Vec<CodexSessionEntry> {
+    let mut evicted = Vec::new();
+    if let Some(key) = failed.filter(|key| {
+        sessions
+            .get(*key)
+            .is_some_and(|entry| Arc::strong_count(&entry.slot) == 1)
+    }) {
+        evicted.extend(sessions.remove(key));
+    }
+    // A borrowed Arc includes queued callers, so eviction cannot split one conversation.
+    let mut idle = sessions
+        .iter()
+        .filter(|(_, entry)| Arc::strong_count(&entry.slot) == 1)
+        .map(|(key, entry)| (entry.last_used, key.clone()))
+        .collect::<Vec<_>>();
+    idle.sort();
+    let excess = idle.len().saturating_sub(MAX_IDLE_CODEX_SERVERS);
+    evicted.extend(
+        idle.into_iter()
+            .take(excess)
+            .filter_map(|(_, key)| sessions.remove(&key)),
+    );
+    evicted
 }
 
 fn missing_session(value: &str) -> NeuralError {
@@ -199,5 +294,45 @@ mod tests {
                 ..
             })
         ));
+    }
+}
+
+#[cfg(test)]
+mod eviction_regressions {
+    use super::*;
+
+    fn idle_slots() -> CodexSessions {
+        (0..9)
+            .map(|index| {
+                (
+                    index.to_string(),
+                    CodexSessionEntry {
+                        slot: Arc::new(Mutex::new(None)),
+                        last_used: Instant::now() - Duration::from_secs(9 - index),
+                    },
+                )
+            })
+            .collect()
+    }
+
+    #[test]
+    fn borrowed_or_queued_slot_cannot_be_evicted_until_its_last_caller_releases_it() {
+        let mut sessions = idle_slots();
+        let queued = Arc::clone(&sessions["0"].slot);
+        assert!(evict_idle_sessions(&mut sessions, None).is_empty());
+        assert_eq!(sessions.len(), 9);
+        drop(queued);
+        assert_eq!(evict_idle_sessions(&mut sessions, None).len(), 1);
+        assert_eq!(sessions.len(), 8);
+        assert!(!sessions.contains_key("0"));
+    }
+
+    #[test]
+    fn failed_slot_cleanup_keeps_all_eight_healthy_idle_conversations() {
+        let mut sessions = idle_slots();
+        assert_eq!(evict_idle_sessions(&mut sessions, Some("8")).len(), 1);
+        assert_eq!(sessions.len(), 8);
+        assert!(sessions.contains_key("0"));
+        assert!(!sessions.contains_key("8"));
     }
 }

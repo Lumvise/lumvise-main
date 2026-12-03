@@ -2,9 +2,8 @@
 //! JSON-RPC API; Lumvise compiled-plugin transport remains Protobuf.
 use super::persistent::CodexInvocation;
 use super::{
-    CodexStreamState, CodexTurnOutput, codex_app_server_process_args, codex_assistant_workdir,
-    codex_mcp_server_urls, emit_stream_events, isolated_codex_home, missing_pipe, missing_spawn,
-    selected_codex_model, unique_output_path,
+    CodexCliIsolation, CodexStreamState, CodexTurnOutput, codex_app_server_process_args,
+    codex_mcp_server_urls, emit_stream_events, missing_pipe, missing_spawn, selected_codex_model,
 };
 use crate::config::LlmProviderConfig;
 use crate::error::{NeuralError, Result};
@@ -12,20 +11,20 @@ use crate::llm_providers::command_runner::prompt_text;
 use crate::llm_providers::contract::LlmStreamEventSink;
 use crate::llm_providers::{LlmRequest, LlmStreamEvent};
 use crate::process::ProcessFailureDiagnostics;
+use crate::process::{SupervisedChild, cli_command};
 use serde_json::{Value, json};
 use std::collections::VecDeque;
-use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStdin, Command, Stdio};
+use std::process::{ChildStdin, Stdio};
 use std::sync::mpsc;
 use std::time::Duration;
 
 pub(super) struct CodexAppServerSession {
-    child: Child,
-    stdin: ChildStdin,
+    child: SupervisedChild,
+    stdin: Option<ChildStdin>,
     lines: mpsc::Receiver<std::io::Result<String>>,
     reader: Option<std::thread::JoinHandle<()>>,
-    codex_home: Option<PathBuf>,
+    _isolation: CodexCliIsolation,
     stderr_path: PathBuf,
     command_display: String,
     model: Option<String>,
@@ -45,14 +44,11 @@ impl CodexAppServerSession {
             .spawn
             .as_ref()
             .ok_or_else(|| missing_spawn("codex"))?;
-        let workdir = codex_assistant_workdir()?;
-        let mut command = Command::new(&spawn.command);
-        command.current_dir(&workdir);
-        let codex_home = Some(isolated_codex_home(Some(request))?);
-        if let Some(codex_home) = &codex_home {
-            command.env("CODEX_HOME", codex_home);
-        }
-        let stderr_path = unique_output_path("codex-app-server-stderr");
+        let isolation = CodexCliIsolation::for_request(Some(request))?;
+        let workdir = isolation.workdir.clone();
+        let mut command = cli_command(&spawn.command, &[]);
+        isolation.apply(&mut command);
+        let stderr_path = isolation.home.join("app-server-stderr");
         command.args(spawn.args.iter());
         command.args(codex_app_server_process_args(config, request));
         command.stdin(Stdio::piped());
@@ -64,8 +60,7 @@ impl CodexAppServerSession {
                 source,
             })?,
         );
-        crate::process::hide_console_window(&mut command);
-        let mut child = command.spawn().map_err(|source| NeuralError::Io {
+        let mut child = SupervisedChild::spawn(command).map_err(|source| NeuralError::Io {
             value: spawn.display_command(),
             expected: "persistent Codex app-server process".to_string(),
             source,
@@ -78,10 +73,10 @@ impl CodexAppServerSession {
         });
         let mut session = Self {
             child,
-            stdin,
+            stdin: Some(stdin),
             lines: receiver,
             reader: Some(reader),
-            codex_home,
+            _isolation: isolation,
             stderr_path,
             command_display: spawn.display_command(),
             model: selected_codex_model(config, request).map(ToOwned::to_owned),
@@ -107,10 +102,13 @@ impl CodexAppServerSession {
     ) -> Result<CodexTurnOutput> {
         self.ensure_thread(request, invocation, on_event)?;
         let id = self.next_request_id();
-        self.send(json!({"id": id, "method": "turn/start", "params": {
-            "threadId": self.provider_thread_id,
-            "input": [{"type": "text", "text": prompt_text(request)}],
-        }}))?;
+        self.send(
+            json!({"id": id, "method": "turn/start", "params": {
+                "threadId": self.provider_thread_id,
+                "input": [{"type": "text", "text": prompt_text(request)}],
+            }}),
+            invocation,
+        )?;
         let content = self.read_turn(id, invocation, on_event)?;
         Ok(CodexTurnOutput {
             content,
@@ -163,6 +161,7 @@ impl CodexAppServerSession {
         let mut turn = AppServerTurn::default();
         let mut pending = VecDeque::new();
         loop {
+            invocation.check(&self.command_display)?;
             let value = if turn.id.is_some() && !pending.is_empty() {
                 pending.pop_front().expect("pending turn notification")
             } else {
@@ -202,7 +201,7 @@ impl CodexAppServerSession {
             invocation,
         )?;
         response_result(&response)?;
-        self.send(json!({"method": "initialized"}))
+        self.send(json!({"method": "initialized"}), invocation)
     }
 
     fn request(
@@ -212,7 +211,10 @@ impl CodexAppServerSession {
         invocation: &CodexInvocation<'_>,
     ) -> Result<Value> {
         let id = self.next_request_id();
-        self.send(json!({"id": id, "method": method, "params": params}))?;
+        self.send(
+            json!({"id": id, "method": method, "params": params}),
+            invocation,
+        )?;
         loop {
             let response = self.read_message(invocation)?;
             if response["id"].as_u64() == Some(id) && response.get("method").is_none() {
@@ -237,38 +239,21 @@ impl CodexAppServerSession {
                 // unexpected server request or leave it hanging until the deadline.
                 self.send(json!({"id": value["id"], "error": {
                     "code": -32601, "message": "Lumvise does not support interactive app-server requests"
-                }}))?;
+                }}), invocation)?;
                 continue;
             }
             return Ok(value);
         }
     }
 
-    fn send(&mut self, value: serde_json::Value) -> Result<()> {
-        let bytes = serde_json::to_vec(&value).map_err(|source| NeuralError::Json {
+    fn send(&mut self, value: serde_json::Value, invocation: &CodexInvocation<'_>) -> Result<()> {
+        let mut bytes = serde_json::to_vec(&value).map_err(|source| NeuralError::Json {
             value: self.command_display.clone(),
             expected: "serializable Codex app-server request".to_string(),
             source,
         })?;
-        self.stdin
-            .write_all(&bytes)
-            .map_err(|source| NeuralError::Io {
-                value: self.command_display.clone(),
-                expected: "writable Codex app-server stdin".to_string(),
-                source,
-            })?;
-        self.stdin
-            .write_all(b"\n")
-            .map_err(|source| NeuralError::Io {
-                value: self.command_display.clone(),
-                expected: "writable Codex app-server newline".to_string(),
-                source,
-            })?;
-        self.stdin.flush().map_err(|source| NeuralError::Io {
-            value: self.command_display.clone(),
-            expected: "flushable Codex app-server stdin".to_string(),
-            source,
-        })
+        bytes.push(b'\n');
+        invocation.write(&mut self.stdin, bytes, &self.command_display)
     }
 
     fn next_line(&mut self) -> Result<Option<String>> {
@@ -302,13 +287,9 @@ impl CodexAppServerSession {
 
 impl Drop for CodexAppServerSession {
     fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        self.child.terminate();
         let _ = self.reader.take();
         let _ = std::fs::remove_file(&self.stderr_path);
-        if let Some(codex_home) = self.codex_home.take() {
-            let _ = std::fs::remove_dir_all(codex_home);
-        }
     }
 }
 
@@ -428,6 +409,7 @@ fn missing_thread(value: &Value) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use super::super::codex_assistant_workdir;
     use super::*;
 
     #[test]

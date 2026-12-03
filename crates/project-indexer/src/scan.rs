@@ -51,6 +51,8 @@ pub struct PreparedProjectScan {
     reference_updates: BTreeMap<String, ReferenceFileUpdate>,
     full_snapshot: bool,
     failures: Vec<ScanError>,
+    // Lossy inventory diagnostics have no source identity and cannot become cached deletions.
+    inventory_failure_count: usize,
 }
 
 impl PreparedProjectScan {
@@ -66,6 +68,7 @@ impl PreparedProjectScan {
             generation,
             full_snapshot,
             failures: Vec::new(),
+            inventory_failure_count: 0,
             removed,
             replacements: BTreeMap::new(),
             reference_updates: BTreeMap::new(),
@@ -110,7 +113,8 @@ impl PreparedProjectScan {
         &self.metrics
     }
 
-    /// File failures whose previous acknowledged content was retained.
+    /// File failures whose previous acknowledged content was retained, plus
+    /// diagnostics for skipped entries without a representable source identity.
     /// Example: show `scan.failures()` alongside an otherwise accepted import.
     pub fn failures(&self) -> &[ScanError] {
         &self.failures
@@ -209,8 +213,10 @@ impl<S: ProjectSource, P: ProjectFileParser> ProjectIndexer<S, P> {
         resilient: bool,
         progress: impl Fn(&ScanMetrics) -> Result<(), ScanError>,
     ) -> Result<PreparedProjectScan, ScanError> {
-        let entries = self.source.inventory(&scope)?;
+        let (entries, failures) = self.source.inventory_with_failures(&scope)?;
         let mut scan = self.new_prepared_scan(&entries, &scope)?;
+        scan.inventory_failure_count = failures.len();
+        scan.failures = failures;
         self.prepare_entries(&entries, &mut scan, invalidated_paths, resilient, progress)?;
         self.prepare_references(&mut scan);
         Ok(scan)
@@ -284,7 +290,7 @@ impl<S: ProjectSource, P: ProjectFileParser> ProjectIndexer<S, P> {
             self.unparsed_paths.remove(path);
         }
         // Cold failures have no parsed cache entry, but later deletion must still be published.
-        for failure in &scan.failures {
+        for failure in scan.failures.iter().skip(scan.inventory_failure_count) {
             if !self.files.contains_key(&failure.path) {
                 self.unparsed_paths.insert(failure.path.clone());
             }

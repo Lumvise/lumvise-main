@@ -2,12 +2,14 @@ use crate::config::{LlmProviderConfig, SpawnConfig};
 use crate::error::{NeuralError, Result};
 use crate::llm_providers::contract::ProviderCallControl;
 use crate::llm_providers::{LlmRequest, LlmResponse};
-use crate::process::ProcessFailureDiagnostics;
+use crate::process::{
+    ProcessFailureDiagnostics, SupervisedChild, await_pipe, cli_command, read_pipe, write_stdin,
+};
 use serde_json::Value;
 use std::ffi::{OsStr, OsString};
-use std::io::{BufRead, Read, Write};
+use std::io::{self, BufRead};
 use std::path::Path;
-use std::process::{Child, ChildStderr, ChildStdout, Command, ExitStatus, Stdio};
+use std::process::{Command, ExitStatus, Stdio};
 use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -75,33 +77,7 @@ impl ProviderCommandRunner {
         stdin: Option<&str>,
         cwd: Option<&Path>,
     ) -> Result<ProviderCommandOutput> {
-        let mut command = Command::new(&self.spawn.command);
-        command.envs(self.environment.iter().cloned());
-        command.args(self.spawn.args.iter().chain(args.iter()));
-        if let Some(cwd) = cwd {
-            command.current_dir(cwd);
-        }
-        command.stdin(Stdio::piped());
-        command.stdout(Stdio::piped());
-        command.stderr(Stdio::piped());
-
-        let started_at = Instant::now();
-        let mut child = spawn_child(command, &self.spawn)?;
-        write_stdin(&mut child, stdin, &self.spawn)?;
-        let stdout_reader = spawn_pipe_reader(take_stdout(&mut child, &self.spawn)?);
-        let stderr_reader = spawn_pipe_reader(take_stderr(&mut child, &self.spawn)?);
-
-        let status = match wait_with_timeout(&mut child, &self.spawn, started_at) {
-            Ok(status) => status,
-            Err(error) => {
-                let _ = join_pipe_reader(stdout_reader, &self.spawn, "provider stdout");
-                let _ = join_pipe_reader(stderr_reader, &self.spawn, "provider stderr");
-                return Err(error);
-            }
-        };
-        let stdout = join_pipe_reader(stdout_reader, &self.spawn, "provider stdout")?;
-        let stderr = join_pipe_reader(stderr_reader, &self.spawn, "provider stderr")?;
-        collect_output(status, stdout, stderr, &self.spawn)
+        self.run_collect(args, stdin, cwd, None)
     }
 
     /// Cancels the subprocess when `control` expires or is cancelled mid-call,
@@ -124,34 +100,7 @@ impl ProviderCommandRunner {
         cwd: Option<&Path>,
         control: &dyn ProviderCallControl,
     ) -> Result<ProviderCommandOutput> {
-        let mut command = Command::new(&self.spawn.command);
-        command.envs(self.environment.iter().cloned());
-        command.args(self.spawn.args.iter().chain(args.iter()));
-        if let Some(cwd) = cwd {
-            command.current_dir(cwd);
-        }
-        command.stdin(Stdio::piped());
-        command.stdout(Stdio::piped());
-        command.stderr(Stdio::piped());
-
-        let started_at = Instant::now();
-        let mut child = spawn_child(command, &self.spawn)?;
-        write_stdin(&mut child, stdin, &self.spawn)?;
-        let stdout_reader = spawn_pipe_reader(take_stdout(&mut child, &self.spawn)?);
-        let stderr_reader = spawn_pipe_reader(take_stderr(&mut child, &self.spawn)?);
-
-        let status =
-            match wait_with_timeout_controlled(&mut child, &self.spawn, started_at, control) {
-                Ok(status) => status,
-                Err(error) => {
-                    let _ = join_pipe_reader(stdout_reader, &self.spawn, "provider stdout");
-                    let _ = join_pipe_reader(stderr_reader, &self.spawn, "provider stderr");
-                    return Err(error);
-                }
-            };
-        let stdout = join_pipe_reader(stdout_reader, &self.spawn, "provider stdout")?;
-        let stderr = join_pipe_reader(stderr_reader, &self.spawn, "provider stderr")?;
-        collect_output(status, stdout, stderr, &self.spawn)
+        self.run_collect(args, stdin, cwd, Some(control))
     }
 
     pub fn command(&self) -> &str {
@@ -174,46 +123,169 @@ impl ProviderCommandRunner {
         cwd: Option<&Path>,
         on_line: &mut ProviderStdoutLineSink<'_>,
     ) -> Result<ProviderCommandOutput> {
-        let started_at = Instant::now();
-        let mut child = self.spawn_stream_child(args, stdin, cwd)?;
-        let stderr_reader = spawn_pipe_reader(take_stderr(&mut child, &self.spawn)?);
-        let stdout = match read_child_stdout(&mut child, &self.spawn, started_at, on_line) {
-            Ok(stdout) => stdout,
-            Err(error) => {
-                let _ = join_pipe_reader(stderr_reader, &self.spawn, "provider stderr");
-                return Err(error);
-            }
-        };
-
-        let status = match wait_with_timeout(&mut child, &self.spawn, started_at) {
-            Ok(status) => status,
-            Err(error) => {
-                let _ = join_pipe_reader(stderr_reader, &self.spawn, "provider stderr");
-                return Err(error);
-            }
-        };
-        let stderr = join_pipe_reader(stderr_reader, &self.spawn, "provider stderr")?;
-        collect_output(status, stdout.into_bytes(), stderr, &self.spawn)
+        let deadline = CommandDeadline::new(&self.spawn, None);
+        let mut child = self.spawn_command(args, cwd)?;
+        let stdout = spawn_line_reader(child.stdout.take().expect("piped provider stdout"));
+        let stderr = read_pipe(child.stderr.take().expect("piped provider stderr"));
+        write_request(&mut child, stdin, &deadline)?;
+        let text = consume_stdout_lines(stdout, &deadline, on_line)?;
+        let stderr = receive_pipe(&stderr, &deadline, "provider stderr")?;
+        let status = wait_for_exit(&mut child, &deadline)?;
+        collect_output(status, text.into_bytes(), stderr, &self.spawn)
     }
 
-    fn spawn_stream_child(
+    fn run_collect(
         &self,
         args: Vec<String>,
         stdin: Option<&str>,
         cwd: Option<&Path>,
-    ) -> Result<Child> {
-        let mut command = Command::new(&self.spawn.command);
-        command.envs(self.environment.iter().cloned());
+        control: Option<&dyn ProviderCallControl>,
+    ) -> Result<ProviderCommandOutput> {
+        let deadline = CommandDeadline::new(&self.spawn, control);
+        deadline.remaining()?;
+        let mut child = self.spawn_command(args, cwd)?;
+        let stdout = read_pipe(child.stdout.take().expect("piped provider stdout"));
+        let stderr = read_pipe(child.stderr.take().expect("piped provider stderr"));
+        write_request(&mut child, stdin, &deadline)?;
+        let stdout = receive_pipe(&stdout, &deadline, "provider stdout")?;
+        let stderr = receive_pipe(&stderr, &deadline, "provider stderr")?;
+        let status = wait_for_exit(&mut child, &deadline)?;
+        collect_output(status, stdout, stderr, &self.spawn)
+    }
+
+    fn spawn_command(&self, args: Vec<String>, cwd: Option<&Path>) -> Result<SupervisedChild> {
+        let mut command: Command = cli_command(&self.spawn.command, &self.environment);
         command.args(self.spawn.args.iter().chain(args.iter()));
         if let Some(cwd) = cwd {
             command.current_dir(cwd);
         }
-        command.stdin(Stdio::piped());
-        command.stdout(Stdio::piped());
-        command.stderr(Stdio::piped());
-        let mut child = spawn_child(command, &self.spawn)?;
-        write_stdin(&mut child, stdin, &self.spawn)?;
-        Ok(child)
+        command
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        SupervisedChild::spawn(command)
+            .map_err(|source| command_io_error(&self.spawn, "provider command process", source))
+    }
+}
+
+struct CommandDeadline<'a> {
+    spawn: &'a SpawnConfig,
+    started: Instant,
+    control: Option<&'a dyn ProviderCallControl>,
+}
+
+impl<'a> CommandDeadline<'a> {
+    fn new(spawn: &'a SpawnConfig, control: Option<&'a dyn ProviderCallControl>) -> Self {
+        Self {
+            spawn,
+            started: Instant::now(),
+            control,
+        }
+    }
+
+    fn remaining(&self) -> Result<Duration> {
+        if self.control.is_some_and(|control| control.is_cancelled()) {
+            return Err(NeuralError::ProcessCancelled {
+                command: self.spawn.display_command(),
+            });
+        }
+        let mut remaining = self.spawn.timeout().saturating_sub(self.started.elapsed());
+        if let Some(control) = self.control {
+            remaining = remaining.min(control.remaining());
+        }
+        if remaining.is_zero() {
+            return Err(NeuralError::ProcessTimeout {
+                command: self.spawn.display_command(),
+                timeout_ms: self.spawn.timeout_ms,
+            });
+        }
+        Ok(remaining.min(Duration::from_millis(5)))
+    }
+}
+
+fn command_io_error(spawn: &SpawnConfig, expected: &str, source: io::Error) -> NeuralError {
+    NeuralError::Io {
+        value: spawn.display_command(),
+        expected: expected.into(),
+        source,
+    }
+}
+
+fn write_request(
+    child: &mut SupervisedChild,
+    input: Option<&str>,
+    deadline: &CommandDeadline<'_>,
+) -> Result<()> {
+    let pipe = child.stdin.take().expect("piped provider stdin");
+    let Some(input) = input else {
+        return Ok(());
+    };
+    let writer = write_stdin(pipe, input.as_bytes().to_vec());
+    // Receiving and dropping the returned pipe closes stdin, allowing EOF-driven CLIs to exit.
+    drop(receive_pipe(&writer, deadline, "writable provider stdin")?);
+    Ok(())
+}
+
+fn receive_pipe<T>(
+    receiver: &mpsc::Receiver<io::Result<T>>,
+    deadline: &CommandDeadline<'_>,
+    expected: &str,
+) -> Result<T> {
+    await_pipe(
+        receiver,
+        &deadline.spawn.display_command(),
+        expected,
+        || deadline.remaining(),
+    )
+}
+
+fn spawn_line_reader(stdout: std::process::ChildStdout) -> mpsc::Receiver<io::Result<String>> {
+    let (sender, receiver) = mpsc::channel();
+    thread::spawn(move || {
+        for line in io::BufReader::new(stdout).lines() {
+            if sender.send(line).is_err() {
+                return;
+            }
+        }
+    });
+    receiver
+}
+
+fn consume_stdout_lines(
+    receiver: mpsc::Receiver<io::Result<String>>,
+    deadline: &CommandDeadline<'_>,
+    on_line: &mut ProviderStdoutLineSink<'_>,
+) -> Result<String> {
+    let mut text = String::new();
+    loop {
+        match receiver.recv_timeout(deadline.remaining()?) {
+            Ok(line) => {
+                let line = line.map_err(|source| {
+                    command_io_error(deadline.spawn, "provider stdout line", source)
+                })?;
+                text.push_str(&line);
+                text.push('\n');
+                on_line(line)?;
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+            Err(mpsc::RecvTimeoutError::Disconnected) => return Ok(text),
+        }
+    }
+}
+
+fn wait_for_exit(
+    child: &mut SupervisedChild,
+    deadline: &CommandDeadline<'_>,
+) -> Result<ExitStatus> {
+    loop {
+        let remaining = deadline.remaining()?;
+        if let Some(status) = child
+            .try_wait()
+            .map_err(|source| command_io_error(deadline.spawn, "provider command status", source))?
+        {
+            return Ok(status);
+        }
+        thread::sleep(remaining);
     }
 }
 
@@ -269,253 +341,6 @@ pub(crate) fn response(
         content,
         metadata,
     }
-}
-
-fn spawn_child(mut command: Command, spawn: &SpawnConfig) -> Result<std::process::Child> {
-    crate::process::hide_console_window(&mut command);
-    command.spawn().map_err(|source| NeuralError::Io {
-        value: spawn.display_command(),
-        expected: "provider command process".to_string(),
-        source,
-    })
-}
-
-fn write_stdin(
-    child: &mut std::process::Child,
-    stdin: Option<&str>,
-    spawn: &SpawnConfig,
-) -> Result<()> {
-    let Some(stdin) = stdin else {
-        drop(child.stdin.take());
-        return Ok(());
-    };
-    let mut pipe = child
-        .stdin
-        .take()
-        .ok_or_else(|| NeuralError::MissingValue {
-            value: "stdin".to_string(),
-            expected: "provider command stdin".to_string(),
-        })?;
-    pipe.write_all(stdin.as_bytes())
-        .map_err(|source| NeuralError::Io {
-            value: spawn.display_command(),
-            expected: "writable provider stdin".to_string(),
-            source,
-        })?;
-    Ok(())
-}
-
-fn wait_with_timeout(
-    child: &mut Child,
-    spawn: &SpawnConfig,
-    started_at: Instant,
-) -> Result<ExitStatus> {
-    loop {
-        match child.try_wait() {
-            Ok(Some(status)) => return Ok(status),
-            Ok(None) => {}
-            Err(source) => {
-                terminate_child(child);
-                return Err(NeuralError::Io {
-                    value: spawn.display_command(),
-                    expected: "provider command status".to_string(),
-                    source,
-                });
-            }
-        }
-
-        let Some(remaining) = timeout_remaining(spawn, started_at) else {
-            return Err(timeout_child(child, spawn));
-        };
-        thread::sleep(Duration::from_millis(5).min(remaining));
-    }
-}
-
-/// Like `wait_with_timeout` but also terminates the child when the caller
-/// cancels or its deadline expires. Cancellation is terminal for the session;
-/// deadline expiry is a recoverable provider-turn timeout. Pipe draining is
-/// preserved on every terminal path.
-fn wait_with_timeout_controlled(
-    child: &mut Child,
-    spawn: &SpawnConfig,
-    started_at: Instant,
-    control: &dyn ProviderCallControl,
-) -> Result<ExitStatus> {
-    loop {
-        match child.try_wait() {
-            Ok(Some(status)) => return Ok(status),
-            Ok(None) => {}
-            Err(source) => {
-                terminate_child(child);
-                return Err(NeuralError::Io {
-                    value: spawn.display_command(),
-                    expected: "provider command status".to_string(),
-                    source,
-                });
-            }
-        }
-
-        if control.is_cancelled() {
-            return Err(cancel_child(child, spawn));
-        }
-        if control.is_expired() {
-            return Err(timeout_child(child, spawn));
-        }
-
-        let Some(remaining) = timeout_remaining(spawn, started_at) else {
-            return Err(timeout_child(child, spawn));
-        };
-        thread::sleep(Duration::from_millis(5).min(remaining));
-    }
-}
-
-fn read_child_stdout(
-    child: &mut Child,
-    spawn: &SpawnConfig,
-    started_at: Instant,
-    on_line: &mut ProviderStdoutLineSink<'_>,
-) -> Result<String> {
-    let stdout = take_stdout(child, spawn)?;
-    let (sender, receiver) = mpsc::channel();
-    let reader = thread::spawn(move || -> std::io::Result<()> {
-        for line in std::io::BufReader::new(stdout).lines() {
-            if sender.send(line?).is_err() {
-                return Ok(());
-            }
-        }
-        Ok(())
-    });
-    let mut text = String::new();
-
-    loop {
-        let Some(remaining) = timeout_remaining(spawn, started_at) else {
-            let error = timeout_child(child, spawn);
-            let _ = join_stdout_line_reader(reader, spawn);
-            return Err(error);
-        };
-
-        match receiver.recv_timeout(remaining) {
-            Ok(line) => {
-                text.push_str(&line);
-                text.push('\n');
-                if let Err(error) = on_line(line) {
-                    terminate_child(child);
-                    let _ = join_stdout_line_reader(reader, spawn);
-                    return Err(error);
-                }
-            }
-            Err(mpsc::RecvTimeoutError::Timeout) => {
-                let error = timeout_child(child, spawn);
-                let _ = join_stdout_line_reader(reader, spawn);
-                return Err(error);
-            }
-            Err(mpsc::RecvTimeoutError::Disconnected) => {
-                if let Err(error) = join_stdout_line_reader(reader, spawn) {
-                    terminate_child(child);
-                    return Err(error);
-                }
-                return Ok(text);
-            }
-        }
-    }
-}
-
-fn take_stdout(child: &mut Child, spawn: &SpawnConfig) -> Result<ChildStdout> {
-    child
-        .stdout
-        .take()
-        .ok_or_else(|| NeuralError::MissingValue {
-            value: spawn.display_command(),
-            expected: "provider command stdout".to_string(),
-        })
-}
-
-fn take_stderr(child: &mut Child, spawn: &SpawnConfig) -> Result<ChildStderr> {
-    child
-        .stderr
-        .take()
-        .ok_or_else(|| NeuralError::MissingValue {
-            value: spawn.display_command(),
-            expected: "provider command stderr".to_string(),
-        })
-}
-
-fn spawn_pipe_reader<R>(pipe: R) -> thread::JoinHandle<std::io::Result<Vec<u8>>>
-where
-    R: Read + Send + 'static,
-{
-    thread::spawn(move || {
-        let mut reader = pipe;
-        let mut bytes = Vec::new();
-        reader.read_to_end(&mut bytes)?;
-        Ok(bytes)
-    })
-}
-
-fn join_pipe_reader(
-    reader: thread::JoinHandle<std::io::Result<Vec<u8>>>,
-    spawn: &SpawnConfig,
-    expected: &str,
-) -> Result<Vec<u8>> {
-    match reader.join() {
-        Ok(Ok(bytes)) => Ok(bytes),
-        Ok(Err(source)) => Err(NeuralError::Io {
-            value: spawn.display_command(),
-            expected: expected.to_string(),
-            source,
-        }),
-        Err(_) => Err(reader_thread_panic_error(spawn, expected)),
-    }
-}
-
-fn join_stdout_line_reader(
-    reader: thread::JoinHandle<std::io::Result<()>>,
-    spawn: &SpawnConfig,
-) -> Result<()> {
-    match reader.join() {
-        Ok(Ok(())) => Ok(()),
-        Ok(Err(source)) => Err(NeuralError::Io {
-            value: spawn.display_command(),
-            expected: "provider stdout line".to_string(),
-            source,
-        }),
-        Err(_) => Err(reader_thread_panic_error(spawn, "provider stdout line")),
-    }
-}
-
-fn reader_thread_panic_error(spawn: &SpawnConfig, expected: &str) -> NeuralError {
-    NeuralError::Io {
-        value: spawn.display_command(),
-        expected: expected.to_string(),
-        source: std::io::Error::new(
-            std::io::ErrorKind::Other,
-            "provider pipe reader thread panicked",
-        ),
-    }
-}
-
-fn timeout_remaining(spawn: &SpawnConfig, started_at: Instant) -> Option<Duration> {
-    spawn.timeout().checked_sub(started_at.elapsed())
-}
-
-fn timeout_child(child: &mut Child, spawn: &SpawnConfig) -> NeuralError {
-    terminate_child(child);
-    NeuralError::ProcessTimeout {
-        command: spawn.display_command(),
-        timeout_ms: spawn.timeout_ms,
-    }
-}
-
-fn cancel_child(child: &mut Child, spawn: &SpawnConfig) -> NeuralError {
-    terminate_child(child);
-    NeuralError::ProcessCancelled {
-        command: spawn.display_command(),
-    }
-}
-
-fn terminate_child(child: &mut Child) {
-    let _ = child.kill();
-    let _ = child.wait();
 }
 
 fn collect_output(
@@ -695,5 +520,120 @@ mod tests {
             "expired command was not killed promptly (elapsed {:?})",
             started_at.elapsed()
         );
+    }
+}
+
+#[cfg(all(test, unix))]
+mod deadline_regressions {
+    use super::*;
+
+    struct PipeHoldingCli {
+        folder: tempfile::TempDir,
+    }
+
+    impl PipeHoldingCli {
+        fn new() -> Self {
+            Self {
+                folder: tempfile::tempdir().unwrap(),
+            }
+        }
+
+        fn runner(&self, script: &str) -> ProviderCommandRunner {
+            ProviderCommandRunner::new(SpawnConfig {
+                command: "/bin/sh".into(),
+                args: vec![
+                    "-c".into(),
+                    script.into(),
+                    "pipe-fixture".into(),
+                    self.marker().to_string_lossy().into(),
+                ],
+                timeout_ms: 100,
+            })
+            .unwrap()
+        }
+
+        fn marker(&self) -> std::path::PathBuf {
+            self.folder.path().join("started")
+        }
+    }
+
+    struct CancelWhenStarted(std::path::PathBuf);
+    impl ProviderCallControl for CancelWhenStarted {
+        fn remaining(&self) -> Duration {
+            Duration::from_secs(30)
+        }
+        fn is_cancelled(&self) -> bool {
+            self.0.exists()
+        }
+    }
+
+    #[test]
+    fn timeout_reaps_parent_and_kills_descendants_holding_both_pipes() {
+        let fixture = PipeHoldingCli::new();
+        let script = "echo $$ > \"$1.parent\"; (sleep 0.5; printf leaked > \"$1\") & echo $! > \"$1.descendant\"; sleep 30";
+        let started = Instant::now();
+        let error = fixture.runner(script).run(Vec::new(), None).unwrap_err();
+        assert!(matches!(error, NeuralError::ProcessTimeout { .. }));
+        assert!(started.elapsed() < Duration::from_secs(1));
+        assert!(
+            fixture.marker().with_extension("descendant").exists(),
+            "grandchild was never spawned"
+        );
+        let parent: i32 = std::fs::read_to_string(fixture.marker().with_extension("parent"))
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        assert_eq!(
+            unsafe { libc::kill(parent, 0) },
+            -1,
+            "direct child must be reaped"
+        );
+        thread::sleep(Duration::from_millis(600));
+        assert!(
+            !fixture.marker().exists(),
+            "descendant survived timeout and wrote its marker"
+        );
+    }
+
+    #[test]
+    fn streaming_timeout_is_bounded_after_parent_exits_with_inherited_stdout() {
+        let fixture = PipeHoldingCli::new();
+        let started = Instant::now();
+        let error = fixture
+            .runner("sleep 30 & printf 'first\\n'; exit 0")
+            .run_stdout_lines(Vec::new(), None, &mut |_| Ok(()))
+            .unwrap_err();
+        assert!(matches!(error, NeuralError::ProcessTimeout { .. }));
+        assert!(started.elapsed() < Duration::from_secs(1));
+    }
+
+    #[test]
+    fn cancellation_does_not_join_readers_waiting_on_descendants() {
+        let fixture = PipeHoldingCli::new();
+        let mut runner = fixture.runner("sleep 30 & printf ready > \"$1\"; wait");
+        runner.spawn.timeout_ms = 30_000;
+        let started = Instant::now();
+        let error = runner
+            .run_cancellable(Vec::new(), None, &CancelWhenStarted(fixture.marker()))
+            .unwrap_err();
+        assert!(matches!(error, NeuralError::ProcessCancelled { .. }));
+        assert!(
+            fixture.marker().exists(),
+            "cancellation must occur after child starts"
+        );
+        assert!(started.elapsed() < Duration::from_secs(1));
+    }
+
+    #[test]
+    fn a_blocked_stdin_write_obeys_the_same_command_timeout() {
+        let fixture = PipeHoldingCli::new();
+        let started = Instant::now();
+        let error = fixture
+            .runner("sleep 30")
+            .run(Vec::new(), Some(&"x".repeat(2_000_000)))
+            .unwrap_err();
+        assert!(matches!(error, NeuralError::ProcessTimeout { .. }));
+        assert!(started.elapsed() < Duration::from_secs(1));
     }
 }

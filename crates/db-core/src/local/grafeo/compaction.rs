@@ -1,5 +1,6 @@
 //! Owns optional startup graph-file packing. Runtime calls `compact_graph_on_startup`
-//! before sharing the graph; measurements, staging and rollback remain internal.
+//! before sharing the graph; startup checkpointing also reuses the disk/path
+//! probes. Measurements, staging and rollback remain internal.
 
 use crate::{DbError, Result};
 use grafeo::{Config, GrafeoDB};
@@ -306,7 +307,8 @@ fn restore_original(copy: &PackedGraphCopy, swapped: bool) -> Result<()> {
     sync_directory(parent_directory(&copy.original_path))
 }
 
-fn parent_directory(path: &Path) -> &Path {
+/// Finds the volume directory; e.g. `parent_directory(Path::new("graph.grafeo"))` is `.`.
+pub(in crate::local) fn parent_directory(path: &Path) -> &Path {
     path.parent()
         .filter(|parent| !parent.as_os_str().is_empty())
         .unwrap_or(Path::new("."))
@@ -331,7 +333,8 @@ fn sync_directory(path: &Path) -> Result<()> {
 }
 
 #[cfg(unix)]
-fn available_disk_bytes(directory: &Path) -> Result<u64> {
+/// Probes free bytes on a volume; e.g. `available_disk_bytes(Path::new("."))?`.
+pub(in crate::local) fn available_disk_bytes(directory: &Path) -> Result<u64> {
     let output = std::process::Command::new("df")
         .args(["-P", "-k"])
         .arg(directory)
@@ -357,7 +360,8 @@ fn available_disk_bytes(directory: &Path) -> Result<u64> {
 }
 
 #[cfg(not(unix))]
-fn available_disk_bytes(directory: &Path) -> Result<u64> {
+/// Reports unsupported probing; e.g. `available_disk_bytes(Path::new("."))` returns an error.
+pub(in crate::local) fn available_disk_bytes(directory: &Path) -> Result<u64> {
     Err(DbError::invalid_value(
         directory.display().to_string(),
         "supported free-space probe for graph compaction",

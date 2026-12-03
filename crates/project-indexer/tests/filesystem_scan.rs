@@ -274,3 +274,164 @@ fn missing_user_wide_ignore_file_changes_nothing() {
     let full = source.inventory(&ScanScope::Full).unwrap();
     assert!(full.iter().any(|entry| entry.path == "a.log"));
 }
+
+#[cfg(unix)]
+fn utf8_sibling_repository() -> tempfile::TempDir {
+    let root = tempfile::tempdir().unwrap();
+    fs::create_dir(root.path().join("src")).unwrap();
+    fs::write(root.path().join("src/.lumignore"), "skip.rs\n").unwrap();
+    for path in ["sibling.rs", "bad-�-name.rs", "skip.rs"] {
+        fs::write(root.path().join("src").join(path), "fn healthy() {}\n").unwrap();
+    }
+    root
+}
+
+// APFS rejects these names with EILSEQ; Linux exercises the real directory walk.
+#[cfg(target_os = "linux")]
+fn non_utf8_repository() -> tempfile::TempDir {
+    use std::{ffi::OsStr, os::unix::ffi::OsStrExt};
+    let root = utf8_sibling_repository();
+    fs::write(
+        root.path()
+            .join("src")
+            .join(OsStr::from_bytes(b"bad-\xff-name.rs")),
+        "fn invalid_name() {}",
+    )
+    .unwrap();
+    let directory = root
+        .path()
+        .join("src")
+        .join(OsStr::from_bytes(b"bad-\xfe-dir"));
+    fs::create_dir(&directory).unwrap();
+    fs::write(directory.join("hidden.rs"), "fn hidden() {}").unwrap();
+    root
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn non_utf8_entries_are_diagnostics_and_never_replace_valid_lossy_name_siblings() {
+    let root = non_utf8_repository();
+    let source = FilesystemProjectSource::open(root.path())
+        .unwrap()
+        .with_user_ignore(None);
+    let (entries, failures) = source.inventory_with_failures(&ScanScope::Full).unwrap();
+    assert_eq!(
+        failures
+            .iter()
+            .map(|failure| failure.path.as_str())
+            .collect::<Vec<_>>(),
+        ["src/bad-�-dir", "src/bad-�-name.rs"]
+    );
+    assert!(
+        failures
+            .iter()
+            .all(|failure| failure.reason.contains("expected UTF-8 relative path"))
+    );
+    let accepted: Vec<_> = entries.iter().map(|entry| entry.path.as_str()).collect();
+    assert_eq!(
+        accepted,
+        [
+            "src",
+            "src/.lumignore",
+            "src/bad-�-name.rs",
+            "src/sibling.rs"
+        ]
+    );
+    assert_eq!(source.inventory(&ScanScope::Full).unwrap(), entries);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn full_and_scoped_scans_index_healthy_siblings_and_do_not_cache_diagnostic_paths() {
+    for scope in [ScanScope::Full, paths(&["src"])] {
+        let root = non_utf8_repository();
+        let source = FilesystemProjectSource::open(root.path())
+            .unwrap()
+            .with_user_ignore(None);
+        let mut indexer = ProjectIndexer::new(
+            source,
+            lumvise_project_indexer::TreeSitterProjectParser::default(),
+        );
+        let scan = indexer.prepare(scope.clone()).unwrap();
+        assert_eq!(scan.failures().len(), 2);
+        assert_eq!(
+            scan.changed_files()
+                .map(|file| file.parsed.definitions.len())
+                .sum::<usize>(),
+            2
+        );
+        indexer.commit(scan).unwrap();
+        remove_non_utf8_entries(root.path());
+        let next = indexer.prepare_resilient(scope, |_| Ok(())).unwrap();
+        assert!(next.failures().is_empty());
+        assert!(next.removed_paths().next().is_none());
+        assert!(!next.needs_publication());
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn remove_non_utf8_entries(root: &std::path::Path) {
+    use std::{ffi::OsStr, os::unix::ffi::OsStrExt};
+    fs::remove_file(
+        root.join("src")
+            .join(OsStr::from_bytes(b"bad-\xff-name.rs")),
+    )
+    .unwrap();
+    fs::remove_dir_all(root.join("src").join(OsStr::from_bytes(b"bad-\xfe-dir"))).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn event_filter_ignores_non_utf8_paths_and_symlinks_without_consulting_lossy_names() {
+    use std::{
+        ffi::OsStr,
+        os::unix::{ffi::OsStrExt, fs::symlink},
+    };
+    let root = utf8_sibling_repository();
+    let source = FilesystemProjectSource::open(root.path())
+        .unwrap()
+        .with_user_ignore(None);
+    let invalid = source
+        .root()
+        .join("src")
+        .join(OsStr::from_bytes(b"bad-\xfe-dir"));
+    symlink(root.path(), source.root().join("src/linked")).unwrap();
+    assert!(source.ignores_event_path(&invalid, true).unwrap());
+    assert!(
+        source
+            .ignores_event_path(&invalid.join("hidden.rs"), false)
+            .unwrap()
+    );
+    assert!(
+        source
+            .ignores_event_path(&source.root().join("src/linked/gone.rs"), false)
+            .unwrap()
+    );
+    assert!(
+        source
+            .ignores_event_path(&source.root().join("src/skip.rs"), false)
+            .unwrap()
+    );
+    assert!(
+        !source
+            .ignores_event_path(&source.root().join("src/sibling.rs"), false)
+            .unwrap()
+    );
+}
+
+#[test]
+fn streaming_visitors_keep_the_existing_stable_metadata_check() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("changing.rs");
+    fs::write(&path, "before").unwrap();
+    let source = FilesystemProjectSource::open(root.path())
+        .unwrap()
+        .with_user_ignore(None);
+    let error = source
+        .with_file_reader("changing.rs", &mut |_| {
+            fs::write(&path, "longer after").unwrap();
+            Ok(())
+        })
+        .unwrap_err();
+    assert!(error.reason.contains("file changed during read"));
+}

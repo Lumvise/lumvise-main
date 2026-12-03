@@ -24,7 +24,6 @@ use tokio::sync::{
 const MAX_STDERR_BYTES: usize = 64 * 1024;
 const EXIT_STATUS_POLL: Duration = Duration::from_millis(5);
 const EXIT_STATUS_TIMEOUT: Duration = Duration::from_millis(500);
-
 mod host_calls;
 
 pub(crate) struct PluginProcess {
@@ -35,6 +34,7 @@ pub(crate) struct PluginProcess {
     stderr: Arc<Mutex<String>>,
     reader_thread: Option<JoinHandle<()>>,
     session_id: String,
+    terminated: std::sync::atomic::AtomicBool,
 }
 pub(crate) struct InvocationAccess<'runtime> {
     pub(crate) declared_host_capabilities: &'runtime HashMap<String, String>,
@@ -49,7 +49,6 @@ pub(crate) struct InvocationAccess<'runtime> {
 /// result without occupying a Tokio worker while stdout is idle.
 type Responder = UnboundedSender<Result<WireMessage, InvocationFailure>>;
 type InFlightMap = HashMap<String, Responder>;
-
 /// Cloneable failure routed by the reader thread so every in-flight waiter
 /// rebuilds the terminal error with its own plugin identity and diagnostics.
 #[derive(Clone)]
@@ -63,7 +62,6 @@ enum InvocationFailure {
     /// A routed message carried another process session.
     SessionMismatch { expected: String, actual: String },
 }
-
 impl InvocationFailure {
     fn into_runtime_error(self, plugin_id: &str) -> PluginRuntimeError {
         match self {
@@ -130,6 +128,11 @@ impl PluginProcess {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+            command.process_group(0);
+        }
         let mut child = command
             .spawn()
             .map_err(|source| PluginRuntimeError::Spawn {
@@ -173,6 +176,7 @@ impl PluginProcess {
             stderr,
             reader_thread: Some(reader_thread),
             session_id,
+            terminated: std::sync::atomic::AtomicBool::new(false),
         })
     }
 
@@ -207,20 +211,46 @@ impl PluginProcess {
         message: &WireMessage,
         plugin_id: &str,
     ) -> Result<(), PluginRuntimeError> {
-        match encode_then_write(self.stdin.as_ref(), message) {
-            Ok(()) => Ok(()),
-            Err(FrameWriteError::Encode(error)) => {
-                Err(self.protocol_error(plugin_id, error.to_string()))
-            }
-            Err(FrameWriteError::Io(error)) => {
-                Err(self.protocol_error(plugin_id, error.to_string()))
-            }
-            Err(FrameWriteError::Poisoned) => Err(PluginRuntimeError::Protocol {
-                plugin_id: plugin_id.to_owned(),
-                message: "stdin mutex poisoned".to_owned(),
-                stderr: self.diagnostics(),
-            }),
-        }
+        self.frame_write_result(encode_then_write(self.stdin.as_ref(), message), plugin_id)
+    }
+
+    fn start_send(&self, message: &WireMessage) -> oneshot::Receiver<Result<(), FrameWriteError>> {
+        let (sender, receiver) = oneshot::channel();
+        let stdin = Arc::clone(&self.stdin);
+        let message = message.clone();
+        thread::spawn(move || {
+            let _ = sender.send(encode_then_write(stdin.as_ref(), &message));
+        });
+        receiver
+    }
+
+    async fn send_async(
+        &self,
+        message: &WireMessage,
+        plugin_id: &str,
+    ) -> Result<(), PluginRuntimeError> {
+        let result = self
+            .start_send(message)
+            .await
+            .map_err(|error| self.protocol_error(plugin_id, error.to_string()))?;
+        self.frame_write_result(result, plugin_id)
+    }
+
+    fn frame_write_result(
+        &self,
+        result: Result<(), FrameWriteError>,
+        plugin_id: &str,
+    ) -> Result<(), PluginRuntimeError> {
+        result.map_err(|error| {
+            self.protocol_error(
+                plugin_id,
+                match error {
+                    FrameWriteError::Encode(error) => error.to_string(),
+                    FrameWriteError::Io(error) => error.to_string(),
+                    FrameWriteError::Poisoned => "stdin mutex poisoned".into(),
+                },
+            )
+        })
     }
 
     pub(crate) async fn invoke_async(
@@ -243,18 +273,24 @@ impl PluginProcess {
         };
         let (responder, receiver) = unbounded_channel();
         self.register_responder(invocation_id, responder)?;
-        let outcome = match self.send(&request, plugin_id) {
-            Ok(()) => {
-                self.wait_for_invocation_result_async(
-                    plugin_id,
-                    invocation_id,
-                    receiver,
-                    config,
-                    access,
-                )
+        let deadline = access
+            .context
+            .effective_deadline(config.invocation_deadline());
+        let context = access.context;
+        let cancellation = context.cancellation();
+        let pending = async {
+            self.send_async(&request, plugin_id).await?;
+            self.receive_invocation(plugin_id, invocation_id, receiver, deadline, access)
                 .await
+        };
+        let outcome = tokio::select! {
+            biased;
+            _ = cancellation.cancelled() => self.cancel_invocation(plugin_id, invocation_id, context),
+            _ = tokio::time::sleep(deadline.saturating_duration_since(Instant::now())) => {
+                self.terminate();
+                Err(self.invocation_timeout(plugin_id, invocation_id, config.invocation_deadline()))
             }
-            Err(error) => Err(error),
+            result = pending => result,
         };
         self.remove_responder(invocation_id);
         outcome
@@ -262,7 +298,7 @@ impl PluginProcess {
 
     pub(crate) fn stop(
         &self,
-        plugin_id: &str,
+        _plugin_id: &str,
         config: &PluginRuntimeConfig,
     ) -> Result<(), PluginRuntimeError> {
         let shutdown = WireMessage {
@@ -272,21 +308,27 @@ impl PluginProcess {
                 reason: Some("host stop requested".to_owned()),
             },
         };
-        let _ = self.send(&shutdown, plugin_id);
-        let graceful = matches!(
-            self.control_event(config.shutdown_grace),
-            Some(ControlEvent::Stopped)
-        );
-        if !graceful {
-            let _ = self.child.lock().map(|mut child| child.kill());
-        }
-        let _ = self.child.lock().map(|mut child| child.wait());
+        let _pending = self.start_send(&shutdown);
+        let _ = self.control_event(config.shutdown_grace);
+        self.terminate();
         Ok(())
     }
 
     pub(crate) fn terminate(&self) {
-        let _ = self.child.lock().map(|mut child| child.kill());
-        let _ = self.child.lock().map(|mut child| child.wait());
+        if self
+            .terminated
+            .swap(true, std::sync::atomic::Ordering::AcqRel)
+        {
+            return;
+        }
+        if let Ok(mut child) = self.child.lock() {
+            #[cfg(unix)]
+            unsafe {
+                libc::kill(-(child.id() as i32), libc::SIGKILL);
+            }
+            let _ = child.kill();
+            let _ = child.wait();
+        }
     }
 
     pub(crate) fn session_id(&self) -> &str {
@@ -326,77 +368,50 @@ impl PluginProcess {
         }
     }
 
-    async fn wait_for_invocation_result_async(
+    async fn receive_invocation(
         &self,
         plugin_id: &str,
         expected_id: &str,
         mut receiver: UnboundedReceiver<Result<WireMessage, InvocationFailure>>,
-        config: &PluginRuntimeConfig,
+        deadline: Instant,
         access: InvocationAccess<'_>,
     ) -> Result<WireOutcome, PluginRuntimeError> {
-        let deadline = access
-            .context
-            .effective_deadline(config.invocation_deadline());
-        let cancellation = access.context.cancellation();
         let mut call_ids = HashSet::new();
         loop {
-            if cancellation.is_cancelled() {
-                return self.cancel_invocation(
-                    plugin_id,
-                    expected_id,
-                    config.shutdown_grace,
-                    access.context,
-                );
-            }
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            if remaining.is_zero() {
-                let error =
-                    self.invocation_timeout(plugin_id, expected_id, config.invocation_deadline());
-                let _ = self.cancel_invocation(
-                    plugin_id,
-                    expected_id,
-                    config.shutdown_grace,
-                    access.context,
-                );
-                return Err(error);
-            }
-            tokio::select! {
-                biased;
-                _ = cancellation.cancelled() => continue,
-                _ = tokio::time::sleep(remaining) => continue,
-                message = receiver.recv() => match message {
-                    Some(Ok(message)) => match message.body {
-                        MessageBody::PluginHostCall {
+            match receiver.recv().await {
+                Some(Ok(message)) => match message.body {
+                    MessageBody::PluginHostCall {
+                        session_id,
+                        invocation_id,
+                        call_id,
+                        capability_id,
+                        input,
+                    } => {
+                        self.service_host_call_async(
+                            plugin_id,
+                            expected_id,
                             session_id,
                             invocation_id,
                             call_id,
                             capability_id,
                             input,
-                        } => {
-                            self.service_host_call_async(
-                                plugin_id,
-                                expected_id,
-                                session_id,
-                                invocation_id,
-                                call_id,
-                                capability_id,
-                                input,
-                                &mut call_ids,
-                                access.declared_host_capabilities,
-                                Arc::clone(&access.broker),
-                                access.plugin_system,
-                                access.context,
-                                deadline,
-                            )
-                            .await?;
-                        }
-                        body => return self.terminal_invocation(plugin_id, expected_id, body),
-                    },
-                    Some(Err(failure)) => return Err(failure.into_runtime_error(plugin_id)),
-                    None => return Err(self.protocol_error(
+                            &mut call_ids,
+                            access.declared_host_capabilities,
+                            Arc::clone(&access.broker),
+                            access.plugin_system,
+                            access.context,
+                            deadline,
+                        )
+                        .await?;
+                    }
+                    body => return self.terminal_invocation(plugin_id, expected_id, body),
+                },
+                Some(Err(failure)) => return Err(failure.into_runtime_error(plugin_id)),
+                None => {
+                    return Err(self.protocol_error(
                         plugin_id,
                         "plugin stdout closed while invocation was in flight".to_owned(),
-                    )),
+                    ));
                 }
             }
         }
@@ -406,7 +421,6 @@ impl PluginProcess {
         &self,
         plugin_id: &str,
         invocation_id: &str,
-        grace: Duration,
         context: &PluginInvocationContext,
     ) -> Result<WireOutcome, PluginRuntimeError> {
         let cancellation = WireMessage {
@@ -416,11 +430,9 @@ impl PluginProcess {
                 invocation_id: invocation_id.to_owned(),
             },
         };
-        self.send(&cancellation, plugin_id)?;
-        // Wait briefly for any final message, then terminate the process.
-        // Cancellation is process-wide: after this grace period, terminate the
-        // process so every in-flight invocation in that process also ends.
-        let _ = self.control_event(grace);
+        let _pending = self.start_send(&cancellation);
+        // Cancellation is process-wide. A blocked writer must not delay killing
+        // the process and ending every in-flight invocation in that process.
         self.terminate();
         Err(PluginRuntimeError::InvocationCancelled {
             plugin_id: plugin_id.to_owned(),
@@ -482,7 +494,7 @@ impl PluginProcess {
                 outcome,
             },
         };
-        self.send(&result, plugin_id)
+        self.send_async(&result, plugin_id).await
     }
 
     fn validate_host_call(
@@ -571,11 +583,15 @@ impl PluginProcess {
             stderr: self.diagnostics(),
         }
     }
+}
 
-    fn join_readers(&mut self) {
-        if let Some(thread) = self.reader_thread.take() {
-            let _ = thread.join();
-        }
+fn join_with_grace(reader: JoinHandle<()>) {
+    let deadline = Instant::now() + Duration::from_millis(250);
+    while !reader.is_finished() && Instant::now() < deadline {
+        thread::sleep(EXIT_STATUS_POLL);
+    }
+    if reader.is_finished() {
+        let _ = reader.join();
     }
 }
 
@@ -689,9 +705,10 @@ fn undeclared_host_capability(capability_id: &str) -> HostCapabilityError {
 
 impl Drop for PluginProcess {
     fn drop(&mut self) {
-        let _ = self.child.lock().map(|mut child| child.kill());
-        let _ = self.child.lock().map(|mut child| child.wait());
-        self.join_readers();
+        self.terminate();
+        if let Some(reader) = self.reader_thread.take() {
+            join_with_grace(reader);
+        }
     }
 }
 
@@ -787,7 +804,7 @@ fn transport_failure(
     if exit_status.is_some()
         && let Some(thread) = stderr_thread.take()
     {
-        let _ = thread.join();
+        join_with_grace(thread);
     }
     let stderr = stderr
         .lock()
@@ -925,3 +942,58 @@ fn read_diagnostics(stderr: &mut impl Read) -> Vec<u8> {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(all(test, unix))]
+#[tokio::test(flavor = "current_thread")]
+async fn stalled_plugin_stdin_obeys_deadline_and_cancellation_without_blocking_executor() {
+    use crate::PluginInvocationClass::Foreground;
+    for cancel in [false, true] {
+        let mut command = Command::new("/bin/sh");
+        command.args(["-c", "sleep 30"]);
+        let shell = Path::new("/bin/sh");
+        let process = PluginProcess::spawn(command, shell, "stalled", "session".into()).unwrap();
+        let config = PluginRuntimeConfig::default()
+            .with_controlled_test_deadline(Duration::from_millis(150));
+        let expires = Instant::now() + Duration::from_secs(5);
+        let context = PluginInvocationContext::new("request", "owner", Foreground, expires);
+        let cancellation = context.cancellation();
+        let writer = Arc::clone(&process.stdin);
+        let trigger = cancel.then(|| {
+            thread::spawn(move || {
+                let limit = Instant::now() + Duration::from_secs(1);
+                while writer.try_lock().is_ok() && Instant::now() < limit {
+                    thread::sleep(EXIT_STATUS_POLL);
+                }
+                assert!(Instant::now() < limit, "request never blocked on stdin");
+                cancellation.cancel();
+            })
+        });
+        let system = PluginSystem::new(config.clone());
+        let declared = HashMap::new();
+        let access = InvocationAccess {
+            declared_host_capabilities: &declared,
+            broker: Arc::new(crate::DenyAllHostCapabilityBroker),
+            plugin_system: &system,
+            context: &context,
+        };
+        let started = Instant::now();
+        let input = Value::String("x".repeat(2_000_000));
+        let result = process
+            .invoke_async("stalled", "invoke", "echo", input, &config, access)
+            .await;
+        if let Some(trigger) = trigger {
+            trigger.join().unwrap();
+        }
+        assert!(started.elapsed() < Duration::from_secs(1));
+        assert!(
+            matches!(
+                (&result, cancel),
+                (Err(PluginRuntimeError::InvocationCancelled { .. }), true)
+                    | (Err(PluginRuntimeError::InvocationTimeout { .. }), false)
+            ),
+            "{result:?}"
+        );
+        assert!(process.in_flight.lock().unwrap().is_empty());
+        assert!(process.child.lock().unwrap().try_wait().unwrap().is_some());
+    }
+}

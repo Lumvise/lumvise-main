@@ -1,6 +1,10 @@
 use super::*;
-use crate::SourceParseInput;
-use sha2::{Digest, Sha256};
+use crate::{ParseStatus, SourceParseInput};
+mod content;
+use content::FileInspection;
+
+#[cfg(test)]
+mod tests;
 
 struct PendingFile {
     file: ScannedFile,
@@ -124,37 +128,50 @@ impl<S: ProjectSource, P: ProjectFileParser> ProjectIndexer<S, P> {
         metrics: &mut ScanMetrics,
     ) -> Result<(ScannedFile, Option<Vec<u8>>), ScanError> {
         if entry.kind == SourceKind::Directory {
-            return Ok((
-                ScannedFile {
-                    entry,
-                    digest: [0; 32],
-                    fingerprint: None,
-                    byte_len: 0,
-                    parsed: Arc::new(ParsedFile::default()),
-                },
-                None,
-            ));
+            return Ok((scanned_directory(entry), None));
         }
-        let read = self.source.read_file(&entry.path)?;
-        entry.stamp = read.stamp;
+        let read = self.inspect_entry(&mut entry)?;
         metrics.files_read += 1;
-        metrics.bytes_read += read.bytes.len();
-        let digest = Sha256::digest(&read.bytes).into();
-        let fingerprint = old
-            .filter(|old| old.digest == digest)
-            .and_then(|old| old.fingerprint.clone())
-            .unwrap_or_else(|| crate::SourceFingerprint::file(&entry.path, &read.bytes));
-        let cached = old.filter(|old| old.entry.kind == SourceKind::File && old.digest == digest);
-        let parsed = cached
-            .map(|old| Arc::clone(&old.parsed))
-            .unwrap_or_default();
+        metrics.bytes_read += read.byte_len as usize;
+        let cached =
+            old.filter(|old| old.entry.kind == SourceKind::File && old.digest == read.digest);
         let file = ScannedFile {
             entry,
-            digest,
-            fingerprint: Some(fingerprint),
-            byte_len: read.bytes.len() as u64,
-            parsed,
+            digest: read.digest,
+            fingerprint: Some(read.fingerprint),
+            byte_len: read.byte_len,
+            parsed: cached_parse(cached, read.status),
         };
-        Ok((file, cached.is_none().then_some(read.bytes)))
+        Ok((file, if cached.is_none() { read.bytes } else { None }))
     }
+
+    fn inspect_entry(&self, entry: &mut SourceEntry) -> Result<FileInspection, ScanError> {
+        let mut inspected = None;
+        entry.stamp = self.source.with_file_reader(&entry.path, &mut |reader| {
+            inspected = Some(FileInspection::read(&entry.path, reader)?);
+            Ok(())
+        })?;
+        inspected.ok_or_else(|| invalid(&entry.path, "expected completed source read visitor"))
+    }
+}
+
+fn scanned_directory(entry: SourceEntry) -> ScannedFile {
+    ScannedFile {
+        entry,
+        digest: [0; 32],
+        fingerprint: None,
+        byte_len: 0,
+        parsed: Arc::new(ParsedFile::default()),
+    }
+}
+
+fn cached_parse(cached: Option<&ScannedFile>, status: ParseStatus) -> Arc<ParsedFile> {
+    cached
+        .map(|old| Arc::clone(&old.parsed))
+        .unwrap_or_else(|| {
+            Arc::new(ParsedFile {
+                status,
+                ..ParsedFile::default()
+            })
+        })
 }

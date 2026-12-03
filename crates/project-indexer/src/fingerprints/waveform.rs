@@ -1,28 +1,45 @@
 //! WAV fingerprinting streams PCM frames into the existing 64 amplitude buckets;
 //! it does not allocate a decoded sample vector proportional to recording length.
 
-struct PcmWaveform<'a> {
-    frames: &'a [u8],
+use crate::SourceFileReader;
+use std::io::{self, BufReader, Cursor, Read, SeekFrom};
+
+struct PcmWaveform {
+    frame_offset: u64,
+    frame_bytes: u64,
     channels: usize,
     bits: u16,
     sample_width: usize,
 }
 
 pub(super) fn simhash(bytes: &[u8]) -> Option<u64> {
-    let waveform = parse(bytes)?;
-    let frame_width = waveform.sample_width.checked_mul(waveform.channels)?;
-    let frame_count = waveform.frames.len() / frame_width;
-    if frame_count == 0 {
-        return Some(0);
-    }
+    simhash_reader(&mut Cursor::new(bytes), bytes.len() as u64)
+        .ok()
+        .flatten()
+}
+
+pub(super) fn simhash_reader(
+    reader: &mut dyn SourceFileReader,
+    byte_len: u64,
+) -> io::Result<Option<u64>> {
+    let Some(waveform) = parse(reader, byte_len)? else {
+        return Ok(None);
+    };
+    reader.seek(SeekFrom::Start(waveform.frame_offset))?;
+    let mut frames = BufReader::with_capacity(64 * 1024, reader);
+    let frame_count = waveform.frame_bytes / (waveform.sample_width * waveform.channels) as u64;
     let mut buckets = [0.0; 64];
     let mut counts = [0usize; 64];
-    for (index, frame) in waveform.frames.chunks_exact(frame_width).enumerate() {
-        let bucket = index * 64 / frame_count;
-        buckets[bucket] += mixed_sample(frame, &waveform)?.abs();
+    for index in 0..frame_count {
+        let bucket = (index * 64 / frame_count) as usize;
+        buckets[bucket] += mixed_sample(&mut frames, &waveform)?.abs();
         counts[bucket] += 1;
     }
-    Some(bucket_hash(buckets, counts))
+    Ok(Some(if frame_count == 0 {
+        0
+    } else {
+        bucket_hash(buckets, counts)
+    }))
 }
 
 fn bucket_hash(mut buckets: [f64; 64], counts: [usize; 64]) -> u64 {
@@ -39,31 +56,70 @@ fn bucket_hash(mut buckets: [f64; 64], counts: [usize; 64]) -> u64 {
         .fold(0, |hash, (index, _)| hash | (1u64 << index))
 }
 
-fn parse(bytes: &[u8]) -> Option<PcmWaveform<'_>> {
-    if bytes.len() < 44 || bytes.get(..4)? != b"RIFF" || bytes.get(8..12)? != b"WAVE" {
-        return None;
+fn parse(reader: &mut dyn SourceFileReader, byte_len: u64) -> io::Result<Option<PcmWaveform>> {
+    if byte_len < 44 {
+        return Ok(None);
     }
-    let mut cursor: usize = 12;
+    reader.rewind()?;
+    let mut header = [0; 12];
+    reader.read_exact(&mut header)?;
+    if &header[..4] != b"RIFF" || &header[8..] != b"WAVE" {
+        return Ok(None);
+    }
+    parse_chunks(reader, byte_len)
+}
+
+fn parse_chunks(
+    reader: &mut dyn SourceFileReader,
+    byte_len: u64,
+) -> io::Result<Option<PcmWaveform>> {
+    let mut cursor = 12;
     let mut format = None;
     let mut frames = None;
-    while let Some(header) = bytes.get(cursor..cursor.checked_add(8)?) {
-        let size = u32::from_le_bytes(header[4..8].try_into().ok()?) as usize;
+    let mut header = [0; 8];
+    while cursor + 8 <= byte_len {
+        reader.seek(SeekFrom::Start(cursor))?;
+        reader.read_exact(&mut header)?;
+        let size = u32::from_le_bytes([header[4], header[5], header[6], header[7]]) as u64;
         cursor += 8;
-        let end = cursor.checked_add(size)?.min(bytes.len());
+        let end = (cursor + size).min(byte_len);
         match &header[..4] {
-            b"fmt " if size >= 16 => format = Some(parse_format(bytes.get(cursor..end)?)?),
-            b"data" => frames = bytes.get(cursor..end),
+            b"fmt " if size >= 16 => {
+                let Some(parsed) = read_format(reader, end - cursor)? else {
+                    return Ok(None);
+                };
+                format = Some(parsed);
+            }
+            b"data" => frames = Some((cursor, end - cursor)),
             _ => {}
         }
-        cursor = end.checked_add(size % 2)?;
+        cursor = end + size % 2;
     }
+    Ok(waveform_layout(format, frames))
+}
+
+fn waveform_layout(
+    format: Option<(usize, u16)>,
+    frames: Option<(u64, u64)>,
+) -> Option<PcmWaveform> {
     let (channels, bits) = format?;
+    let (frame_offset, frame_bytes) = frames?;
     Some(PcmWaveform {
-        frames: frames?,
+        frame_offset,
+        frame_bytes,
         channels,
         bits,
         sample_width: usize::from(bits / 8),
     })
+}
+
+fn read_format(reader: &mut dyn SourceFileReader, size: u64) -> io::Result<Option<(usize, u16)>> {
+    if size < 16 {
+        return Ok(None);
+    }
+    let mut format = [0; 16];
+    reader.read_exact(&mut format)?;
+    Ok(parse_format(&format))
 }
 
 fn parse_format(format: &[u8]) -> Option<(usize, u16)> {
@@ -75,12 +131,22 @@ fn parse_format(format: &[u8]) -> Option<(usize, u16)> {
     matches!(bits, 8 | 16 | 24 | 32).then_some((channels, bits))
 }
 
-fn mixed_sample(frame: &[u8], waveform: &PcmWaveform<'_>) -> Option<f64> {
+fn mixed_sample(reader: &mut dyn Read, waveform: &PcmWaveform) -> io::Result<f64> {
     let mut mixed = 0.0;
-    for sample in frame.chunks_exact(waveform.sample_width) {
-        mixed += pcm_sample(sample, waveform.bits)?;
+    let mut sample = [0; 4];
+    for _ in 0..waveform.channels {
+        reader.read_exact(&mut sample[..waveform.sample_width])?;
+        mixed += pcm_sample(&sample[..waveform.sample_width], waveform.bits).ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "sample {sample:?}, bits {}; expected complete 8/16/24/32-bit PCM sample",
+                    waveform.bits
+                ),
+            )
+        })?;
     }
-    Some(mixed / waveform.channels as f64)
+    Ok(mixed / waveform.channels as f64)
 }
 
 fn pcm_sample(bytes: &[u8], bits: u16) -> Option<f64> {

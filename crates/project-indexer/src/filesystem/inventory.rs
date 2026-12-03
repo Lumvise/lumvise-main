@@ -5,11 +5,15 @@ use ignore::gitignore::{Gitignore, GitignoreBuilder};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
+#[cfg(all(test, unix))]
+mod tests;
+
 pub(super) struct ProjectInventory<'root> {
     root: &'root Path,
     user_ignore: Option<&'root Path>,
     policies: BTreeMap<PathBuf, (GitignoreBuilder, Gitignore)>,
     entries: BTreeMap<String, SourceEntry>,
+    failures: Vec<ScanError>,
 }
 
 impl<'root> ProjectInventory<'root> {
@@ -19,10 +23,14 @@ impl<'root> ProjectInventory<'root> {
             user_ignore,
             policies: BTreeMap::new(),
             entries: BTreeMap::new(),
+            failures: Vec::new(),
         }
     }
 
-    pub(super) fn collect(mut self, scope: &ScanScope) -> Result<Vec<SourceEntry>, ScanError> {
+    pub(super) fn collect(
+        mut self,
+        scope: &ScanScope,
+    ) -> Result<(Vec<SourceEntry>, Vec<ScanError>), ScanError> {
         match scope {
             ScanScope::Full => self.visit_directory(self.root)?,
             ScanScope::Paths(paths) => {
@@ -36,7 +44,9 @@ impl<'root> ProjectInventory<'root> {
                 }
             }
         }
-        Ok(self.entries.into_values().collect())
+        self.failures
+            .sort_by(|left, right| left.path.cmp(&right.path));
+        Ok((self.entries.into_values().collect(), self.failures))
     }
 
     pub(super) fn ignores_event_path(
@@ -47,6 +57,9 @@ impl<'root> ProjectInventory<'root> {
         if absolute == self.root {
             return Ok(false);
         }
+        if self.non_utf8_relative(absolute)?.is_some() {
+            return Ok(true);
+        }
         let relative = self.relative(absolute)?;
         if has_symlink(self.root, &relative)? {
             return Ok(true);
@@ -55,6 +68,16 @@ impl<'root> ProjectInventory<'root> {
     }
 
     fn visit(&mut self, absolute: &Path) -> Result<(), ScanError> {
+        if let Some(path) = self.non_utf8_relative(absolute)? {
+            self.failures.push(invalid(
+                path,
+                format!(
+                    "skipped entry {:?}; expected UTF-8 relative path",
+                    absolute.file_name()
+                ),
+            ));
+            return Ok(());
+        }
         let Some(entry) = self.source_entry(absolute)? else {
             return Ok(());
         };
@@ -66,6 +89,17 @@ impl<'root> ProjectInventory<'root> {
             self.visit_directory(absolute)?;
         }
         Ok(())
+    }
+
+    fn non_utf8_relative(&self, path: &Path) -> Result<Option<String>, ScanError> {
+        let relative = path
+            .strip_prefix(self.root)
+            .map_err(|error| path_error(path, error))?;
+        Ok(relative.to_str().is_none().then(|| {
+            relative
+                .to_string_lossy()
+                .replace(std::path::MAIN_SEPARATOR, "/")
+        }))
     }
 
     fn source_entry(&mut self, absolute: &Path) -> Result<Option<SourceEntry>, ScanError> {

@@ -514,6 +514,9 @@ impl McpApplication for LumviseMcpApplication {
     ) -> std::result::Result<Value, McpApplicationError> {
         if name != "set_current_project" {
             self.project_binding.observe(&arguments);
+            self.project_binding
+                .ensure_bound()
+                .map_err(McpApplicationError::invocation)?;
         }
         if name == START_ASSISTANT_TOOL {
             return self.invoke_started_assistant(context, arguments);

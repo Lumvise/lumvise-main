@@ -53,15 +53,46 @@ pub struct FileRead {
     pub stamp: Option<FileStamp>,
 }
 
+/// Seekable content from one stable source read; the adapter owns its lifetime.
+/// Example: a filesystem adapter lends its open file to `with_file_reader`.
+pub trait SourceFileReader: std::io::Read + std::io::Seek {}
+
+impl<T: std::io::Read + std::io::Seek> SourceFileReader for T {}
+
 /// Project-scoped filesystem boundary. Inventory must be complete for the requested
-/// scope or fail; unreadable paths must never silently become deletions. Ignore-rule removals are explicit inventory policy.
+/// scope or fail; unreadable paths must never silently become deletions. Entries
+/// without representable UTF-8 identities are excluded with inventory diagnostics.
+/// Ignore-rule removals are explicit inventory policy.
 pub trait ProjectSource {
     /// Returns accepted files/directories in scope plus required ancestors.
     /// Example: `source.inventory(&ScanScope::Full)` before an initial scan.
     fn inventory(&self, scope: &ScanScope) -> Result<Vec<SourceEntry>, ScanError>;
-    /// Reads one stable file without a separate preflight content pass.
+    /// Reads a complete stable file. Scanners use `with_file_reader` to bound retention.
     /// Example: `source.read_file("src/main.rs")`.
     fn read_file(&self, path: &str) -> Result<FileRead, ScanError>;
+
+    /// Returns inventory plus diagnostics for entries without a source identity.
+    /// Real listing failures still abort. Example: report a skipped non-UTF-8 name.
+    fn inventory_with_failures(
+        &self,
+        scope: &ScanScope,
+    ) -> Result<(Vec<SourceEntry>, Vec<ScanError>), ScanError> {
+        self.inventory(scope).map(|entries| (entries, Vec::new()))
+    }
+
+    /// Lends a seekable reader and validates stability after the visitor completes.
+    /// Invokes the visitor exactly once, starting at byte offset zero.
+    /// Override to avoid whole-file buffers; the default preserves existing adapters.
+    /// Example: `source.with_file_reader("lib.rs", &mut |reader| inspect(reader))`.
+    fn with_file_reader(
+        &self,
+        path: &str,
+        visitor: &mut dyn FnMut(&mut dyn SourceFileReader) -> Result<(), ScanError>,
+    ) -> Result<Option<FileStamp>, ScanError> {
+        let read = self.read_file(path)?;
+        visitor(&mut std::io::Cursor::new(read.bytes))?;
+        Ok(read.stamp)
+    }
 }
 
 /// Source-local definition; semantic identities are assigned during publication.
@@ -142,7 +173,7 @@ pub struct SourceSpan {
 /// successfully parsed empty code. Example: inspect before publishing declarations.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub enum ParseStatus {
-    /// No language adapter handled this file.
+    /// No language adapter handled this file, or extraction exceeded the size budget.
     #[default]
     Unsupported,
     /// Generic text fallback split the content into block definitions.

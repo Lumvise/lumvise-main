@@ -1,9 +1,12 @@
 //! Source identity fingerprints preserve the existing fp1 format and algorithms.
 //! Exact scan freshness uses SHA256 separately; these fingerprints serve semantic
 //! rename/move matching. See the public golden fixtures before changing an algorithm.
+mod streaming;
 mod waveform;
 
 use std::path::Path;
+
+const MAX_TEXT_FINGERPRINT_BYTES: usize = 1_000_000;
 
 /// Existing semantic matching fingerprint and its declared algorithm.
 /// Example: use `file.fingerprint.as_ref().map(|value| &value.encoded)` for projection.
@@ -50,7 +53,7 @@ impl SourceFingerprint {
     fn ordinary_file(bytes: &[u8]) -> Self {
         // Preserve the established text/byte algorithm boundary, independently of
         // whether a language adapter can extract structure from a larger file.
-        if bytes.len() <= 1_000_000
+        if bytes.len() <= MAX_TEXT_FINGERPRINT_BYTES
             && let Ok(text) = std::str::from_utf8(bytes)
         {
             return Self::text(text);
@@ -71,8 +74,12 @@ impl SourceFingerprint {
     }
 
     fn encode(simhash: u64, bytes: &[u8], algorithm: &'static str) -> Self {
+        Self::encode_hash(simhash, stable_hash(bytes), algorithm)
+    }
+
+    fn encode_hash(simhash: u64, exact: u64, algorithm: &'static str) -> Self {
         Self {
-            encoded: format!("fp1:{simhash:016x}:{:016x}", stable_hash(bytes)),
+            encoded: format!("fp1:{simhash:016x}:{exact:016x}"),
             algorithm,
         }
     }
@@ -139,35 +146,67 @@ fn byte_simhash(bytes: &[u8]) -> u64 {
         return 0;
     }
     let mut weights = [0i64; 64];
-    for chunk in bytes.chunks(8) {
-        apply_feature(&mut weights, stable_hash(chunk), chunk.len() as i64);
-    }
+    apply_byte_features(&mut weights, bytes);
     collapse_weights(weights)
 }
 
+fn apply_byte_features(weights: &mut [i64; 64], bytes: &[u8]) {
+    for chunk in bytes.chunks(8) {
+        apply_feature(weights, stable_hash(chunk), chunk.len() as i64);
+    }
+}
+
 fn media_simhash(bytes: &[u8]) -> u64 {
-    if bytes.is_empty() {
-        return 0;
+    media_simhash_with(bytes.len() as u64, |offset, sample| {
+        let start = offset as usize;
+        sample.copy_from_slice(&bytes[start..start + sample.len()]);
+        Ok::<(), std::convert::Infallible>(())
+    })
+    .unwrap_or_else(|never| match never {})
+}
+
+fn media_simhash_with<E>(
+    byte_len: u64,
+    mut read_at: impl FnMut(u64, &mut [u8]) -> Result<(), E>,
+) -> Result<u64, E> {
+    if byte_len == 0 {
+        return Ok(0);
     }
     let mut weights = [0i64; 64];
-    for byte in bytes.iter().step_by((bytes.len() / 8_192).max(1)) {
-        apply_feature(&mut weights, stable_hash(&[b'h', byte / 16]), 2);
+    apply_media_histogram(byte_len, &mut read_at, &mut weights)?;
+    apply_media_windows(byte_len, &mut read_at, &mut weights)?;
+    Ok(collapse_weights(weights))
+}
+
+fn apply_media_histogram<E>(
+    byte_len: u64,
+    read_at: &mut impl FnMut(u64, &mut [u8]) -> Result<(), E>,
+    weights: &mut [i64; 64],
+) -> Result<(), E> {
+    let mut byte = [0];
+    for offset in (0..byte_len).step_by((byte_len / 8_192).max(1) as usize) {
+        read_at(offset, &mut byte)?;
+        apply_feature(weights, stable_hash(&[b'h', byte[0] / 16]), 2);
     }
-    let window_size = bytes.len().clamp(16, 128);
-    let sample_count = 32.min(bytes.len());
+    Ok(())
+}
+
+fn apply_media_windows<E>(
+    byte_len: u64,
+    read_at: &mut impl FnMut(u64, &mut [u8]) -> Result<(), E>,
+    weights: &mut [i64; 64],
+) -> Result<(), E> {
+    let window_size = byte_len.clamp(16, 128) as usize;
+    let sample_count = 32.min(byte_len);
+    let mut window = [0; 128];
     for sample in 0..sample_count {
-        let start = if sample_count <= 1 {
-            0
-        } else {
-            sample * bytes.len().saturating_sub(window_size) / (sample_count - 1)
-        };
-        apply_feature(
-            &mut weights,
-            stable_hash(&bytes[start..(start + window_size).min(bytes.len())]),
-            1,
-        );
+        let start =
+            sample * byte_len.saturating_sub(window_size as u64) / (sample_count - 1).max(1);
+        let count = (byte_len - start).min(window_size as u64) as usize;
+        read_at(start, &mut window[..count])?;
+        apply_feature(weights, stable_hash(&window[..count]), 1);
     }
-    collapse_weights(weights)
+    Ok(())
 }
 
 fn apply_feature(weights: &mut [i64; 64], bits: u64, weight: i64) {
@@ -189,8 +228,11 @@ fn collapse_weights(weights: [i64; 64]) -> u64 {
 }
 
 fn image_dhash(bytes: &[u8]) -> Option<u64> {
-    let image = image::load_from_memory(bytes)
-        .ok()?
+    Some(decoded_image_dhash(image::load_from_memory(bytes).ok()?))
+}
+
+fn decoded_image_dhash(image: image::DynamicImage) -> u64 {
+    let image = image
         .resize_exact(9, 8, image::imageops::FilterType::Triangle)
         .to_luma8();
     let mut hash = 0;
@@ -201,5 +243,5 @@ fn image_dhash(bytes: &[u8]) -> Option<u64> {
             }
         }
     }
-    Some(hash)
+    hash
 }

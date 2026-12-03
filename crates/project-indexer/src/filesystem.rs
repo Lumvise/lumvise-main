@@ -3,9 +3,10 @@
 mod inventory;
 
 use crate::source::{invalid, validate_path};
-use crate::{FileRead, FileStamp, ProjectSource, ScanError, ScanScope, SourceEntry};
+use crate::{
+    FileRead, FileStamp, ProjectSource, ScanError, ScanScope, SourceEntry, SourceFileReader,
+};
 use std::fs::{File, Metadata};
-use std::io::Read;
 use std::path::{Path, PathBuf};
 
 /// Reads one canonical project root. Example: `FilesystemProjectSource::open(".")`.
@@ -69,35 +70,62 @@ impl FilesystemProjectSource {
             inventory::ProjectInventory::new(&self.root, self.user_ignore.as_deref());
         inventory.ignores_event_path(path, directory)
     }
-}
 
-impl ProjectSource for FilesystemProjectSource {
-    fn inventory(&self, scope: &ScanScope) -> Result<Vec<SourceEntry>, ScanError> {
-        inventory::ProjectInventory::new(&self.root, self.user_ignore.as_deref()).collect(scope)
-    }
-
-    fn read_file(&self, path: &str) -> Result<FileRead, ScanError> {
+    fn source_path(&self, path: &str) -> Result<PathBuf, ScanError> {
         validate_path(path)?;
-        let absolute = self.root.join(path);
         if has_symlink(&self.root, path)? {
             return Err(invalid(
                 path,
                 "expected regular project file without symlink ancestors",
             ));
         }
-        read_stable_file(&absolute)
+        Ok(self.root.join(path))
     }
 }
 
-fn read_stable_file(path: &Path) -> Result<FileRead, ScanError> {
+impl ProjectSource for FilesystemProjectSource {
+    fn inventory(&self, scope: &ScanScope) -> Result<Vec<SourceEntry>, ScanError> {
+        self.inventory_with_failures(scope)
+            .map(|(entries, _)| entries)
+    }
+
+    fn inventory_with_failures(
+        &self,
+        scope: &ScanScope,
+    ) -> Result<(Vec<SourceEntry>, Vec<ScanError>), ScanError> {
+        inventory::ProjectInventory::new(&self.root, self.user_ignore.as_deref()).collect(scope)
+    }
+
+    fn read_file(&self, path: &str) -> Result<FileRead, ScanError> {
+        let mut bytes = Vec::new();
+        let stamp = self.with_file_reader(path, &mut |reader| {
+            reader.read_to_end(&mut bytes).map_err(|error| {
+                invalid(path, format!("{error}; expected readable project source"))
+            })?;
+            Ok(())
+        })?;
+        Ok(FileRead { bytes, stamp })
+    }
+
+    fn with_file_reader(
+        &self,
+        path: &str,
+        visitor: &mut dyn FnMut(&mut dyn SourceFileReader) -> Result<(), ScanError>,
+    ) -> Result<Option<FileStamp>, ScanError> {
+        read_stable_file(&self.source_path(path)?, visitor)
+    }
+}
+
+fn read_stable_file(
+    path: &Path,
+    visitor: &mut dyn FnMut(&mut dyn SourceFileReader) -> Result<(), ScanError>,
+) -> Result<Option<FileStamp>, ScanError> {
     let mut file = File::open(path).map_err(|error| path_error(path, error))?;
     let before = file.metadata().map_err(|error| path_error(path, error))?;
     if !before.is_file() {
         return Err(path_error(path, "expected regular file"));
     }
-    let mut bytes = Vec::new();
-    file.read_to_end(&mut bytes)
-        .map_err(|error| path_error(path, error))?;
+    visitor(&mut file)?;
     let after = file.metadata().map_err(|error| path_error(path, error))?;
     if !stable_metadata(&before, &after) {
         return Err(path_error(
@@ -105,10 +133,7 @@ fn read_stable_file(path: &Path) -> Result<FileRead, ScanError> {
             "file changed during read; expected stable content, retry scan",
         ));
     }
-    Ok(FileRead {
-        bytes,
-        stamp: metadata_stamp(&after),
-    })
+    Ok(metadata_stamp(&after))
 }
 
 fn stable_metadata(before: &Metadata, after: &Metadata) -> bool {

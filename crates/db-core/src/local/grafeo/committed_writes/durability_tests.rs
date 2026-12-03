@@ -69,6 +69,47 @@ fn fail_sql_publication(local: &LocalPersistence) {
     assert!(error.to_string().contains("forced SQL publication failure"));
 }
 
+#[test]
+fn a_matched_backup_opens_separately_while_the_interrupted_store_stays_fenced() {
+    let original = tempfile::tempdir().unwrap();
+    let copies = tempfile::tempdir().unwrap();
+    let path = original.path().join("publication.db");
+    let backup = copies.path().join("before-interruption");
+    let recovery = copies.path().join("recovered");
+    let local = LocalPersistence::open(&path).unwrap();
+    publish_probe(&local).unwrap();
+    drop(local);
+    copy_stopped_instance(original.path(), &backup);
+
+    let interrupted = LocalPersistence::open(&path).unwrap();
+    fail_sql_publication(&interrupted);
+    drop(interrupted);
+    copy_stopped_instance(&backup, &recovery);
+    let restored = LocalPersistence::open(recovery.join("publication.db")).unwrap();
+    assert_publication_probe_count(&restored, 1);
+    publish_probe(&restored).unwrap();
+    assert_publication_probe_count(&restored, 2);
+    assert!(matches!(
+        LocalPersistence::open(&path),
+        Err(DbError::UnresolvedCommit { .. })
+    ));
+    let untouched_backup = LocalPersistence::open(backup.join("publication.db")).unwrap();
+    assert_publication_probe_count(&untouched_backup, 1);
+}
+
+fn copy_stopped_instance(source: &std::path::Path, destination: &std::path::Path) {
+    std::fs::create_dir(destination).unwrap();
+    for entry in std::fs::read_dir(source).unwrap() {
+        let entry = entry.unwrap();
+        let target = destination.join(entry.file_name());
+        if entry.file_type().unwrap().is_dir() {
+            copy_stopped_instance(&entry.path(), &target);
+        } else {
+            std::fs::copy(entry.path(), target).unwrap();
+        }
+    }
+}
+
 /// One publication of a single node, the unit every WAL failure case injects into.
 fn publish_probe(local: &LocalPersistence) -> crate::Result<()> {
     local

@@ -1,3 +1,10 @@
+//! Owns spawned engine transport. Callers use SpawnedWorker, StreamControl and
+//! the exported envelopes; child supervision and CLI resolution remain internal.
+mod child_io;
+mod cli_environment;
+pub(crate) use child_io::{SupervisedChild, await_pipe, read_pipe, write_stdin};
+pub(crate) use cli_environment::cli_command;
+
 pub mod failure_diagnostics;
 pub mod protocol;
 pub mod spawned_worker;

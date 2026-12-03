@@ -40,5 +40,5 @@ pub use session::{ProjectIndexingSession, ProjectUpdateReport, SemanticIndexPubl
 pub use source::{
     DocumentLink, FileRead, FileStamp, IndexedDefinition, IndexedReference, ParseStatus,
     ParsedFile, ProjectFileParser, ProjectSource, ReferenceQualifier, ScanError, ScanScope,
-    SourceEntry, SourceKind, SourceParseInput, SourceSpan,
+    SourceEntry, SourceFileReader, SourceKind, SourceParseInput, SourceSpan,
 };

@@ -194,16 +194,26 @@ impl CodexProvider {
             && request.model_id().is_none()
             && request.mcp_servers.is_empty()
         {
-            return self.hot_turn(request);
+            return self.hot_turn(request, control);
         }
         self.stateless_turn(request, control)
     }
 
-    fn hot_turn(&self, request: &LlmRequest) -> Result<CodexTurnOutput> {
-        let mut guard = self
-            .hot_session
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+    fn hot_turn(
+        &self,
+        request: &LlmRequest,
+        control: Option<&dyn ProviderCallControl>,
+    ) -> Result<CodexTurnOutput> {
+        let invocation = persistent::CodexInvocation::new(
+            self.config
+                .spawn
+                .as_ref()
+                .ok_or_else(|| missing_spawn("codex"))?
+                .timeout(),
+            control,
+            StreamControl::unbounded(),
+        );
+        let mut guard = self.lock_hot_session(&invocation)?;
         if guard.is_none() {
             *guard = Some(CodexHotSession::spawn(
                 self.client_runner()?.command(),
@@ -214,14 +224,36 @@ impl CodexProvider {
         if let Some(session) = guard.as_mut() {
             session.set_provider_session_id(request.provider_session_id.clone());
         }
-        let result = guard
-            .as_mut()
-            .expect("codex hot session exists")
-            .run_turn(&prompt_text(request), &self.config);
+        let result = guard.as_mut().expect("codex hot session exists").run_turn(
+            &prompt_text(request),
+            &self.config,
+            &invocation,
+        );
         if result.is_err() {
             *guard = None;
         }
         result
+    }
+
+    fn lock_hot_session(
+        &self,
+        invocation: &persistent::CodexInvocation<'_>,
+    ) -> Result<std::sync::MutexGuard<'_, Option<CodexHotSession>>> {
+        loop {
+            invocation.check(&self.config.provider_id)?;
+            match self.hot_session.try_lock() {
+                Ok(guard) => return Ok(guard),
+                Err(std::sync::TryLockError::WouldBlock) => {
+                    std::thread::sleep(std::time::Duration::from_millis(5))
+                }
+                Err(std::sync::TryLockError::Poisoned(poisoned)) => {
+                    let mut guard = poisoned.into_inner();
+                    guard.take();
+                    self.hot_session.clear_poison();
+                    return Ok(guard);
+                }
+            }
+        }
     }
 
     fn stateless_turn(

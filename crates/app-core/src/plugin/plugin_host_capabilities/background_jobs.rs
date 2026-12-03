@@ -10,7 +10,7 @@ use serde_json::{Map, Value, json};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, Weak};
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use super::{
     BACKGROUND_JOB, NeutralLlmRequest, apply_configured_llm_selection, decode, exact_fields,
@@ -19,6 +19,9 @@ use super::{
 };
 
 const MAX_ACTIVE_JOBS: usize = 256;
+const MAX_RETAINED_TERMINAL_JOBS: usize = 256;
+static INSTANCE_SEQUENCE: AtomicU64 = AtomicU64::new(1);
+static TERMINAL_SEQUENCE: AtomicU64 = AtomicU64::new(1);
 const MAX_WAIT_MS: u64 = 55_000;
 // Background jobs are explicitly decoupled from the foreground 60-second
 // plugin-invocation policy, so they must not reuse
@@ -36,6 +39,7 @@ pub(super) struct BackgroundJobAdapter {
     activity: Arc<crate::workspace_activity::WorkspaceActivity>,
     frontend: Arc<Mutex<FrontendCore>>,
     session_routes: Arc<Mutex<HashMap<String, LlmSessionRoute>>>,
+    runtime_token: String,
     sequence: AtomicU64,
 }
 
@@ -45,6 +49,7 @@ struct BackgroundJob {
     job_id: String,
     job_kind: String,
     status: String,
+    terminal_sequence: Option<u64>,
     message: Option<String>,
     failure: Option<LlmFailure>,
     response: Option<Value>,
@@ -69,6 +74,7 @@ impl BackgroundJobAdapter {
             activity,
             frontend,
             session_routes: Arc::new(Mutex::new(HashMap::new())),
+            runtime_token: runtime_token(),
             sequence: AtomicU64::new(1),
         }
     }
@@ -189,11 +195,13 @@ impl BackgroundJobAdapter {
         route: Option<LlmSessionRoute>,
     ) -> Result<String, HostCapabilityError> {
         let mut jobs = self.lock_jobs()?;
-        if jobs.len() >= MAX_ACTIVE_JOBS {
-            return Err(quota(BACKGROUND_JOB, jobs.len() + 1, MAX_ACTIVE_JOBS));
+        let active = jobs.values().filter(|job| job.status == "pending").count();
+        if active >= MAX_ACTIVE_JOBS {
+            return Err(quota(BACKGROUND_JOB, active + 1, MAX_ACTIVE_JOBS));
         }
         let job_id = format!(
-            "compiled-job-{}",
+            "compiled-job-{}-{}",
+            self.runtime_token,
             self.sequence.fetch_add(1, Ordering::Relaxed)
         );
         jobs.insert(
@@ -210,7 +218,7 @@ impl BackgroundJobAdapter {
     ) -> Result<Value, HostCapabilityError> {
         exact_fields(BACKGROUND_JOB, fields, &["operation", "job_id"])?;
         let job_id = required_string(BACKGROUND_JOB, fields, "job_id")?;
-        let mut jobs = self.lock_jobs()?;
+        let jobs = self.lock_jobs()?;
         let Some(job) = jobs
             .get(job_id)
             .filter(|job| job.plugin_id == plugin_id)
@@ -218,9 +226,6 @@ impl BackgroundJobAdapter {
         else {
             return Ok(json!({"job": null}));
         };
-        if job.status != "pending" {
-            jobs.remove(job_id);
-        }
         Ok(job.output())
     }
 
@@ -254,14 +259,22 @@ impl BackgroundJobAdapter {
         exact_fields(BACKGROUND_JOB, fields, &["operation", "job_id"])?;
         let job_id = required_string(BACKGROUND_JOB, fields, "job_id")?;
         let mut jobs = self.lock_jobs()?;
-        let Some(mut job) = jobs.remove(job_id).filter(|job| job.plugin_id == plugin_id) else {
+        let Some(job) = jobs
+            .get_mut(job_id)
+            .filter(|job| job.plugin_id == plugin_id)
+        else {
             return Ok(json!({"job": null}));
         };
-        job.control.invocation().cancel();
-        job.status = "cancelled".into();
-        job.message = Some("cancelled by owning plugin".into());
+        if job.status == "pending" {
+            job.control.invocation().cancel();
+            job.status = "cancelled".into();
+            job.message = Some("cancelled by owning plugin".into());
+            job.terminal_sequence = Some(TERMINAL_SEQUENCE.fetch_add(1, Ordering::Relaxed));
+        }
+        let output = job.clone().output();
+        evict_terminal_jobs(&mut jobs);
         self.finished.notify_all();
-        Ok(job.output())
+        Ok(output)
     }
 
     fn lock_jobs(
@@ -299,16 +312,52 @@ fn take_waited_job(
     job_id: &str,
     timeout_ms: u64,
 ) -> Value {
-    let Some(mut job) = jobs.remove(job_id).filter(|job| job.plugin_id == plugin_id) else {
+    let Some(job) = jobs
+        .get_mut(job_id)
+        .filter(|job| job.plugin_id == plugin_id)
+    else {
         return json!({"job": null});
     };
     if job.status == "pending" {
+        job.control.invocation().cancel();
         job.status = "failed".into();
+        job.terminal_sequence = Some(TERMINAL_SEQUENCE.fetch_add(1, Ordering::Relaxed));
         job.message = Some(format!(
             "background job `{job_id}` exceeded {timeout_ms} ms; expected terminal result"
         ));
     }
-    job.output()
+    let output = job.clone().output();
+    evict_terminal_jobs(jobs);
+    output
+}
+
+fn runtime_token() -> String {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    format!(
+        "{nanos:x}-{:x}-{:x}",
+        std::process::id(),
+        INSTANCE_SEQUENCE.fetch_add(1, Ordering::Relaxed)
+    )
+}
+
+fn evict_terminal_jobs(jobs: &mut HashMap<String, BackgroundJob>) {
+    let terminal_count = jobs
+        .values()
+        .filter(|job| job.terminal_sequence.is_some())
+        .count();
+    if terminal_count <= MAX_RETAINED_TERMINAL_JOBS {
+        return;
+    }
+    let oldest = jobs
+        .iter()
+        .filter_map(|(id, job)| job.terminal_sequence.map(|order| (order, id.clone())))
+        .min();
+    if let Some((_, id)) = oldest {
+        jobs.remove(&id);
+    }
 }
 
 impl BackgroundJob {
@@ -324,6 +373,7 @@ impl BackgroundJob {
             job_id: job_id.into(),
             job_kind,
             status: "pending".into(),
+            terminal_sequence: None,
             message: None,
             failure: None,
             response: None,
@@ -406,6 +456,10 @@ fn update_job(
     let Some(job) = jobs.get_mut(job_id) else {
         return;
     };
+    if job.status != "pending" {
+        return;
+    }
+    job.terminal_sequence = Some(TERMINAL_SEQUENCE.fetch_add(1, Ordering::Relaxed));
     match result {
         Ok(response) => {
             job.status = "completed".into();
@@ -417,6 +471,7 @@ fn update_job(
             job.failure = Some(failure);
         }
     }
+    evict_terminal_jobs(&mut jobs);
     finished.notify_all();
 }
 
@@ -580,8 +635,125 @@ mod tests {
         assert_eq!(none_available.provider_id, None);
     }
 
+    fn reserve_owned(adapter: &BackgroundJobAdapter) -> String {
+        adapter
+            .reserve(
+                "plugin.owner",
+                "owned".into(),
+                LlmExecutionControl::new(InvocationControl::sixty_seconds()),
+                None,
+            )
+            .unwrap()
+    }
+
+    fn read_owned(adapter: &BackgroundJobAdapter, operation: &str, id: &str) -> Value {
+        let mut input = json!({"operation":operation,"job_id":id});
+        if operation == "wait" {
+            input["timeout_ms"] = json!(1);
+        }
+        adapter.invoke("plugin.owner", input).unwrap()
+    }
+
     #[test]
-    fn terminal_status_consumption_keeps_sequential_queue_usable() {
+    fn fresh_instances_cannot_resolve_each_others_job_ids() {
+        let previous = empty_adapter();
+        let old = reserve_owned(&previous);
+        let restarted = empty_adapter();
+        let fresh = reserve_owned(&restarted);
+        assert_ne!(old, fresh);
+        assert!(fresh.starts_with("compiled-job-"));
+        assert_eq!(read_owned(&restarted, "status", &old), json!({"job":null}));
+        assert_ne!(fresh, reserve_owned(&restarted));
+    }
+
+    #[test]
+    fn terminal_receipts_are_fifo_bounded_without_evicting_pending_jobs() {
+        let adapter = empty_adapter();
+        let pending = reserve_owned(&adapter);
+        let mut receipts = Vec::new();
+        for _ in 0..=MAX_RETAINED_TERMINAL_JOBS {
+            let id = reserve_owned(&adapter);
+            update_job(
+                &adapter.jobs,
+                &adapter.finished,
+                &id,
+                Ok(json!({"content":id})),
+            );
+            receipts.push(id);
+        }
+        assert_eq!(
+            read_owned(&adapter, "status", &receipts[0]),
+            json!({"job":null})
+        );
+        assert_eq!(
+            read_owned(&adapter, "status", &receipts[1])["response"]["content"],
+            receipts[1]
+        );
+        assert_eq!(
+            read_owned(&adapter, "status", &pending)["status"],
+            "pending"
+        );
+        assert_eq!(
+            adapter.lock_jobs().unwrap().len(),
+            MAX_RETAINED_TERMINAL_JOBS + 1
+        );
+    }
+
+    #[test]
+    fn retained_receipts_do_not_reduce_pending_job_capacity() {
+        let adapter = empty_adapter();
+        let receipt = reserve_owned(&adapter);
+        update_job(
+            &adapter.jobs,
+            &adapter.finished,
+            &receipt,
+            Ok(json!({"content":"saved"})),
+        );
+        for _ in 0..MAX_ACTIVE_JOBS {
+            reserve_owned(&adapter);
+        }
+        assert!(
+            adapter
+                .reserve(
+                    "plugin.owner",
+                    "excess".into(),
+                    LlmExecutionControl::new(InvocationControl::sixty_seconds()),
+                    None
+                )
+                .is_err()
+        );
+        assert_eq!(
+            read_owned(&adapter, "status", &receipt)["response"]["content"],
+            "saved"
+        );
+    }
+
+    #[test]
+    fn foreign_wait_and_cancel_cannot_remove_an_owners_receipt() {
+        let adapter = empty_adapter();
+        let id = reserve_owned(&adapter);
+        update_job(
+            &adapter.jobs,
+            &adapter.finished,
+            &id,
+            Ok(json!({"content":"private"})),
+        );
+        let expected = read_owned(&adapter, "status", &id);
+        for operation in ["wait", "cancel"] {
+            let mut input = json!({"operation":operation,"job_id":id});
+            if operation == "wait" {
+                input["timeout_ms"] = json!(1);
+            }
+            assert_eq!(
+                adapter.invoke("plugin.foreign", input).unwrap(),
+                json!({"job":null})
+            );
+        }
+        assert_eq!(read_owned(&adapter, "status", &id), expected);
+    }
+
+    #[test]
+    fn retained_terminal_status_keeps_sequential_queue_usable() {
         let adapter = empty_adapter();
         for index in 0..=MAX_ACTIVE_JOBS {
             let accepted = adapter
@@ -593,7 +765,7 @@ mod tests {
                     "messages": [{"role": "user", "content": "bounded"}], "mcp_servers": []}}),
                 )
                 .expect("sequential job accepted");
-            consume_terminal(&adapter, accepted["job_id"].as_str().expect("job id"));
+            assert_terminal_receipt(&adapter, accepted["job_id"].as_str().expect("job id"));
         }
     }
 
@@ -620,7 +792,7 @@ mod tests {
     }
 
     #[test]
-    fn cancelled_job_rejects_late_completion_and_is_no_longer_pollable() {
+    fn cancelled_job_rejects_late_completion_and_retains_receipt() {
         let adapter = empty_adapter();
         let job_id = adapter
             .reserve(
@@ -650,11 +822,11 @@ mod tests {
                 json!({"operation": "status", "job_id": job_id}),
             )
             .expect("cancelled job status");
-        assert_eq!(missing, json!({"job": null}));
+        assert_eq!(missing, cancelled);
     }
 
     #[test]
-    fn wait_returns_and_consumes_terminal_job() {
+    fn wait_returns_and_retains_terminal_job() {
         let adapter = empty_adapter();
         let job_id = adapter
             .reserve(
@@ -679,6 +851,8 @@ mod tests {
             .expect("wait for terminal job");
 
         assert_eq!(output["status"], "completed");
+        assert_eq!(read_owned(&adapter, "wait", &job_id), output);
+        assert_eq!(read_owned(&adapter, "status", &job_id), output);
     }
 
     #[test]
@@ -713,6 +887,8 @@ mod tests {
         assert_eq!(output["failure"]["tier"], "turn");
         assert_eq!(output["failure"]["code"], "deadline_exceeded");
         assert_eq!(output["failure"]["retryable"], true);
+        assert_eq!(read_owned(&adapter, "status", &job_id), output);
+        assert_eq!(read_owned(&adapter, "wait", &job_id), output);
     }
 
     #[test]
@@ -777,9 +953,16 @@ mod tests {
             .expect("bounded wait");
 
         assert_eq!(output["status"], "failed");
+        update_job(
+            &adapter.jobs,
+            &adapter.finished,
+            &job_id,
+            Ok(json!({"content":"late"})),
+        );
+        assert_eq!(read_owned(&adapter, "status", &job_id), output);
     }
 
-    fn consume_terminal(adapter: &BackgroundJobAdapter, job_id: &str) {
+    fn assert_terminal_receipt(adapter: &BackgroundJobAdapter, job_id: &str) {
         for _ in 0..1_000 {
             let status = adapter
                 .invoke(
@@ -793,8 +976,8 @@ mod tests {
                         "plugin.test",
                         json!({"operation": "status", "job_id": job_id}),
                     )
-                    .expect("consumed terminal job is missing");
-                assert_eq!(consumed, json!({"job": null}));
+                    .expect("terminal job remains readable");
+                assert_eq!(consumed, status);
                 return;
             }
             std::thread::yield_now();

@@ -365,7 +365,7 @@ fn native_codex_scoped_completion_keeps_app_server_dispatch() {
             provider.run_turn(&request, Some(&CancelledCodexCall)),
             Err(NeuralError::ProcessCancelled { .. })
         ));
-        assert_eq!(provider.app_server_sessions.lock().unwrap().len(), 1);
+        assert!(provider.app_server_sessions.lock().unwrap().is_empty());
         assert!(provider.hot_session.lock().unwrap().is_none());
     }
 }
@@ -409,7 +409,7 @@ fn native_codex_scoped_stream_keeps_app_server_dispatch() {
         provider.stream_with_events(&test_request(), control, &mut |_| Ok(())),
         Err(NeuralError::ProcessCancelled { .. })
     ));
-    assert_eq!(provider.app_server_sessions.lock().unwrap().len(), 1);
+    assert!(provider.app_server_sessions.lock().unwrap().is_empty());
     assert!(provider.hot_session.lock().unwrap().is_none());
 }
 
@@ -623,3 +623,6 @@ fn explicit_model_keeps_native_codex_on_stateless_dispatch() {
 
 #[cfg(unix)]
 mod isolation_tests;
+
+#[cfg(unix)]
+mod reliability_tests;

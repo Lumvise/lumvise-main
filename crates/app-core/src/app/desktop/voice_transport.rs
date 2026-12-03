@@ -52,7 +52,8 @@ fn renderer_command_context(
         "desktop-renderer-command",
         Instant::now() + Duration::from_secs(60),
     );
-    if (plugin == "builtin.knowledge" && export == "inspect_document_space")
+    if (plugin == "builtin.agents" && export == "approve_mission")
+        || (plugin == "builtin.knowledge" && export == "inspect_document_space")
         || (plugin == "builtin.assistant"
             && matches!(
                 export,
@@ -69,7 +70,10 @@ mod inspection_origin_tests {
     use super::renderer_command_context;
 
     #[test]
-    fn only_native_inspection_and_passive_inbox_commands_receive_human_authority() {
+    fn only_designated_renderer_commands_receive_human_authority() {
+        assert!(
+            renderer_command_context("builtin.agents", "approve_mission").is_human_interaction()
+        );
         assert!(
             renderer_command_context("builtin.knowledge", "inspect_document_space")
                 .is_human_interaction()
@@ -85,6 +89,8 @@ mod inspection_origin_tests {
             ("builtin.assistant", "start_assistant_session"),
             ("builtin.assistant", "receive_inbox_message"),
             ("builtin.agents", "inspect_document_space"),
+            ("builtin.agents", "request_mission"),
+            ("builtin.assistant", "approve_mission"),
             ("builtin.knowledge", "get_document"),
         ] {
             assert!(!renderer_command_context(plugin, export).is_human_interaction());

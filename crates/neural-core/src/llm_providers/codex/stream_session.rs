@@ -1,3 +1,4 @@
+use super::persistent::CodexInvocation;
 use super::{
     CODEX_ERROR_PREFIX, CODEX_MARKER_PREFIX, CODEX_NO_SESSION, CODEX_SESSION_PREFIX,
     CodexCliIsolation, CodexStreamState, codex_stateless_args, decorate_hot_error,
@@ -9,14 +10,15 @@ use crate::error::{NeuralError, Result};
 use crate::llm_providers::LlmRequest;
 use crate::llm_providers::contract::LlmStreamEventSink;
 use crate::process::{ProcessFailureDiagnostics, StreamControl};
-use std::io::{BufRead, BufReader, Write};
+use crate::process::{SupervisedChild, cli_command};
+use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+use std::process::{ChildStdin, ChildStdout, Stdio};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 pub(super) struct CodexStreamProcess {
-    child: Child,
+    child: SupervisedChild,
     lines: mpsc::Receiver<std::io::Result<String>>,
     reader: Option<std::thread::JoinHandle<()>>,
     stderr_path: PathBuf,
@@ -38,7 +40,7 @@ impl CodexStreamProcess {
             .as_ref()
             .ok_or_else(|| missing_spawn("codex"))?;
         let isolation = CodexCliIsolation::for_request(Some(request))?;
-        let mut command = Command::new(&spawn.command);
+        let mut command = cli_command(&spawn.command, &[]);
         isolation.apply(&mut command);
         command.args(spawn.args.iter());
         command.args(codex_stateless_args(
@@ -56,8 +58,7 @@ impl CodexStreamProcess {
                 source,
             })?,
         );
-        crate::process::hide_console_window(&mut command);
-        let mut child = command.spawn().map_err(|source| NeuralError::Io {
+        let mut child = SupervisedChild::spawn(command).map_err(|source| NeuralError::Io {
             value: spawn.display_command(),
             expected: "streaming Codex command process".to_string(),
             source,
@@ -85,6 +86,22 @@ impl CodexStreamProcess {
         let mut state = CodexStreamState::default();
         loop {
             self.kill_if_timed_out()?;
+            if control.should_cancel_after(state.content_events) {
+                if !state.terminal_emitted {
+                    on_event(crate::llm_providers::LlmStreamEvent::Cancelled)?;
+                    state.terminal_emitted = true;
+                }
+                return Ok(state);
+            }
+            if control
+                .remaining()
+                .is_some_and(|remaining| remaining.is_zero())
+            {
+                return Err(NeuralError::ProcessTimeout {
+                    command: self.command_display.clone(),
+                    timeout_ms: self.timeout.as_millis() as u64,
+                });
+            }
             self.drain_available_lines(control.clone(), &mut state, on_event)?;
             if self.exited()? {
                 self.drain_available_lines(control.clone(), &mut state, on_event)?;
@@ -103,6 +120,10 @@ impl CodexStreamProcess {
         on_event: &mut LlmStreamEventSink<'_>,
     ) -> Result<()> {
         while let Ok(line) = self.lines.try_recv() {
+            self.kill_if_timed_out()?;
+            if control.should_cancel_after(state.content_events) {
+                return Ok(());
+            }
             let line = line.map_err(|source| NeuralError::Io {
                 value: self.command_display.clone(),
                 expected: "streaming Codex stdout line".to_string(),
@@ -117,8 +138,7 @@ impl CodexStreamProcess {
         if self.started_at.elapsed() <= self.timeout {
             return Ok(());
         }
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        self.child.terminate();
         Err(NeuralError::ProcessTimeout {
             command: self.command_display.clone(),
             timeout_ms: self.timeout.as_millis() as u64,
@@ -171,9 +191,9 @@ pub(super) fn read_codex_stdout_lines(
 }
 
 pub(super) struct CodexHotSession {
-    _child: Child,
-    stdin: ChildStdin,
-    stdout: BufReader<ChildStdout>,
+    _child: SupervisedChild,
+    stdin: Option<ChildStdin>,
+    lines: mpsc::Receiver<std::io::Result<String>>,
     sequence: u64,
     provider_session_id: Option<String>,
     _isolation: CodexCliIsolation,
@@ -191,26 +211,36 @@ impl CodexHotSession {
         request: &LlmRequest,
     ) -> Result<Self> {
         let isolation = CodexCliIsolation::for_request(Some(request))?;
-        let mut shell = Command::new("sh");
+        let resolved = cli_command(command, &[]);
+        let executable = resolved.get_program().to_string_lossy().into_owned();
+        let mut shell = cli_command("sh", &[]);
+        shell.envs(
+            resolved
+                .get_envs()
+                .filter_map(|(key, value)| value.map(|value| (key, value))),
+        );
         isolation.apply(&mut shell);
+        // Hot-shell mktemp files must disappear with the session even after SIGKILL.
+        shell.env("TMPDIR", &isolation.home);
         shell
             .arg("-c")
-            .arg(hot_shell_script(command, config))
+            .arg(hot_shell_script(&executable, config))
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null());
-        crate::process::hide_console_window(&mut shell);
-        let mut child = shell.spawn().map_err(|source| NeuralError::Io {
+        let mut child = SupervisedChild::spawn(shell).map_err(|source| NeuralError::Io {
             value: command.to_string(),
             expected: "codex hot shell process".to_string(),
             source,
         })?;
         let stdin = child.stdin.take().ok_or_else(|| missing_pipe("stdin"))?;
         let stdout = child.stdout.take().ok_or_else(|| missing_pipe("stdout"))?;
+        let (sender, lines) = mpsc::channel();
+        std::thread::spawn(move || read_codex_stdout_lines(stdout, sender));
         Ok(Self {
             _child: child,
-            stdin,
-            stdout: BufReader::new(stdout),
+            stdin: Some(stdin),
+            lines,
             sequence: 0,
             provider_session_id: None,
             _isolation: isolation,
@@ -221,11 +251,15 @@ impl CodexHotSession {
         &mut self,
         prompt: &str,
         config: &LlmProviderConfig,
+        invocation: &CodexInvocation<'_>,
     ) -> Result<CodexTurnOutput> {
         let marker = self.next_marker();
         let prompt_path = write_prompt_file(prompt)?;
-        self.write_request(&marker, &prompt_path)?;
-        let raw_output = self.read_until_marker(&marker)?;
+        let raw_output = self
+            .write_request(&marker, &prompt_path, invocation)
+            .and_then(|()| self.read_until_marker(&marker, invocation));
+        let _ = std::fs::remove_file(&prompt_path);
+        let raw_output = raw_output?;
         parse_codex_output(&raw_output)
             .map(|content| CodexTurnOutput {
                 content,
@@ -246,43 +280,41 @@ impl CodexHotSession {
         format!("{CODEX_MARKER_PREFIX}{}", self.sequence)
     }
 
-    fn write_request(&mut self, marker: &str, prompt_path: &Path) -> Result<()> {
+    fn write_request(
+        &mut self,
+        marker: &str,
+        prompt_path: &Path,
+        invocation: &CodexInvocation<'_>,
+    ) -> Result<()> {
         let session = self
             .provider_session_id
             .as_deref()
             .unwrap_or(CODEX_NO_SESSION);
         let request = format!("{marker}\t{session}\t{}\n", prompt_path.display());
-        self.stdin
-            .write_all(request.as_bytes())
-            .map_err(|source| NeuralError::Io {
-                value: marker.to_string(),
-                expected: "writable codex hot stdin".to_string(),
-                source,
-            })?;
-        self.stdin.flush().map_err(|source| NeuralError::Io {
-            value: marker.to_string(),
-            expected: "flushable codex hot stdin".to_string(),
-            source,
-        })
+        invocation.write(&mut self.stdin, request.into_bytes(), "codex hot session")
     }
 
-    fn read_until_marker(&mut self, marker: &str) -> Result<String> {
+    fn read_until_marker(
+        &mut self,
+        marker: &str,
+        invocation: &CodexInvocation<'_>,
+    ) -> Result<String> {
         let mut output = String::new();
         loop {
-            let mut line = String::new();
-            let bytes = self
-                .stdout
-                .read_line(&mut line)
-                .map_err(|source| NeuralError::Io {
-                    value: marker.to_string(),
-                    expected: "codex hot stdout line".to_string(),
-                    source,
-                })?;
-            if bytes == 0 {
-                return Err(hot_closed(marker));
-            }
-            if self.consume_hot_line(marker, &line, &mut output)? {
-                return Ok(output);
+            invocation.check("codex hot session")?;
+            match self.lines.recv_timeout(Duration::from_millis(5)) {
+                Ok(line) => {
+                    let line = line.map_err(|source| NeuralError::Io {
+                        value: marker.into(),
+                        expected: "codex hot stdout line".into(),
+                        source,
+                    })?;
+                    if self.consume_hot_line(marker, &line, &mut output)? {
+                        return Ok(output);
+                    }
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+                Err(mpsc::RecvTimeoutError::Disconnected) => return Err(hot_closed(marker)),
             }
         }
     }

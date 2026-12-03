@@ -1,7 +1,7 @@
 use lumvise_project_indexer::{
-    FileRead, FilesystemProjectSource, ParallelTreeSitterProjectParser, ParsedFile,
-    ProjectFileParser, ProjectSource, ScanError, ScanScope, SourceEntry, SourceParseInput,
-    TreeSitterProjectParser,
+    FileRead, FileStamp, FilesystemProjectSource, ParallelTreeSitterProjectParser, ParsedFile,
+    ProjectFileParser, ProjectSource, ScanError, ScanScope, SourceEntry, SourceFileReader,
+    SourceParseInput, TreeSitterProjectParser,
 };
 use std::{
     cell::RefCell,
@@ -69,6 +69,27 @@ impl ProjectSource for TimedSource {
     fn read_file(&self, path: &str) -> Result<FileRead, ScanError> {
         let started = Instant::now();
         let result = self.source.read_file(path);
+        self.costs.0.borrow_mut().reads += started.elapsed();
+        result
+    }
+
+    fn inventory_with_failures(
+        &self,
+        scope: &ScanScope,
+    ) -> Result<(Vec<SourceEntry>, Vec<ScanError>), ScanError> {
+        let started = Instant::now();
+        let result = self.source.inventory_with_failures(scope);
+        self.costs.0.borrow_mut().inventory += started.elapsed();
+        result
+    }
+
+    fn with_file_reader(
+        &self,
+        path: &str,
+        visitor: &mut dyn FnMut(&mut dyn SourceFileReader) -> Result<(), ScanError>,
+    ) -> Result<Option<FileStamp>, ScanError> {
+        let started = Instant::now();
+        let result = self.source.with_file_reader(path, visitor);
         self.costs.0.borrow_mut().reads += started.elapsed();
         result
     }

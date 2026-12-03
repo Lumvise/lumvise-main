@@ -1,0 +1,351 @@
+use super::*;
+use crate::SemanticElement;
+use serde_json::json;
+use std::cell::Cell;
+use std::collections::BTreeMap;
+use std::process::Command;
+
+const RECOVERY_CHILD_DATABASE: &str = "LUMVISE_RECOVERY_CHECKPOINT_CHILD_DATABASE";
+const DEFERRED_CHILD_DATABASE: &str = "LUMVISE_DEFERRED_CHECKPOINT_CHILD_DATABASE";
+
+struct FixedStartupDisk(u64, Cell<usize>);
+
+impl StartupCheckpointEnvironment for FixedStartupDisk {
+    fn available_bytes(&self, directory: &Path) -> Result<u64> {
+        assert!(directory.is_dir(), "probe must target the graph's volume");
+        Ok(self.0)
+    }
+
+    fn checkpoint(&self, graph: &GraphStore) -> Result<()> {
+        self.1.set(self.1.get() + 1);
+        graph.checkpoint()
+    }
+}
+
+enum FailedStartupCheckpoint {
+    Io,
+    StorageFull,
+}
+
+impl StartupCheckpointEnvironment for FailedStartupCheckpoint {
+    fn available_bytes(&self, _directory: &Path) -> Result<u64> {
+        Ok(u64::MAX)
+    }
+
+    fn checkpoint(&self, graph: &GraphStore) -> Result<()> {
+        let error = grafeo_common::testing::crash::with_failure_at(1, || graph.checkpoint())
+            .expect_err("fixture must reach a real Grafeo checkpoint failure");
+        assert!(matches!(&error, DbError::Io(_)), "{error}");
+        if matches!(self, Self::Io) {
+            return Err(error);
+        }
+        // Exercise Grafeo's failed-write cleanup, then simulate the OS ENOSPC report.
+        Err(std::io::Error::from(std::io::ErrorKind::StorageFull).into())
+    }
+}
+
+struct UnavailableStartupDisk;
+
+impl StartupCheckpointEnvironment for UnavailableStartupDisk {
+    fn available_bytes(&self, _directory: &Path) -> Result<u64> {
+        Err(std::io::Error::other("disk probe unavailable").into())
+    }
+}
+
+struct RecoveryCheckpointFixture {
+    directory: tempfile::TempDir,
+    database_path: PathBuf,
+    original_wal: BTreeMap<PathBuf, Vec<u8>>,
+}
+
+impl RecoveryCheckpointFixture {
+    fn new() -> Self {
+        let directory = tempfile::tempdir().unwrap();
+        let database_path = directory.path().join("recovery.db");
+        run_recovery_child(
+            "local::runtime::tests::open_checkpoints_recovered_wal_before_returning",
+            RECOVERY_CHILD_DATABASE,
+            &database_path,
+        );
+        let original_wal = recovery_wal_contents(&database_path);
+        assert!(original_wal.values().any(|bytes| !bytes.is_empty()));
+        Self {
+            directory,
+            database_path,
+            original_wal,
+        }
+    }
+
+    fn assert_wal_retained(&self) {
+        let retained = recovery_wal_contents(&self.database_path);
+        for (segment, bytes) in &self.original_wal {
+            assert!(
+                retained[segment].starts_with(bytes),
+                "lost WAL bytes: {segment:?}"
+            );
+        }
+    }
+
+    fn assert_main_only_count(&self, expected: usize) {
+        let copy = self.directory.path().join("main-only.grafeo");
+        std::fs::copy(graph_path_for_database(&self.database_path), &copy).unwrap();
+        let graph = GrafeoDB::open_read_only(copy).unwrap();
+        assert_eq!(
+            graph
+                .find_nodes_by_property("semantic_element_id", &grafeo::Value::from("crash-file"))
+                .unwrap()
+                .len(),
+            expected
+        );
+    }
+}
+
+fn run_recovery_child(test_name: &str, environment: &str, database_path: &Path) {
+    let status = Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", test_name])
+        .env(environment, database_path)
+        .status()
+        .unwrap();
+    assert!(status.success(), "recovery child failed: {status}");
+}
+
+fn recovery_wal_contents(database_path: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
+    let wal = graph_path_for_database(database_path).with_extension("grafeo.wal");
+    std::fs::read_dir(wal)
+        .unwrap()
+        .map(|entry| {
+            let entry = entry.unwrap();
+            (
+                PathBuf::from(entry.file_name()),
+                std::fs::read(entry.path()).unwrap(),
+            )
+        })
+        .collect()
+}
+
+fn assert_recovered_element(db: &DbCore) {
+    let element = db
+        .storage_manager()
+        .semantic_storage()
+        .element("crash-file")
+        .unwrap()
+        .expect("replayed WAL element must remain readable");
+    assert_eq!(element.path, "src/crash.rs");
+    assert_eq!(element.project_root, "/recovery");
+    assert_eq!(
+        element.content_fingerprint.as_deref(),
+        Some("fp1:0000000000000001:crash")
+    );
+}
+
+fn assert_startup_deferral_survives_exit(
+    test_name: &str,
+    environment: &impl StartupCheckpointEnvironment,
+) {
+    if let Ok(database_path) = std::env::var(DEFERRED_CHILD_DATABASE) {
+        let recovered =
+            DbCore::open_composed(&database_path, Arc::new(SystemClock), environment).unwrap();
+        assert_recovered_element(&recovered);
+        // Drop would checkpoint and hide a broken deferral; exit with no destructors.
+        std::process::exit(0);
+    }
+    let fixture = RecoveryCheckpointFixture::new();
+    fixture.assert_main_only_count(0);
+    run_recovery_child(test_name, DEFERRED_CHILD_DATABASE, &fixture.database_path);
+    fixture.assert_wal_retained();
+    fixture.assert_main_only_count(0);
+    let recovered = DbCore::open_composed(
+        &fixture.database_path,
+        Arc::new(SystemClock),
+        &FixedStartupDisk(u64::MAX, Cell::new(0)),
+    )
+    .unwrap();
+    assert_recovered_element(&recovered);
+    fixture.assert_main_only_count(1);
+}
+
+#[test]
+fn startup_low_disk_keeps_recovered_wal_for_a_later_checkpoint() {
+    assert_startup_deferral_survives_exit(
+        "local::runtime::tests::startup_low_disk_keeps_recovered_wal_for_a_later_checkpoint",
+        &FixedStartupDisk(64 * 1024 * 1024, Cell::new(0)),
+    );
+}
+
+#[test]
+fn startup_storage_full_after_probe_keeps_recovered_wal_for_a_later_checkpoint() {
+    assert_startup_deferral_survives_exit(
+        "local::runtime::tests::startup_storage_full_after_probe_keeps_recovered_wal_for_a_later_checkpoint",
+        &FailedStartupCheckpoint::StorageFull,
+    );
+}
+
+#[test]
+fn startup_non_storage_full_checkpoint_failure_is_fatal() {
+    let fixture = RecoveryCheckpointFixture::new();
+    let error = DbCore::open_composed(
+        &fixture.database_path,
+        Arc::new(SystemClock),
+        &FailedStartupCheckpoint::Io,
+    )
+    .err()
+    .expect("startup must fail");
+    assert!(
+        error.to_string().contains("injected failure at:"),
+        "{error}"
+    );
+}
+
+#[test]
+#[allow(deprecated)] // Raw store removal is intentional corruption for this regression.
+fn storage_full_deferral_requires_a_readable_graph() {
+    let graph = GraphStore::new(GrafeoDB::new_in_memory());
+    graph.read(|database| {
+        database.create_graph("unreadable").unwrap();
+        database.set_current_graph(Some("unreadable")).unwrap();
+        // Remove the selected store without resetting its context to simulate a bad read.
+        assert!(database.store().unwrap().drop_graph("unreadable"));
+    });
+    let error = finish_startup_checkpoint(
+        &graph,
+        Err(std::io::Error::from(std::io::ErrorKind::StorageFull).into()),
+    )
+    .unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("expected readable recovered graph"),
+        "{error}"
+    );
+}
+
+#[test]
+fn wal_measurement_counts_segments_and_treats_absence_as_zero() {
+    let directory = tempfile::tempdir().unwrap();
+    let wal = directory.path().join("graph.grafeo.wal");
+    let disk = FixedStartupDisk(64 * 1024 * 1024, Cell::new(0));
+    assert_eq!(startup_wal_bytes(&wal).unwrap(), 0);
+    assert!(startup_checkpoint_fits_disk(&wal, &wal, &disk).unwrap());
+    std::fs::write(&wal, []).unwrap();
+    assert_eq!(startup_wal_bytes(&wal).unwrap(), 0);
+    assert!(startup_checkpoint_fits_disk(&wal, &wal, &disk).unwrap());
+    std::fs::write(&wal, [0; 13]).unwrap();
+    assert_eq!(startup_wal_bytes(&wal).unwrap(), 13);
+    std::fs::remove_file(&wal).unwrap();
+    std::fs::create_dir_all(wal.join("nested")).unwrap();
+    std::fs::write(wal.join("one"), [0; 17]).unwrap();
+    std::fs::write(wal.join("nested/two"), [0; 29]).unwrap();
+    assert_eq!(startup_wal_bytes(&wal).unwrap(), 46);
+}
+
+#[test]
+fn startup_checkpoint_admits_exact_threshold_and_two_gib_free() {
+    let fixture = RecoveryCheckpointFixture::new();
+    let graph = GraphStore::new(
+        open_graph_database(&graph_path_for_database(&fixture.database_path)).unwrap(),
+    );
+    let wal_bytes: u64 = recovery_wal_contents(&fixture.database_path)
+        .values()
+        .map(|bytes| bytes.len() as u64)
+        .sum();
+    for (available, expected_checkpoints) in [
+        (wal_bytes + 64 * 1024 * 1024 - 1, 0),
+        (wal_bytes + 64 * 1024 * 1024, 1),
+        (2 * 1024 * 1024 * 1024, 1),
+    ] {
+        let disk = FixedStartupDisk(available, Cell::new(0));
+        checkpoint_graph_on_startup(&graph, &disk).unwrap();
+        assert_eq!(disk.1.get(), expected_checkpoints);
+    }
+    fixture.assert_main_only_count(1);
+}
+
+#[test]
+fn unavailable_disk_probe_and_in_memory_checkpoint_keep_normal_behavior() {
+    let fixture = RecoveryCheckpointFixture::new();
+    let recovered = DbCore::open_composed(
+        &fixture.database_path,
+        Arc::new(SystemClock),
+        &UnavailableStartupDisk,
+    )
+    .unwrap();
+    assert_recovered_element(&recovered);
+    fixture.assert_main_only_count(1);
+    let memory = GraphStore::new(GrafeoDB::new_in_memory());
+    let disk = FixedStartupDisk(0, Cell::new(0));
+    checkpoint_graph_on_startup(&memory, &disk).unwrap();
+    assert_eq!(disk.1.get(), 1);
+    assert!(DbCore::in_memory().is_ok());
+}
+
+#[test]
+fn dropping_an_in_memory_database_removes_its_temporary_graph_files() {
+    let db = DbCore::in_memory().unwrap();
+    let path = db._temporary_graph.as_ref().unwrap().0.clone();
+    let name = path.file_name().unwrap().to_string_lossy().into_owned();
+    let siblings = || {
+        std::fs::read_dir(path.parent().unwrap())
+            .unwrap()
+            .flatten()
+            .filter(|entry| entry.file_name().to_string_lossy().starts_with(&name))
+            .count()
+    };
+    assert!(siblings() > 0, "the graph lives on disk while open");
+    drop(db);
+    assert_eq!(siblings(), 0, "graph file, WAL and locks are removed");
+}
+
+#[test]
+fn startup_phase_preserves_success_and_failure() {
+    assert_eq!(timed_startup_phase("test_success", || Ok(42)).unwrap(), 42);
+    let error = timed_startup_phase::<()>("test_failure", || {
+        Err(DbError::invalid_value("fixture", "readable database"))
+    })
+    .unwrap_err();
+    assert!(error.to_string().contains("fixture"));
+    assert!(error.to_string().contains("readable database"));
+}
+
+#[test]
+fn graph_wal_syncs_once_per_commit() {
+    assert_eq!(
+        graph_config(Path::new("graph.grafeo")).wal_durability(),
+        grafeo::DurabilityMode::Sync
+    );
+}
+
+#[test]
+fn open_checkpoints_recovered_wal_before_returning() {
+    if let Ok(database_path) = std::env::var(RECOVERY_CHILD_DATABASE) {
+        write_uncheckpointed_child(Path::new(&database_path));
+    }
+
+    let fixture = RecoveryCheckpointFixture::new();
+    let recovered = DbCore::open(&fixture.database_path).unwrap();
+    assert_recovered_element(&recovered);
+    fixture.assert_main_only_count(1);
+}
+
+fn write_uncheckpointed_child(database_path: &Path) -> ! {
+    let db = DbCore::open(database_path).unwrap();
+    db.storage_manager()
+        .semantic_storage()
+        .upsert_element(&SemanticElement {
+            revision_dependencies: Vec::new(),
+            project_root: "/recovery".into(),
+            semantic_element_id: "crash-file".into(),
+            semantic_source_id: "source".into(),
+            path: "src/crash.rs".into(),
+            element_kind: "file".into(),
+            name: "crash.rs".into(),
+            parent_element_id: None,
+            content_fingerprint: Some("fp1:0000000000000001:crash".into()),
+            start_line: Some(1),
+            end_line: Some(2),
+            lifecycle: "active".into(),
+            match_evidence: None,
+            metadata: json!({}),
+        })
+        .unwrap();
+    std::process::exit(0)
+}

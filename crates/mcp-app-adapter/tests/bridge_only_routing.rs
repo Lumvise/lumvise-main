@@ -12,6 +12,8 @@ use std::path::Path;
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::thread::{self, JoinHandle};
 
+#[path = "bridge_only_routing/project_restart.rs"]
+mod project_restart;
 #[path = "bridge_only_routing/scoped_catalog.rs"]
 mod scoped_catalog;
 
@@ -364,6 +366,15 @@ fn server_for_bridge_config(
     runtime_root: &Path,
     configure: impl FnOnce(McpAppConfig) -> McpAppConfig,
 ) -> (lumvise_mcp_core::LumviseMcpServer, OwnerLease) {
+    let owner = ready_bridge_owner(base_url, runtime_root);
+    let bridge = AppBridgeConfig::discovery().with_runtime_root(runtime_root);
+    (
+        open_server(configure(McpAppConfig::from_app_bridge(bridge))),
+        owner,
+    )
+}
+
+fn ready_bridge_owner(base_url: &str, runtime_root: &Path) -> OwnerLease {
     let coordinator = AppRuntimeCoordinator::new(runtime_root, |_| {
         panic!("bridge fixture must acquire its in-process owner")
     });
@@ -375,11 +386,7 @@ fn server_for_bridge_config(
         AcquireResult::Forwarded(_) => panic!("bridge fixture unexpectedly forwarded"),
     };
     owner.mark_ready(base_url).expect("mark bridge ready");
-    let bridge = AppBridgeConfig::discovery().with_runtime_root(runtime_root);
-    (
-        open_server(configure(McpAppConfig::from_app_bridge(bridge))),
-        owner,
-    )
+    owner
 }
 
 fn plugin_surface() -> Value {

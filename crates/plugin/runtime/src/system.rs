@@ -426,6 +426,7 @@ impl PluginSystem {
         input: Value,
         context: &PluginInvocationContext,
     ) -> Result<WireOutcome, PluginRuntimeError> {
+        commands::require_command_origin(plugin_id, capability_id, context)?;
         let entered_context = context.clone().enter_plugin(plugin_id, capability_id);
         let context = &entered_context;
         context.ensure_active(plugin_id, self.config.invocation_deadline())?;

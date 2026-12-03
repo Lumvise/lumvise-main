@@ -439,10 +439,16 @@ impl GraphState {
             probe.entered.send(()).unwrap();
             probe.release.recv().unwrap();
         }
-        let result = self
-            .database
-            .wal_checkpoint()
-            .map_err(|error| DbError::Grafeo(format!("wal_checkpoint failed: {error}")));
+        let result = self.database.wal_checkpoint().map_err(|error| match error {
+            // Startup must distinguish storage exhaustion from corruption after replay.
+            grafeo::Error::Io(error) => DbError::Io(error),
+            grafeo::Error::Storage(error)
+                if matches!(*error, grafeo_common::utils::error::StorageError::Full) =>
+            {
+                DbError::Io(std::io::ErrorKind::StorageFull.into())
+            }
+            error => DbError::Grafeo(format!("wal_checkpoint failed: {error}")),
+        });
         tracing::info!(
             event = "grafeo_checkpoint_finished",
             automatic,
