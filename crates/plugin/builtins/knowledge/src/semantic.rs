@@ -7,6 +7,15 @@ use serde_json::{Value, json};
 
 const CAPABILITY: &str = "plugin.invoke";
 const SEMANTIC_PLUGIN_ID: &str = "builtin.semantic";
+pub(crate) const KNOWLEDGE_TREE_FIELDS: [&str; 7] = [
+    "project_root",
+    "semantic_element_id",
+    "total_nodes",
+    "max_depth",
+    "roots",
+    "commit_version",
+    "published_at",
+];
 
 #[derive(Deserialize, Serialize)]
 struct SemanticTreeInput {
@@ -49,7 +58,12 @@ pub(crate) fn get_tree(
     input: Value,
 ) -> Result<Value, PluginError> {
     let semantic_input = normalized_input::<SemanticTreeInput>(input)?;
-    invoke_public(context, "get_semantic_tree", semantic_input)
+    let mut output = invoke_public(context, "get_semantic_tree", semantic_input)?;
+    // Semantic may add fields beyond Knowledge's signed response; keep its values unchanged.
+    if let Some(tree) = output.as_object_mut() {
+        tree.retain(|field, _| KNOWLEDGE_TREE_FIELDS.contains(&field.as_str()));
+    }
+    Ok(output)
 }
 
 pub(crate) fn get_dependencies(

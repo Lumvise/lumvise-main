@@ -196,15 +196,7 @@ pub(super) fn output_schema(id: &str) -> Value {
             closed_object(&["element"], json!({"element": element_schema()}))
         }
         ASSISTANT_GET_TREE_EXPORT_ID => closed_object(
-            &[
-                "project_root",
-                "semantic_element_id",
-                "total_nodes",
-                "max_depth",
-                "roots",
-                "commit_version",
-                "published_at",
-            ],
+            &crate::semantic::KNOWLEDGE_TREE_FIELDS,
             json!({"project_root": string(), "semantic_element_id": nullable(string()),
                 "total_nodes": integer(), "max_depth": integer(), "roots": array(json!({"type": "object"})),
                 "commit_version": integer(), "published_at": string()}),

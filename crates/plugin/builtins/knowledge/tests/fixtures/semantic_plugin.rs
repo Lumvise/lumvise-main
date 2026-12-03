@@ -14,6 +14,12 @@ impl PluginApplication for SemanticFixture {
         input: Value,
         plugin_context: &mut PluginContext<'_>,
     ) -> Result<Value, PluginError> {
+        if std::env::var_os("LUMVISE_TEST_KNOWLEDGE_REAL_SEMANTIC").is_some() {
+            return plugin_context.host_call(
+                "fixture.semantic.query",
+                json!({"export_id": capability_id, "input": input}),
+            );
+        }
         match capability_id {
             "ingest_index_batch" => {
                 // The test broker delegates to the real Semantic owner; no ingestion rules live here.

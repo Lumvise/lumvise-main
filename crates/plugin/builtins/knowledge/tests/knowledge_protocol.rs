@@ -920,14 +920,39 @@ fn start_packaged_knowledge<B: HostCapabilityBroker + 'static>(
     workspace: &tempfile::TempDir,
     broker: Arc<B>,
 ) -> PluginSystem {
+    start_packaged_knowledge_with_sandbox(workspace, broker, Arc::new(TestSubprocessSandbox))
+}
+
+fn start_packaged_knowledge_with_sandbox<B: HostCapabilityBroker + 'static>(
+    workspace: &tempfile::TempDir,
+    broker: Arc<B>,
+    sandbox: Arc<dyn PluginSandbox>,
+) -> PluginSystem {
     const TARGET: &str = "knowledge-lifecycle-host";
     let executable = std::fs::read(env!("CARGO_BIN_EXE_lumvise-plugin-knowledge"))
         .expect("read real Knowledge binary");
     let executable_hash = hex::encode(Sha256::digest(&executable));
     let manifest = package_manifest_source(TARGET, &executable_hash);
-    let executable_path = manifest.targets[TARGET].clone();
+    let installed = install_test_plugin(workspace.path(), TARGET, manifest, executable);
+    let system = PluginSystem::with_broker_and_sandbox(fast_runtime_config(), broker, sandbox);
+    system
+        .install(&installed)
+        .expect("catalog Knowledge package");
+    system
+        .start(PLUGIN_ID)
+        .expect("start packaged Knowledge binary");
+    system
+}
+
+fn install_test_plugin(
+    workspace: &Path,
+    target: &str,
+    manifest: PluginManifest,
+    executable: Vec<u8>,
+) -> InstalledPlugin {
+    let executable_path = manifest.targets[target].clone();
     let signing_key = SigningKey::from_bytes(&[43; 32]);
-    let archive_path = workspace.path().join("builtin.knowledge.lvp");
+    let archive_path = workspace.join(format!("{}.lvp", manifest.plugin_id));
     build_package(
         &archive_path,
         BuildPackageRequest {
@@ -936,27 +961,15 @@ fn start_packaged_knowledge<B: HostCapabilityBroker + 'static>(
             signing_key: &signing_key,
         },
     )
-    .expect("build real Knowledge package");
+    .expect("build real plugin package");
     let verified = verify_package(
         &archive_path,
         &signing_key.verifying_key(),
-        &HostCompatibility::new(PACKAGE_PROTOCOL_VERSION, TARGET),
+        &HostCompatibility::new(PACKAGE_PROTOCOL_VERSION, target),
     )
-    .expect("verify real Knowledge package");
-    let installed = install_verified_package(&verified, &workspace.path().join("installed"))
-        .expect("install real Knowledge package");
-    let system = PluginSystem::with_broker_and_sandbox(
-        fast_runtime_config(),
-        broker,
-        Arc::new(TestSubprocessSandbox),
-    );
-    system
-        .install(&installed)
-        .expect("catalog Knowledge package");
-    system
-        .start(PLUGIN_ID)
-        .expect("start packaged Knowledge binary");
-    system
+    .expect("verify real plugin package");
+    install_verified_package(&verified, &workspace.join("installed"))
+        .expect("install real plugin package")
 }
 
 fn artifact_ids(list: &serde_json::Value) -> Vec<String> {
