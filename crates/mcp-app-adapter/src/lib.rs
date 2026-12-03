@@ -22,19 +22,5 @@ pub fn ensure_runtime(
     deadline: std::time::Instant,
     cancelled: &std::sync::atomic::AtomicBool,
 ) -> Result<lumvise_app_core::RuntimeConnection, String> {
-    match config.coordinator().ensure_ready(
-        lumvise_app_core::ActivationRequest {
-            background: true,
-            ..Default::default()
-        },
-        deadline,
-        cancelled,
-    ) {
-        Ok(connection) => Ok(connection),
-        Err(lumvise_app_core::RuntimeCoordinatorError::Quitting) => {
-            config.mark_terminal();
-            Err(lumvise_app_core::RuntimeCoordinatorError::Quitting.to_string())
-        }
-        Err(error) => Err(error.to_string()),
-    }
+    config.current_connection_until(deadline, cancelled)
 }

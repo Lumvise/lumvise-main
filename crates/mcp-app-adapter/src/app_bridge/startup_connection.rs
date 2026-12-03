@@ -2,7 +2,7 @@
 //! readiness; application invocations retain their normal controlled deadline.
 
 use super::AppBridgeConfig;
-use lumvise_app_core::{RuntimeConnection, RuntimeCoordinatorError};
+use lumvise_app_core::RuntimeConnection;
 use std::sync::{
     Arc, Mutex,
     atomic::{AtomicBool, Ordering},
@@ -27,12 +27,9 @@ impl StartupConnection {
     }
 
     pub(super) fn probe(&self) -> Result<Option<RuntimeConnection>, String> {
-        match self.config.coordinator().try_ready_connection() {
+        match self.config.probe_ready_generation() {
             Ok(Some(connection)) => return Ok(Some(connection)),
             Err(error) => {
-                if matches!(error, RuntimeCoordinatorError::Quitting) {
-                    self.config.mark_terminal();
-                }
                 return Err(error.to_string());
             }
             Ok(None) => {}

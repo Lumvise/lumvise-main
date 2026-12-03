@@ -32,6 +32,8 @@ impl ScopedCatalogBridge {
                 thread::sleep(Duration::from_millis(5));
                 continue;
             };
+            // macOS inherits the nonblocking listener mode; request parsing waits for bytes.
+            stream.set_nonblocking(false).unwrap();
             let request = read_request(&stream);
             write_response(&mut stream, Self::response(&request));
         }
@@ -90,7 +92,10 @@ impl ScopedCatalogBridge {
 impl Drop for ScopedCatalogBridge {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Release);
-        self.worker.take().unwrap().join().unwrap();
+        let outcome = self.worker.take().unwrap().join();
+        if !thread::panicking() {
+            outcome.unwrap();
+        }
     }
 }
 

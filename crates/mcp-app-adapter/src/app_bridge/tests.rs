@@ -22,20 +22,30 @@ fn capability_tool_name_uses_canonical_name_when_surface_omits_dynamic_name() {
 }
 
 #[test]
-fn cloned_config_observes_terminal_owner_shutdown_without_relaunch() {
+fn cloned_config_recovers_ready_replacement_after_explicit_quit_without_relaunch() {
+    verify_replacement_generation_exit(true);
+}
+
+#[test]
+fn cloned_config_allows_background_recovery_after_replacement_crash() {
+    verify_replacement_generation_exit(false);
+}
+
+fn verify_replacement_generation_exit(replacement_quits: bool) {
     let workspace = tempfile::tempdir().expect("runtime workspace");
     let launcher_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let launcher_calls_for_coordinator = Arc::clone(&launcher_calls);
     let coordinator = Arc::new(AppRuntimeCoordinator::new(workspace.path(), move |_| {
         launcher_calls_for_coordinator.fetch_add(1, Ordering::SeqCst);
-        Ok(())
+        Err(RuntimeCoordinatorError::Control(
+            "fixture launch requested".into(),
+        ))
     }));
     let config = AppBridgeConfig {
         connector_credential: None,
         connector_display_name: None,
         discovery_path: workspace.path().join(RUNTIME_DISCOVERY_FILE),
         coordinator,
-        terminal: Arc::new(AtomicBool::new(false)),
     };
     let clone = config.clone();
     let mut owner = match config
@@ -72,6 +82,43 @@ fn cloned_config_observes_terminal_owner_shutdown_without_relaunch() {
     assert!(clone.is_terminal());
     assert!(config.is_terminal());
     assert_eq!(launcher_calls.load(Ordering::SeqCst), 0);
+    drop(owner);
+    assert!(clone.current_connection().unwrap_err().contains("quitting"));
+    let replacement = AppRuntimeCoordinator::new(workspace.path(), |_| {
+        panic!("replacement fixture must acquire its own lease")
+    });
+    let lumvise_app_core::AcquireResult::Owner(mut owner) = replacement
+        .acquire_or_forward(lumvise_app_core::ActivationRequest::default())
+        .unwrap()
+    else {
+        panic!("expected replacement owner");
+    };
+    assert!(clone.current_connection().unwrap_err().contains("quitting"));
+    let ready = owner.mark_ready("http://127.0.0.1:61239").unwrap();
+    assert_ne!(ready.generation_nonce, generation.generation_nonce);
+    let recovered = clone.current_connection().expect("join ready replacement");
+    assert_eq!(recovered.generation_nonce, ready.generation_nonce);
+    assert_eq!(
+        config.current_connection().unwrap().generation_nonce,
+        ready.generation_nonce
+    );
+    assert!(
+        !config.is_terminal(),
+        "verified replacement still inherits A's quit state"
+    );
+    if replacement_quits {
+        owner.begin_quit(Default::default()).unwrap();
+        assert!(clone.current_connection().unwrap_err().contains("quitting"));
+    }
+    drop(owner);
+    let error = clone.current_connection().unwrap_err();
+    if replacement_quits {
+        assert!(error.contains("quitting"), "{error}");
+        assert_eq!(launcher_calls.load(Ordering::SeqCst), 0);
+    } else {
+        assert!(error.contains("fixture launch requested"), "{error}");
+        assert_eq!(launcher_calls.load(Ordering::SeqCst), 1);
+    }
 }
 
 #[test]

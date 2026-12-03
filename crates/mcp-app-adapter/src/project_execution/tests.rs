@@ -174,7 +174,8 @@ fn verify_eof_generation_cli(
         .unwrap();
     let output = runtime.block_on(native_command::capture_native_command(
         command,
-        Duration::from_millis(800),
+        // This checks EOF isolation, not shell startup speed under parallel compilation.
+        Duration::from_secs(5),
     ))?;
     assert!(output.status.success(), "{}: {:?}", engine.name(), output);
     assert_eq!(output.stdout, b"{\"result\":\"generated summary\"}\n");

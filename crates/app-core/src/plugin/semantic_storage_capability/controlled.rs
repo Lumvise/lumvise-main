@@ -91,6 +91,10 @@ mod tests {
             while !control.is_cancelled() && !control.is_expired() && Instant::now() < guard {
                 std::thread::sleep(Duration::from_millis(1));
             }
+            assert!(
+                control.is_cancelled(),
+                "storage must observe parent cancellation before the operation returns"
+            );
             Ok(SemanticResult::Element(None))
         }
         fn readiness(&self) -> lumvise_db_core::Result<SemanticReadiness> {
@@ -104,16 +108,17 @@ mod tests {
         let persistence = BlockingSemanticPersistence {
             started: started_tx,
         };
-        let context = PluginInvocationContext::new(
-            "request",
-            "owner",
-            PluginInvocationClass::Foreground,
-            Instant::now() + Duration::from_millis(500),
-        );
         let writes = SemanticSnapshotWrites::new();
         let authority = crate::plugin::knowledge_authority::KnowledgeAuthority::new(
             std::sync::Arc::new(lumvise_db_core::LocalPersistence::in_memory().unwrap()),
             std::sync::Arc::default(),
+        );
+        // Database setup must not consume the budget for observing in-flight cancellation.
+        let context = PluginInvocationContext::new(
+            "request",
+            "owner",
+            PluginInvocationClass::Foreground,
+            Instant::now() + Duration::from_secs(5),
         );
         std::thread::scope(|scope| {
             let worker = scope.spawn(|| {
@@ -127,11 +132,10 @@ mod tests {
                 )
             });
             let control = started_rx.recv_timeout(Duration::from_secs(1)).unwrap();
+            assert_eq!(control.deadline(), context.deadline());
             assert!(
-                control
-                    .deadline()
-                    .saturating_duration_since(context.deadline())
-                    < Duration::from_millis(5)
+                !control.is_expired(),
+                "storage must enter before its parent deadline"
             );
             context.cancellation().cancel();
             worker.join().unwrap().unwrap();

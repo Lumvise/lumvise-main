@@ -46,6 +46,7 @@ impl FakeCatalogBridge {
                 thread::sleep(Duration::from_millis(5));
                 continue;
             };
+            stream.set_nonblocking(false).unwrap();
             let mut reader = BufReader::new(stream.try_clone().unwrap());
             let mut header = String::new();
             while reader.read_line(&mut header).unwrap() > 0 && !header.ends_with("\r\n\r\n") {}
@@ -98,7 +99,6 @@ impl StartingAppFixture {
             connector_display_name: None,
             discovery_path: root.path().join(RUNTIME_DISCOVERY_FILE),
             coordinator,
-            terminal: Arc::new(AtomicBool::new(false)),
         };
         let server = Arc::new(open_server(McpAppConfig::from_app_bridge(config)));
         Self {

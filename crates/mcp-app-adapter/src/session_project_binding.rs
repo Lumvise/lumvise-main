@@ -96,17 +96,13 @@ impl ProjectRegistryPort for AppProjectRegistry {
 
     fn runtime_generation(&self) -> Option<String> {
         self.config
-            .coordinator()
-            .try_ready_connection()
+            .probe_ready_generation()
             .ok()
             .flatten()
             .map(|connection| connection.generation_nonce)
     }
     fn runtime_ready(&self) -> bool {
-        matches!(
-            self.config.coordinator().try_ready_connection(),
-            Ok(Some(_))
-        )
+        matches!(self.config.probe_ready_generation(), Ok(Some(_)))
     }
 
     fn directory_exists(&self, path: &Path) -> bool {

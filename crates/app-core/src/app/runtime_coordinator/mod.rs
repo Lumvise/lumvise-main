@@ -219,17 +219,16 @@ impl AppRuntimeCoordinator {
         Ok(())
     }
 
-    fn observed_generation_quit(&self) -> Result<bool, RuntimeCoordinatorError> {
-        let observed = self
-            .observed_generation
-            .lock()
-            .map_err(|_| {
-                RuntimeCoordinatorError::Control("observed generation lock poisoned".into())
-            })?
-            .clone();
-        Ok(observed.as_deref().is_some_and(|generation| {
-            explicit_quit_marker_matches(self.runtime_root(), generation)
-        }))
+    fn rejects_quit_generation(
+        &self,
+        observed: Option<&str>,
+        ready: Option<&RuntimeConnection>,
+    ) -> bool {
+        let Some(observed) = observed else {
+            return false;
+        };
+        explicit_quit_marker_matches(self.runtime_root(), observed)
+            && ready.is_none_or(|connection| connection.generation_nonce == observed)
     }
 
     /// Acquires the lease or forwards activation to the current owner.
@@ -306,12 +305,16 @@ impl AppRuntimeCoordinator {
     pub fn try_ready_connection(
         &self,
     ) -> Result<Option<RuntimeConnection>, RuntimeCoordinatorError> {
-        if self.observed_generation_quit()? {
+        // Keep readiness and observation ordered across the coordinator's shared clients.
+        let mut observed = self.observed_generation.lock().map_err(|_| {
+            RuntimeCoordinatorError::Control("observed generation lock poisoned".into())
+        })?;
+        let connection = self.ready_connection();
+        if self.rejects_quit_generation(observed.as_deref(), connection.as_ref()) {
             return Err(RuntimeCoordinatorError::Quitting);
         }
-        let connection = self.ready_connection();
         if let Some(connection) = &connection {
-            self.remember_observed_generation(&connection.generation_nonce)?;
+            *observed = Some(connection.generation_nonce.clone());
         }
         Ok(connection)
     }

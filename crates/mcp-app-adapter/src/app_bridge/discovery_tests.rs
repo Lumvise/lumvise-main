@@ -84,7 +84,6 @@ fn discover(base_url: &str) -> (Fixture, Value) {
         connector_display_name: Some("Codex".into()),
         discovery_path: root.path().join(RUNTIME_DISCOVERY_FILE),
         coordinator,
-        terminal: Arc::new(AtomicBool::new(false)),
     };
     let server = open_server(McpAppConfig::from_app_bridge(config));
     lease.mark_ready(base_url).expect("ready bridge");

@@ -93,26 +93,6 @@ impl ProjectExecutionConfig {
         }
         Ok(())
     }
-
-    fn reconnect_after_quit(&mut self) -> Result<(), String> {
-        if !self.app_bridge.is_terminal() {
-            return Ok(());
-        }
-        // A coordinator remembers its quit generation; probe a fresh one without relaunching it.
-        let app_bridge = self
-            .app_bridge
-            .clone()
-            .with_runtime_root(self.app_bridge.runtime_root());
-        let ready = app_bridge
-            .coordinator()
-            .try_ready_connection()
-            .map_err(|error| error.to_string())?;
-        if ready.is_none() {
-            return Err("runtime is quitting; expected a ready replacement generation".into());
-        }
-        self.app_bridge = app_bridge;
-        Ok(())
-    }
 }
 
 /// Running project provider. Dropping it unregisters and joins the worker.
@@ -314,7 +294,6 @@ async fn run_connected(
     reconnect: &mut ReconnectBackoff,
     shutdown: &mut watch::Receiver<bool>,
 ) -> Result<(), String> {
-    config.reconnect_after_quit()?;
     let connection: ProviderConnection = post_json(
         client,
         config,

@@ -1,5 +1,6 @@
 use lumvise_app_core::AppRuntimeCoordinator;
 use lumvise_app_core::RuntimeConnection;
+use lumvise_app_core::RuntimeCoordinatorError;
 use lumvise_mcp_core::app_bridge_transport::{
     AppBridgeHttpMethod, AppBridgeHttpTransport, AppBridgeRequestError,
 };
@@ -33,7 +34,6 @@ pub struct AppBridgeConfig {
     pub(crate) connector_display_name: Option<String>,
     discovery_path: PathBuf,
     coordinator: Arc<AppRuntimeCoordinator>,
-    terminal: Arc<AtomicBool>,
 }
 
 impl std::fmt::Debug for AppBridgeConfig {
@@ -105,7 +105,6 @@ impl AppBridgeConfig {
             connector_display_name: None,
             discovery_path: root.join(RUNTIME_DISCOVERY_FILE),
             coordinator: Arc::new(coordinator_for(root)),
-            terminal: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -119,7 +118,6 @@ impl AppBridgeConfig {
     /// ```
     pub fn with_discovery_path(mut self, path: impl AsRef<Path>) -> Self {
         self.discovery_path = path.as_ref().to_path_buf();
-        self.terminal = Arc::new(AtomicBool::new(false));
         self.coordinator = Arc::new(coordinator_for(self.runtime_root()));
         self
     }
@@ -128,7 +126,6 @@ impl AppBridgeConfig {
     pub fn with_runtime_root(mut self, root: impl AsRef<Path>) -> Self {
         let root = root.as_ref().to_path_buf();
         self.discovery_path = root.join(RUNTIME_DISCOVERY_FILE);
-        self.terminal = Arc::new(AtomicBool::new(false));
         self.coordinator = Arc::new(coordinator_for(root));
         self
     }
@@ -149,12 +146,12 @@ impl AppBridgeConfig {
         self.coordinator.as_ref()
     }
 
-    pub(crate) fn mark_terminal(&self) {
-        self.terminal.store(true, Ordering::Release);
-    }
-
+    #[cfg(test)]
     pub(crate) fn is_terminal(&self) -> bool {
-        self.terminal.load(Ordering::Acquire)
+        matches!(
+            self.probe_ready_generation(),
+            Err(RuntimeCoordinatorError::Quitting)
+        )
     }
 
     pub(crate) fn runtime_root(&self) -> PathBuf {
@@ -172,12 +169,43 @@ impl AppBridgeConfig {
         )
     }
 
-    fn current_connection_until(
+    /// Resolves a generation within the caller's deadline, preserving explicit-quit fencing.
+    /// Example: `config.current_connection_until(deadline, cancelled)?` before dispatch.
+    pub(crate) fn current_connection_until(
         &self,
         deadline: std::time::Instant,
         cancelled: &std::sync::atomic::AtomicBool,
     ) -> std::result::Result<RuntimeConnection, String> {
-        crate::ensure_runtime(self, deadline, cancelled)
+        match self.probe_ready_generation() {
+            Ok(Some(connection)) => Ok(connection),
+            Ok(None) => self.connect_background_generation(deadline, cancelled),
+            Err(error) => Err(error.to_string()),
+        }
+    }
+
+    /// Checks authenticated readiness through the shared generation owner without launching.
+    /// Example: `config.probe_ready_generation()?` during optional discovery.
+    pub(crate) fn probe_ready_generation(
+        &self,
+    ) -> Result<Option<RuntimeConnection>, RuntimeCoordinatorError> {
+        self.coordinator().try_ready_connection()
+    }
+
+    fn connect_background_generation(
+        &self,
+        deadline: std::time::Instant,
+        cancelled: &AtomicBool,
+    ) -> Result<RuntimeConnection, String> {
+        self.coordinator()
+            .ensure_ready(
+                lumvise_app_core::ActivationRequest {
+                    background: true,
+                    ..Default::default()
+                },
+                deadline,
+                cancelled,
+            )
+            .map_err(|error| error.to_string())
     }
 }
 
