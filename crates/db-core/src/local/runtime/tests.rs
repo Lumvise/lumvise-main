@@ -222,13 +222,15 @@ fn storage_full_deferral_requires_a_readable_graph() {
 #[test]
 fn wal_measurement_counts_segments_and_treats_absence_as_zero() {
     let directory = tempfile::tempdir().unwrap();
+    let graph = directory.path().join("graph.grafeo");
+    std::fs::write(&graph, []).unwrap();
     let wal = directory.path().join("graph.grafeo.wal");
-    let disk = FixedStartupDisk(64 * 1024 * 1024, Cell::new(0));
+    let disk = FixedStartupDisk(256 * 1024 * 1024, Cell::new(0));
     assert_eq!(startup_wal_bytes(&wal).unwrap(), 0);
-    assert!(startup_checkpoint_fits_disk(&wal, &wal, &disk).unwrap());
+    assert!(startup_checkpoint_fits_disk(&graph, &wal, &disk).unwrap());
     std::fs::write(&wal, []).unwrap();
     assert_eq!(startup_wal_bytes(&wal).unwrap(), 0);
-    assert!(startup_checkpoint_fits_disk(&wal, &wal, &disk).unwrap());
+    assert!(startup_checkpoint_fits_disk(&graph, &wal, &disk).unwrap());
     std::fs::write(&wal, [0; 13]).unwrap();
     assert_eq!(startup_wal_bytes(&wal).unwrap(), 13);
     std::fs::remove_file(&wal).unwrap();
@@ -241,16 +243,12 @@ fn wal_measurement_counts_segments_and_treats_absence_as_zero() {
 #[test]
 fn startup_checkpoint_admits_exact_threshold_and_two_gib_free() {
     let fixture = RecoveryCheckpointFixture::new();
-    let graph = GraphStore::new(
-        open_graph_database(&graph_path_for_database(&fixture.database_path)).unwrap(),
-    );
-    let wal_bytes: u64 = recovery_wal_contents(&fixture.database_path)
-        .values()
-        .map(|bytes| bytes.len() as u64)
-        .sum();
+    let graph_path = graph_path_for_database(&fixture.database_path);
+    let graph = GraphStore::new(open_graph_database(&graph_path).unwrap());
+    let graph_bytes = std::fs::metadata(&graph_path).unwrap().len();
     for (available, expected_checkpoints) in [
-        (wal_bytes + 64 * 1024 * 1024 - 1, 0),
-        (wal_bytes + 64 * 1024 * 1024, 1),
+        (graph_bytes + 256 * 1024 * 1024 - 1, 0),
+        (graph_bytes + 256 * 1024 * 1024, 1),
         (2 * 1024 * 1024 * 1024, 1),
     ] {
         let disk = FixedStartupDisk(available, Cell::new(0));
@@ -258,6 +256,24 @@ fn startup_checkpoint_admits_exact_threshold_and_two_gib_free() {
         assert_eq!(disk.1.get(), expected_checkpoints);
     }
     fixture.assert_main_only_count(1);
+}
+
+#[test]
+fn startup_checkpoint_skips_space_that_only_covers_wal() {
+    let fixture = RecoveryCheckpointFixture::new();
+    let graph_path = graph_path_for_database(&fixture.database_path);
+    let graph = GraphStore::new(open_graph_database(&graph_path).unwrap());
+    let wal_bytes: u64 = recovery_wal_contents(&fixture.database_path)
+        .values()
+        .map(|bytes| bytes.len() as u64)
+        .sum();
+    let available = wal_bytes + 64 * 1024 * 1024;
+    assert!(available < std::fs::metadata(graph_path).unwrap().len() + 256 * 1024 * 1024);
+    let disk = FixedStartupDisk(available, Cell::new(0));
+    checkpoint_graph_on_startup(&graph, &disk).unwrap();
+    assert_eq!(disk.1.get(), 0, "WAL-only space must defer");
+    fixture.assert_wal_retained();
+    fixture.assert_main_only_count(0);
 }
 
 #[test]

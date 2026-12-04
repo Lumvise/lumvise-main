@@ -4,7 +4,9 @@
 use crate::SemanticRecoveryStatus;
 use crate::local::clock::{Clock, SystemClock};
 use crate::local::grafeo::change_hooks::{ChangeBuffer, ChangeHooks};
-use crate::local::grafeo::compaction::{available_disk_bytes, parent_directory};
+use crate::local::grafeo::compaction::{
+    GRAPH_COPY_MARGIN_BYTES, available_disk_bytes, parent_directory,
+};
 use crate::local::grafeo::graph_rows::configure_semantic_indexes;
 use crate::local::grafeo::graph_store::GraphStore;
 use crate::local::grafeo::storage_manager::StorageManager;
@@ -33,7 +35,6 @@ use std::sync::{
 use std::time::Duration;
 
 const STORAGE_CHANGE_BROADCAST_CAPACITY: usize = 1_024;
-const STARTUP_CHECKPOINT_MARGIN_BYTES: u64 = 64 * 1024 * 1024;
 
 static IN_MEMORY_GRAPH_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
@@ -500,18 +501,19 @@ fn startup_checkpoint_fits_disk(
     environment: &impl StartupCheckpointEnvironment,
 ) -> Result<bool> {
     let wal_bytes = startup_wal_bytes(wal_path)?;
+    let graph_bytes = std::fs::metadata(graph_path)?.len();
     let available_bytes = environment
         .available_bytes(parent_directory(graph_path))
         .unwrap_or_else(|error| {
             tracing::warn!(target: "db-core::startup", event = "graph_checkpoint_disk_probe_failed", %error);
             u64::MAX
         });
-    let required_bytes = wal_bytes.saturating_add(STARTUP_CHECKPOINT_MARGIN_BYTES);
+    let required_bytes = graph_bytes.saturating_add(GRAPH_COPY_MARGIN_BYTES);
     if available_bytes >= required_bytes {
         return Ok(true);
     }
     tracing::warn!(target: "db-core::startup", event = "graph_checkpoint_skipped",
-        reason = "insufficient_disk", available_bytes, required_bytes, wal_bytes);
+        reason = "insufficient_disk", available_bytes, required_bytes, graph_bytes, wal_bytes);
     Ok(false)
 }
 

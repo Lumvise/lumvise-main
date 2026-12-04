@@ -8,7 +8,7 @@ use std::fs::{self, File};
 use std::path::{Path, PathBuf};
 
 const GRAPH_FREE_PERCENT_THRESHOLD: u64 = 30;
-const GRAPH_COPY_MARGIN_BYTES: u64 = 256 * 1024 * 1024;
+pub(in crate::local) const GRAPH_COPY_MARGIN_BYTES: u64 = 256 * 1024 * 1024;
 
 /// Startup admission, released even if a spawned probe inherited its descriptor.
 pub(in crate::local) struct GraphStartupLock(File);
