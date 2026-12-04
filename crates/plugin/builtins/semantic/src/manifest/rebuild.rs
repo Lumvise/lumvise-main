@@ -3,7 +3,7 @@ use super::schemas::{array, integer, nullable, object, string};
 use serde_json::{Value, json};
 
 pub(super) fn input_schema() -> Value {
-    json!({"oneOf": [
+    json!({"type": "object", "oneOf": [
         object(&["action", "project_root", "operation_id", "mode"], json!({
             "action": {"const": "start"}, "project_root": string(),
             "operation_id": string(), "mode": {"enum": ["full", "names", "text"]},

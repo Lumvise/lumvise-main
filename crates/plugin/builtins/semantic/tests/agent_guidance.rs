@@ -1,5 +1,5 @@
 //! Guidance is part of the public signed manifest, not a separate agent guide.
-use lumvise_plugin_package::{ExportDescriptor, PluginManifest};
+use lumvise_plugin_package::{ExportDescriptor, ExportSurface, PluginManifest};
 use lumvise_plugin_semantic::package_manifest_source;
 
 fn packaged_manifest() -> PluginManifest {
@@ -19,6 +19,22 @@ fn without_descriptions(mut manifest: PluginManifest) -> serde_json::Value {
         export.description.clear();
     }
     serde_json::to_value(manifest.exports).unwrap()
+}
+
+#[test]
+fn mcp_clients_can_load_every_semantic_tool() {
+    for export in packaged_manifest().exports {
+        if matches!(
+            export.surface,
+            ExportSurface::McpTool | ExportSurface::ScopedMcpTool { .. }
+        ) {
+            assert_eq!(
+                export.input_schema["type"], "object",
+                "MCP clients require an object input schema for {}",
+                export.id
+            );
+        }
+    }
 }
 
 #[test]

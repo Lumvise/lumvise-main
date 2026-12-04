@@ -1124,6 +1124,7 @@
       "execution": "background",
       "id": "rebuild_search_index",
       "input_schema": {
+        "type": "object",
         "oneOf": [
           {
             "type": "object",
@@ -5379,7 +5380,7 @@
     }
   ],
   "plugin_id": "builtin.semantic",
-  "plugin_version": "0.2.3",
+  "plugin_version": "0.2.4-rc.1",
   "protocol": {
     "max": 8,
     "min": 8
