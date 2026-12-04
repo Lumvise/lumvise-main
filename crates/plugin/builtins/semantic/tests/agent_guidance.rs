@@ -33,6 +33,13 @@ fn mcp_clients_can_load_every_semantic_tool() {
                 "MCP clients require an object input schema for {}",
                 export.id
             );
+            for keyword in ["oneOf", "allOf", "anyOf"] {
+                assert!(
+                    export.input_schema.get(keyword).is_none(),
+                    "Claude Code omits tools with top-level {keyword}: {}",
+                    export.id
+                );
+            }
         }
     }
 }

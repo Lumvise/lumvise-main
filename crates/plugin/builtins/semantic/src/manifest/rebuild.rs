@@ -3,24 +3,22 @@ use super::schemas::{array, integer, nullable, object, string};
 use serde_json::{Value, json};
 
 pub(super) fn input_schema() -> Value {
-    json!({"type": "object", "oneOf": [
-        object(&["action", "project_root", "operation_id", "mode"], json!({
-            "action": {"const": "start"}, "project_root": string(),
-            "operation_id": string(), "mode": {"enum": ["full", "names", "text"]},
-            "paths": array(string())
-        })),
-        continuation_request("continue"), continuation_request("cancel")
-    ]})
-}
-
-fn continuation_request(action: &str) -> Value {
-    object(
-        &["action", "project_root", "run_id", "expected_revision"],
+    // Claude Code drops tools whose input schema starts with a union.
+    let mut request = object(
+        &["action", "project_root"],
         json!({
-            "action": {"const": action}, "project_root": string(),
+            "action": {"enum": ["start", "continue", "cancel"]}, "project_root": string(),
+            "operation_id": string(), "mode": {"enum": ["full", "names", "text"]},
+            "paths": array(string()),
             "run_id": string(), "expected_revision": {"type": "integer", "minimum": 0}
         }),
-    )
+    );
+    request["if"] = json!({"properties": {"action": {"const": "start"}}});
+    request["then"] = json!({"required": ["operation_id", "mode"],
+        "properties": {"run_id": false, "expected_revision": false}});
+    request["else"] = json!({"required": ["run_id", "expected_revision"],
+        "properties": {"operation_id": false, "mode": false, "paths": false}});
+    request
 }
 
 pub(super) fn output_schema() -> Value {

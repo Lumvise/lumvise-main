@@ -527,6 +527,35 @@ fn staged_ingest_commits_more_than_one_mutation_page() {
 }
 
 #[test]
+fn rebuild_search_schema_rejects_fields_from_another_action() {
+    use lumvise_plugin_runtime::{PluginRuntimeError, SchemaDirection};
+    use serde_json::json;
+
+    let workspace = tempfile::tempdir().unwrap();
+    let (_, installed) = signed_install(workspace.path(), &SigningKey::from_bytes(&[48; 32]));
+    let runtime = system(Arc::new(MemoryCapabilityBroker::default()));
+    runtime.install(&installed).unwrap();
+    runtime.start(PLUGIN_ID).unwrap();
+    for input in [
+        json!({"action":"start","project_root":"/p","operation_id":"op","mode":"text","run_id":"r"}),
+        json!({"action":"continue","project_root":"/p","run_id":"r","expected_revision":0,"paths":[]}),
+        json!({"action":"cancel","project_root":"/p","run_id":"r","expected_revision":0,"mode":"full"}),
+    ] {
+        let result = runtime.invoke(PLUGIN_ID, REBUILD_SEARCH_INDEX_EXPORT_ID, input);
+        assert!(
+            matches!(
+                result,
+                Err(PluginRuntimeError::SchemaValidation {
+                    direction: SchemaDirection::Input,
+                    ..
+                })
+            ),
+            "{result:?}"
+        );
+    }
+}
+
+#[test]
 fn rebuild_name_continuations_keep_260_elements_associated_with_their_vectors() {
     let workspace = tempfile::tempdir().expect("workspace");
     let (_, installed) = signed_install(workspace.path(), &SigningKey::from_bytes(&[48; 32]));

@@ -1125,92 +1125,74 @@
       "id": "rebuild_search_index",
       "input_schema": {
         "type": "object",
-        "oneOf": [
-          {
-            "type": "object",
-            "additionalProperties": false,
-            "required": [
-              "action",
-              "project_root",
-              "operation_id",
-              "mode"
-            ],
-            "properties": {
-              "action": {
-                "const": "start"
-              },
-              "project_root": {
-                "type": "string"
-              },
-              "operation_id": {
-                "type": "string"
-              },
-              "mode": {
-                "enum": [
-                  "full",
-                  "names",
-                  "text"
-                ]
-              },
-              "paths": {
-                "type": "array",
-                "items": {
-                  "type": "string"
-                }
-              }
+        "additionalProperties": false,
+        "required": [
+          "action",
+          "project_root"
+        ],
+        "properties": {
+          "action": {
+            "enum": [
+              "start",
+              "continue",
+              "cancel"
+            ]
+          },
+          "project_root": {
+            "type": "string"
+          },
+          "operation_id": {
+            "type": "string"
+          },
+          "mode": {
+            "enum": [
+              "full",
+              "names",
+              "text"
+            ]
+          },
+          "paths": {
+            "type": "array",
+            "items": {
+              "type": "string"
             }
           },
-          {
-            "type": "object",
-            "additionalProperties": false,
-            "required": [
-              "action",
-              "project_root",
-              "run_id",
-              "expected_revision"
-            ],
-            "properties": {
-              "action": {
-                "const": "continue"
-              },
-              "project_root": {
-                "type": "string"
-              },
-              "run_id": {
-                "type": "string"
-              },
-              "expected_revision": {
-                "type": "integer",
-                "minimum": 0
-              }
-            }
+          "run_id": {
+            "type": "string"
           },
-          {
-            "type": "object",
-            "additionalProperties": false,
-            "required": [
-              "action",
-              "project_root",
-              "run_id",
-              "expected_revision"
-            ],
-            "properties": {
-              "action": {
-                "const": "cancel"
-              },
-              "project_root": {
-                "type": "string"
-              },
-              "run_id": {
-                "type": "string"
-              },
-              "expected_revision": {
-                "type": "integer",
-                "minimum": 0
-              }
+          "expected_revision": {
+            "type": "integer",
+            "minimum": 0
+          }
+        },
+        "if": {
+          "properties": {
+            "action": {
+              "const": "start"
             }
           }
-        ]
+        },
+        "then": {
+          "required": [
+            "operation_id",
+            "mode"
+          ],
+          "properties": {
+            "run_id": false,
+            "expected_revision": false
+          }
+        },
+        "else": {
+          "required": [
+            "run_id",
+            "expected_revision"
+          ],
+          "properties": {
+            "operation_id": false,
+            "mode": false,
+            "paths": false
+          }
+        }
       },
       "kind": "mcp_tool",
       "name": "Rebuild semantic search index",
@@ -5380,7 +5362,7 @@
     }
   ],
   "plugin_id": "builtin.semantic",
-  "plugin_version": "0.2.4-rc.1",
+  "plugin_version": "0.2.4-rc.2",
   "protocol": {
     "max": 8,
     "min": 8
