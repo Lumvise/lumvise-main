@@ -1,6 +1,6 @@
 use super::*;
 
-const PROJECT_A: &str = if cfg!(windows) {
+pub(crate) const PROJECT_A: &str = if cfg!(windows) {
     "C:/projects/a"
 } else {
     "/projects/a"
@@ -41,11 +41,11 @@ fn online_project_selection_needs_no_local_directory() {
 }
 
 #[derive(Default)]
-struct FakeProjectRegistry {
-    generation: AtomicU64,
+pub(crate) struct FakeProjectRegistry {
+    pub(crate) generation: AtomicU64,
     records: Mutex<Vec<(String, String, McpInstanceStatus)>>,
     registered: Mutex<std::collections::HashSet<String>>,
-    fail_register: AtomicBool,
+    pub(crate) fail_register: AtomicBool,
     fail_ready: AtomicBool,
     fail_unavailable: AtomicBool,
     runtime_down: AtomicBool,
@@ -53,7 +53,7 @@ struct FakeProjectRegistry {
 }
 
 impl ProjectRegistryPort for FakeProjectRegistry {
-    fn connect_generation(&self) -> Result<String, String> {
+    fn connect_generation(&self, _context: &McpInvocationContext) -> Result<String, String> {
         if self.runtime_down.load(Ordering::Acquire) {
             return Err("fake runtime unavailable; expected a connected host".into());
         }
@@ -273,7 +273,7 @@ fn failed_ready_ack_retries_heartbeat_without_registering_again() {
     );
     assert_eq!(registry.records.lock().unwrap().len(), before);
     registry.fail_ready.store(false, Ordering::Release);
-    binding.ensure_bound().unwrap();
+    binding.ensure_bound(&tool_context()).unwrap();
     assert_eq!(
         binding.select(json!({"project_root":PROJECT_A})).unwrap()["binding_status"],
         "ready"
@@ -314,16 +314,16 @@ fn close_is_sticky_even_when_cleanup_delivery_fails() {
     );
 }
 
-struct FakeBlockedProjectRegistry {
+pub(crate) struct FakeBlockedProjectRegistry {
     delegate: FakeProjectRegistry,
     phase: McpInstanceStatus,
-    block_next: AtomicBool,
+    pub(crate) block_next: AtomicBool,
     entered: std::sync::mpsc::Sender<()>,
     release: Mutex<std::sync::mpsc::Receiver<()>>,
 }
 
 impl FakeBlockedProjectRegistry {
-    fn new(
+    pub(crate) fn new(
         phase: McpInstanceStatus,
     ) -> (
         Arc<Self>,
@@ -357,8 +357,8 @@ impl FakeBlockedProjectRegistry {
 }
 
 impl ProjectRegistryPort for FakeBlockedProjectRegistry {
-    fn connect_generation(&self) -> Result<String, String> {
-        self.delegate.connect_generation()
+    fn connect_generation(&self, context: &McpInvocationContext) -> Result<String, String> {
+        self.delegate.connect_generation(context)
     }
 
     fn runtime_generation(&self) -> Option<String> {
@@ -390,7 +390,7 @@ fn registration_receipt_captures_generation_even_when_readiness_probe_is_missing
     assert!(binding.select(json!({"project_root":PROJECT_A})).is_err());
     assert_eq!(registry.records.lock().unwrap().len(), 2);
     registry.generation.store(1, Ordering::Release);
-    binding.ensure_bound().unwrap();
+    binding.ensure_bound(&tool_context()).unwrap();
     assert_eq!(registry.records.lock().unwrap().len(), 4);
 }
 
@@ -403,7 +403,7 @@ fn initialized_while_app_is_down_adopts_default_on_first_tool_after_startup() {
     binding.initialize().unwrap();
     registry.generation.store(1, Ordering::Release);
     registry.runtime_down.store(false, Ordering::Release);
-    binding.ensure_bound().unwrap();
+    binding.ensure_bound(&tool_context()).unwrap();
     let records = registry.records.lock().unwrap();
     assert_eq!(records.len(), 2);
     assert_eq!(
@@ -424,12 +424,12 @@ fn failed_recovery_keeps_observed_project_instead_of_readopting_launch_directory
     registry.registered.lock().unwrap().clear();
     registry.generation.store(1, Ordering::Release);
     registry.fail_register.store(true, Ordering::Release);
-    assert!(binding.ensure_bound().is_err());
+    assert!(binding.ensure_bound(&tool_context()).is_err());
     binding
         .owner
         .adopt_default(&mut binding.owner.lock().unwrap())
         .unwrap();
-    binding.ensure_bound().unwrap();
+    binding.ensure_bound(&tool_context()).unwrap();
     let records = registry.records.lock().unwrap();
     assert_eq!(records.len(), before + 2);
     assert!(
@@ -448,7 +448,7 @@ fn missing_saved_generation_recovers_an_existing_root_instead_of_skipping_it() {
     binding.owner.lock().unwrap().runtime_generation = None;
     registry.registered.lock().unwrap().clear();
     registry.generation.store(1, Ordering::Release);
-    binding.ensure_bound().unwrap();
+    binding.ensure_bound(&tool_context()).unwrap();
     assert_eq!(registry.records.lock().unwrap().len(), 4);
     assert!(
         registry
@@ -468,7 +468,7 @@ fn failed_restart_registration_remains_pending_for_the_next_renewal() {
     registry.registered.lock().unwrap().clear();
     registry.generation.store(1, Ordering::Release);
     registry.fail_register.store(true, Ordering::Release);
-    assert!(binding.ensure_bound().is_err());
+    assert!(binding.ensure_bound(&tool_context()).is_err());
     assert!(!binding.owner.lock().unwrap().ready);
     assert_eq!(
         binding.owner.lock().unwrap().runtime_generation.as_deref(),
@@ -497,10 +497,10 @@ fn failed_restart_heartbeat_remains_pending_without_reviving_same_runtime_revoca
     registry.registered.lock().unwrap().clear();
     registry.generation.store(1, Ordering::Release);
     registry.fail_ready.store(true, Ordering::Release);
-    assert!(binding.ensure_bound().is_err());
+    assert!(binding.ensure_bound(&tool_context()).is_err());
     assert!(!binding.owner.lock().unwrap().ready);
     registry.fail_ready.store(false, Ordering::Release);
-    binding.ensure_bound().unwrap();
+    binding.ensure_bound(&tool_context()).unwrap();
     assert_eq!(registry.records.lock().unwrap().len(), 4);
     registry.registered.lock().unwrap().clear();
     assert!(binding.select(json!({"project_root":PROJECT_A})).is_err());
@@ -516,10 +516,10 @@ fn revocation_after_registration_but_before_ready_ack_never_reregisters() {
     registry.registered.lock().unwrap().clear();
     registry.generation.store(1, Ordering::Release);
     registry.fail_ready.store(true, Ordering::Release);
-    assert!(binding.ensure_bound().is_err());
+    assert!(binding.ensure_bound(&tool_context()).is_err());
     registry.registered.lock().unwrap().clear();
     registry.fail_ready.store(false, Ordering::Release);
-    assert!(binding.ensure_bound().is_err());
+    assert!(binding.ensure_bound(&tool_context()).is_err());
     assert!(binding.select(json!({"project_root":PROJECT_A})).is_err());
     assert!(binding.select(json!({"project_root":PROJECT_B})).is_err());
     assert_eq!(registry.records.lock().unwrap().len(), 3);
@@ -542,7 +542,7 @@ fn changing_or_unbinding_after_restart_never_republishes_the_retired_project() {
                 .iter()
                 .all(|(_, root, _)| root == PROJECT_B)
         );
-        binding.ensure_bound().unwrap();
+        binding.ensure_bound(&tool_context()).unwrap();
         assert_eq!(binding.owner.lock().unwrap().ready, next.is_string());
     }
 }
@@ -554,13 +554,13 @@ fn transient_missing_probe_preserves_generation_and_explicit_selection_during_re
         SessionProjectBinding::with_registry(registry.clone(), Some(PROJECT_A.into()), None);
     binding.initialize().unwrap();
     registry.hide_generation.store(true, Ordering::Release);
-    binding.ensure_bound().unwrap();
+    binding.ensure_bound(&tool_context()).unwrap();
     assert_eq!(registry.records.lock().unwrap().len(), 2);
     registry.hide_generation.store(false, Ordering::Release);
     registry.registered.lock().unwrap().clear();
     registry.generation.store(1, Ordering::Release);
     binding.observe(&json!({"project_root":PROJECT_B}));
-    binding.ensure_bound().unwrap();
+    binding.ensure_bound(&tool_context()).unwrap();
     assert!(
         registry
             .records
@@ -580,7 +580,7 @@ fn first_tool_resolves_restart_when_the_nonblocking_probe_is_missing() {
     registry.registered.lock().unwrap().clear();
     registry.generation.store(1, Ordering::Release);
     registry.hide_generation.store(true, Ordering::Release);
-    binding.ensure_bound().unwrap();
+    binding.ensure_bound(&tool_context()).unwrap();
     let records = registry.records.lock().unwrap();
     assert_eq!(records.len(), 4);
     assert_eq!(records[2].2, McpInstanceStatus::Starting);
@@ -596,7 +596,7 @@ fn missing_probe_never_revives_a_same_runtime_revocation() {
     registry.hide_generation.store(true, Ordering::Release);
     registry.registered.lock().unwrap().clear();
     // Dispatch must leave authorization to the host, without another registration.
-    binding.ensure_bound().unwrap();
+    binding.ensure_bound(&tool_context()).unwrap();
     assert!(binding.select(json!({"project_root":PROJECT_A})).is_err());
     assert!(registry.registered.lock().unwrap().is_empty());
     assert_eq!(registry.records.lock().unwrap().len(), 2);
@@ -609,11 +609,11 @@ fn unavailable_runtime_keeps_the_binding_pending_for_the_next_tool() {
         SessionProjectBinding::with_registry(registry.clone(), Some(PROJECT_A.into()), None);
     binding.initialize().unwrap();
     registry.runtime_down.store(true, Ordering::Release);
-    assert!(binding.ensure_bound().is_err());
+    assert!(binding.ensure_bound(&tool_context()).is_err());
     registry.registered.lock().unwrap().clear();
     registry.generation.store(1, Ordering::Release);
     registry.runtime_down.store(false, Ordering::Release);
-    binding.ensure_bound().unwrap();
+    binding.ensure_bound(&tool_context()).unwrap();
     assert_eq!(registry.records.lock().unwrap().len(), 4);
 }
 
@@ -687,4 +687,14 @@ fn delayed_heartbeat_and_queued_selection_cannot_revive_closed_binding() {
     let records = registry.delegate.records.lock().unwrap();
     assert_eq!(records.last().unwrap().2, McpInstanceStatus::Unavailable);
     assert!(records.iter().all(|(_, root, _)| root == PROJECT_A));
+}
+
+fn tool_context() -> McpInvocationContext {
+    McpInvocationContext::with_timeout(
+        "presence",
+        "owner",
+        "session",
+        None,
+        Duration::from_secs(60),
+    )
 }

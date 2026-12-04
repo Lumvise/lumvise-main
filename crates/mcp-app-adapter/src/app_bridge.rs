@@ -227,6 +227,20 @@ impl AppBridgeRuntime {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn cached_catalog_fixture(root: &Path, catalog: Value) -> Self {
+        let config = AppBridgeConfig {
+            connector_credential: None,
+            connector_display_name: None,
+            discovery_path: root.join(RUNTIME_DISCOVERY_FILE),
+            coordinator: Arc::new(AppRuntimeCoordinator::new(root, FakeCatalogOnlyLauncher)),
+        };
+        let runtime = Self::start(config);
+        *runtime.last_known_surface.lock().unwrap() =
+            Some(serde_json::from_value(catalog).unwrap());
+        runtime
+    }
+
     pub(crate) fn status(&self) -> Value {
         let (connection, error) = match self.startup.probe() {
             Ok(connection) => (connection, None),
@@ -851,3 +865,96 @@ fn coordinator_for(root: PathBuf) -> AppRuntimeCoordinator {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+struct FakeCatalogOnlyLauncher;
+
+#[cfg(test)]
+impl lumvise_app_core::RuntimeLauncher for FakeCatalogOnlyLauncher {
+    fn launch(
+        &self,
+        _request: lumvise_app_core::ActivationRequest,
+    ) -> Result<(), RuntimeCoordinatorError> {
+        Err(RuntimeCoordinatorError::Control(
+            "catalog fixture has no running app".into(),
+        ))
+    }
+}
+
+#[cfg(test)]
+mod binding_connection_tests {
+    use super::*;
+    use crate::session_project_binding::SessionProjectBinding;
+    use std::sync::mpsc::{Sender, channel};
+    use std::time::{Duration, Instant};
+
+    struct FakePendingPresenceLauncher {
+        pending: Arc<AtomicBool>,
+        entered: Sender<()>,
+    }
+
+    impl lumvise_app_core::RuntimeLauncher for FakePendingPresenceLauncher {
+        fn launch(
+            &self,
+            _request: lumvise_app_core::ActivationRequest,
+        ) -> Result<(), RuntimeCoordinatorError> {
+            if !self.pending.load(Ordering::Acquire) {
+                return Err(RuntimeCoordinatorError::Control(
+                    "presence fixture starts offline".into(),
+                ));
+            }
+            self.entered.send(()).unwrap();
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn presence_connection_wait_respects_the_tool_deadline_and_cancellation() {
+        for cancel in [false, true] {
+            let root = tempfile::tempdir().unwrap();
+            let (entered, launched) = channel();
+            let pending = Arc::new(AtomicBool::new(false));
+            let config = AppBridgeConfig {
+                connector_credential: None,
+                connector_display_name: None,
+                discovery_path: root.path().join(RUNTIME_DISCOVERY_FILE),
+                coordinator: Arc::new(AppRuntimeCoordinator::new(
+                    root.path(),
+                    FakePendingPresenceLauncher {
+                        pending: pending.clone(),
+                        entered,
+                    },
+                )),
+            };
+            let binding = SessionProjectBinding::new(
+                config,
+                Some(root.path().to_string_lossy().into()),
+                None,
+            );
+            assert!(binding.initialize().is_err());
+            pending.store(true, Ordering::Release);
+            let timeout = if cancel {
+                Duration::from_secs(5)
+            } else {
+                Duration::from_millis(100)
+            };
+            let context =
+                McpInvocationContext::with_timeout("wait", "owner", "session", None, timeout);
+            std::thread::scope(|scope| {
+                let started = Instant::now();
+                let pending = scope.spawn(|| binding.ensure_bound(&context));
+                launched.recv_timeout(Duration::from_secs(1)).unwrap();
+                if cancel {
+                    context.cancellation().cancel();
+                }
+                let error = pending.join().unwrap().unwrap_err();
+                assert!(started.elapsed() < Duration::from_secs(1), "{error}");
+                assert!(
+                    error.contains(if cancel { "cancelled" } else { "deadline" }),
+                    "{error}"
+                );
+            });
+            pending.store(false, Ordering::Release);
+        }
+    }
+}

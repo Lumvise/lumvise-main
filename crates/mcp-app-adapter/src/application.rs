@@ -514,9 +514,12 @@ impl McpApplication for LumviseMcpApplication {
     ) -> std::result::Result<Value, McpApplicationError> {
         if name != "set_current_project" {
             self.project_binding.observe(&arguments);
-            self.project_binding
-                .ensure_bound()
-                .map_err(McpApplicationError::invocation)?;
+            if let Err(error) = self.project_binding.ensure_bound(context) {
+                if name != "discover_app_plugins" {
+                    return Err(McpApplicationError::invocation(error));
+                }
+                tracing::warn!(event="mcp_project_presence_discovery_failed", %error);
+            }
         }
         if name == START_ASSISTANT_TOOL {
             return self.invoke_started_assistant(context, arguments);
@@ -628,4 +631,103 @@ fn mcp_application_error(error: JsonRpcError) -> McpApplicationError {
         return McpApplicationError::invalid_params(error.message);
     }
     McpApplicationError::invocation(error.message)
+}
+
+#[cfg(test)]
+mod presence_tests {
+    use super::*;
+    use crate::session_project_binding::tests::{
+        FakeBlockedProjectRegistry, FakeProjectRegistry, PROJECT_A,
+    };
+    use lumvise_contracts::McpInstanceStatus;
+    use std::sync::atomic::Ordering;
+
+    fn presence_application(
+        binding: SessionProjectBinding,
+    ) -> (LumviseMcpApplication, tempfile::TempDir) {
+        let root = tempfile::tempdir().unwrap();
+        let app_bridge = AppBridgeRuntime::cached_catalog_fixture(
+            root.path(),
+            json!({
+                "generation":"presence-fixture", "capabilities":[{
+                    "plugin_id":"plugin.example", "capability_id":"run",
+                    "dynamic_tool_name":"app_plugin.plugin.example.run"
+                }]
+            }),
+        );
+        (
+            LumviseMcpApplication {
+                app_bridge,
+                native_assistant_caller: default_native_assistant_caller(),
+                bound_assistant_session: Mutex::new(None),
+                project_binding: binding,
+                bound_project_roots: None,
+            },
+            root,
+        )
+    }
+
+    fn presence_context() -> McpInvocationContext {
+        McpInvocationContext::with_timeout(
+            "presence",
+            "owner",
+            "session",
+            None,
+            Duration::from_secs(60),
+        )
+    }
+
+    #[test]
+    fn tool_call_does_not_wait_for_a_registry_heartbeat() {
+        let (registry, entered, release) =
+            FakeBlockedProjectRegistry::new(McpInstanceStatus::Ready);
+        let binding =
+            SessionProjectBinding::with_registry(registry.clone(), Some(PROJECT_A.into()), None);
+        let (application, _root) = presence_application(binding);
+        application.mcp_client_initialized().unwrap();
+        registry.block_next.store(true, Ordering::Release);
+        // Wait for the real renewal worker to enter HTTP-equivalent registry I/O.
+        entered.recv_timeout(Duration::from_secs(15)).unwrap();
+        std::thread::scope(|scope| {
+            let (finished, result) = std::sync::mpsc::channel();
+            let application = &application;
+            let invocation = scope.spawn(move || {
+                let output = application.invoke_tool_controlled(
+                    &presence_context(),
+                    "app_bridge_status",
+                    json!({"project_root":PROJECT_A}),
+                );
+                finished.send(output).unwrap();
+            });
+            let completed = result.recv_timeout(Duration::from_millis(300));
+            release.send(()).unwrap();
+            invocation.join().unwrap();
+            let output = completed
+                .expect("tool call waited for registry I/O")
+                .unwrap();
+            assert_eq!(output["linked"], false);
+        });
+    }
+
+    #[test]
+    fn discovery_returns_catalog_when_presence_registration_fails() {
+        let registry = Arc::new(FakeProjectRegistry::default());
+        let binding =
+            SessionProjectBinding::with_registry(registry.clone(), Some(PROJECT_A.into()), None);
+        let (application, _root) = presence_application(binding);
+        application.mcp_client_initialized().unwrap();
+        registry.generation.store(1, Ordering::Release);
+        registry.fail_register.store(true, Ordering::Release);
+        let output = application
+            .invoke_tool_controlled(&presence_context(), "discover_app_plugins", json!({}))
+            .unwrap();
+        assert_eq!(output["generation"], "presence-fixture");
+        assert_eq!(output["capabilities"][0]["plugin_id"], "plugin.example");
+        assert_eq!(output["capabilities"][0]["capability_id"], "run");
+        assert_eq!(output["capabilities"].as_array().unwrap().len(), 1);
+        assert!(
+            !registry.fail_register.load(Ordering::Acquire),
+            "registration was not attempted"
+        );
+    }
 }

@@ -5,8 +5,8 @@ use crate::AppBridgeConfig;
 use lumvise_contracts::{
     HeartbeatRequest, McpInstanceStatus, RegisterMcpRequest, RegisterMcpResponse,
 };
-use lumvise_mcp_core::McpApplicationError;
 use lumvise_mcp_core::app_bridge_transport::{AppBridgeHttpMethod, AppBridgeHttpTransport};
+use lumvise_mcp_core::{McpApplicationError, McpInvocationContext};
 use serde::Serialize;
 use serde_json::{Value, json};
 use std::path::Path;
@@ -18,11 +18,11 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 const RENEWAL_INTERVAL: Duration = Duration::from_secs(10);
 static NEXT_CONNECTION: AtomicU64 = AtomicU64::new(1);
 
-trait ProjectRegistryPort: Send + Sync {
+pub(crate) trait ProjectRegistryPort: Send + Sync {
     fn runtime_generation(&self) -> Option<String> {
         None
     }
-    fn connect_generation(&self) -> Result<String, String>;
+    fn connect_generation(&self, context: &McpInvocationContext) -> Result<String, String>;
     /// Whether the app answers now; implicit bindings never launch or wait for it.
     fn runtime_ready(&self) -> bool {
         true
@@ -88,9 +88,13 @@ impl AppProjectRegistry {
 }
 
 impl ProjectRegistryPort for AppProjectRegistry {
-    fn connect_generation(&self) -> Result<String, String> {
+    fn connect_generation(&self, context: &McpInvocationContext) -> Result<String, String> {
+        let cancellation = context.cancellation();
         self.config
-            .current_connection()
+            .current_connection_until(
+                std::time::Instant::now() + context.remaining(),
+                cancellation.as_atomic(),
+            )
             .map(|connection| connection.generation_nonce)
     }
 
@@ -187,7 +191,7 @@ impl SessionProjectBinding {
         )
     }
 
-    fn with_registry(
+    pub(crate) fn with_registry(
         registry: Arc<dyn ProjectRegistryPort>,
         initial_root: Option<String>,
         default_root: Option<String>,
@@ -253,16 +257,19 @@ impl SessionProjectBinding {
     }
 
     /// Recovers presence before dispatch, including calls without a project argument.
-    /// Example: `binding.ensure_bound()?` before a controlled tool invocation.
-    pub(crate) fn ensure_bound(&self) -> Result<(), String> {
-        let mut publication = self.owner.lock()?;
+    /// Example: `binding.ensure_bound(context)?` before a controlled tool invocation.
+    pub(crate) fn ensure_bound(&self, context: &McpInvocationContext) -> Result<(), String> {
         self.owner.ensure_open()?;
+        // The renewal worker owns recovery while its registry I/O holds this lock.
+        let Ok(mut publication) = self.owner.publication.try_lock() else {
+            return Ok(());
+        };
         if !publication.initialized {
             return Ok(());
         }
         if publication.project_root.is_some() {
             // A nonblocking probe can miss a restarting host; resolve it before dispatch.
-            let current = self.owner.registry.connect_generation()?;
+            let current = self.owner.registry.connect_generation(context)?;
             self.owner.recover_generation(&mut publication, &current)?;
         }
         if !publication.ready && publication.project_root.is_some() {
@@ -577,4 +584,4 @@ fn new_connection_id() -> String {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
