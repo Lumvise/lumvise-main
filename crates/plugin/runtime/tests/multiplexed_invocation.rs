@@ -2,7 +2,10 @@
 #![allow(dead_code, unused_imports)]
 
 include!("support/mod.rs");
-use lumvise_plugin_runtime::ExportConcurrencyPolicy;
+use lumvise_plugin_runtime::{
+    ExportConcurrencyPolicy, PluginInvocationClass, PluginInvocationContext, PluginInvocationError,
+    PluginInvocationFailureKind, PluginInvocationRequest,
+};
 
 /// Helper: builds a `PluginSystem` with pipeline_limit=2 and Parallel(2) on
 /// mux.barrier / mux.host-call so both concurrent invocations are admitted.
@@ -126,4 +129,180 @@ fn single_barrier_times_out_under_serial_pipeline_limit() {
         result.is_err(),
         "expected timeout under serial pipeline, got ok: {result:?}"
     );
+}
+
+struct CancelGraceClockBroker {
+    entered: mpsc::Sender<()>,
+    released: (Mutex<bool>, std::sync::Condvar),
+}
+
+impl CancelGraceClockBroker {
+    fn release(&self) {
+        *self.released.0.lock().unwrap() = true;
+        self.released.1.notify_all();
+    }
+}
+
+impl HostCapabilityBroker for CancelGraceClockBroker {
+    fn invoke(
+        &self,
+        _request: HostCapabilityRequest,
+    ) -> Result<serde_json::Value, HostCapabilityError> {
+        self.entered.send(()).unwrap();
+        let (released, ready) = &self.released;
+        let _guard = ready
+            .wait_while(released.lock().unwrap(), |released| !*released)
+            .unwrap();
+        Ok(json!({"unix_seconds": 42}))
+    }
+}
+
+struct CancelGraceFixture {
+    _installed: InstalledFixture,
+    system: Arc<PluginSystem>,
+    broker: Arc<CancelGraceClockBroker>,
+    entered: mpsc::Receiver<()>,
+    plugin_id: &'static str,
+}
+
+impl CancelGraceFixture {
+    fn new(plugin_id: &'static str) -> Self {
+        let (sender, entered) = mpsc::channel();
+        let broker = Arc::new(CancelGraceClockBroker {
+            entered: sender,
+            released: (Mutex::new(false), std::sync::Condvar::new()),
+        });
+        let mut config = fast_config().with_controlled_test_deadline(Duration::from_secs(5));
+        config.max_concurrent_invocations_per_plugin = 2;
+        config.shutdown_grace = Duration::from_millis(200);
+        config
+            .export_concurrency
+            .set_policy("mux.host-call".into(), ExportConcurrencyPolicy::Parallel(2));
+        let system = Arc::new(test_plugin_system_with_broker(config, broker.clone()));
+        let installed = InstalledFixture::new(plugin_id);
+        system.install(&installed.package).unwrap();
+        system.start(plugin_id).unwrap();
+        Self {
+            _installed: installed,
+            system,
+            broker,
+            entered,
+            plugin_id,
+        }
+    }
+
+    fn invoke(
+        &self,
+        context: PluginInvocationContext,
+    ) -> thread::JoinHandle<Result<WireOutcome, PluginInvocationError>> {
+        let system = Arc::clone(&self.system);
+        let plugin_id = self.plugin_id;
+        let invocation = thread::spawn(move || {
+            system.invoke_controlled(PluginInvocationRequest::new(
+                plugin_id,
+                "mux.host-call",
+                json!({}),
+                context,
+            ))
+        });
+        self.entered
+            .recv_timeout(Duration::from_secs(2))
+            .expect("plugin host call reached broker");
+        invocation
+    }
+
+    fn process_id(&self) -> u32 {
+        self.system
+            .active_processes()
+            .unwrap()
+            .first()
+            .expect("plugin must remain published and running")
+            .process_id
+    }
+}
+
+impl Drop for CancelGraceFixture {
+    fn drop(&mut self) {
+        self.broker.release();
+    }
+}
+
+fn cancel_grace_context(request_id: &str) -> PluginInvocationContext {
+    PluginInvocationContext::new(
+        request_id,
+        "cancel-grace-test",
+        PluginInvocationClass::Foreground,
+        Instant::now() + Duration::from_secs(5),
+    )
+}
+
+#[test]
+fn cancel_grace_acknowledgement_preserves_process_and_other_in_flight_call() {
+    let fixture = CancelGraceFixture::new("mux-host-cancel-cooperative");
+    let process_id = fixture.process_id();
+    let context = cancel_grace_context("cancelled-call");
+    let cancellation = context.cancellation();
+    let cancelled = fixture.invoke(context);
+    let other = fixture.invoke(cancel_grace_context("surviving-call"));
+    cancellation.cancel();
+    assert_eq!(
+        cancelled.join().unwrap().unwrap_err().kind(),
+        PluginInvocationFailureKind::Cancelled
+    );
+    assert_eq!(
+        fixture.process_id(),
+        process_id,
+        "cooperative plugin must stay published"
+    );
+    fixture.broker.release();
+    let outcome = other
+        .join()
+        .unwrap()
+        .expect("other in-flight call must complete");
+    assert_eq!(
+        outcome,
+        WireOutcome::Succeeded {
+            value: json!({
+                "host_outcome": {"status": "succeeded", "value": {"unix_seconds": 42}}
+            })
+        }
+    );
+    fixture
+        .system
+        .invoke(fixture.plugin_id, "echo.value", json!({}))
+        .unwrap();
+    assert_eq!(fixture.process_id(), process_id);
+}
+
+#[test]
+fn cancel_grace_timeout_reaps_ignoring_plugin_and_allows_restart() {
+    let fixture = CancelGraceFixture::new("mux-host-cancel-ignored");
+    let process_id = fixture.process_id();
+    let context = cancel_grace_context("ignored-cancel");
+    let cancellation = context.cancellation();
+    let cancelled = fixture.invoke(context);
+    let other = fixture.invoke(cancel_grace_context("interrupted-call"));
+    let started = Instant::now();
+    cancellation.cancel();
+    assert_eq!(
+        cancelled.join().unwrap().unwrap_err().kind(),
+        PluginInvocationFailureKind::Cancelled
+    );
+    assert!((Duration::from_millis(200)..Duration::from_secs(2)).contains(&started.elapsed()));
+    assert!(
+        other.join().unwrap().is_err(),
+        "terminated plugin must fail the other call"
+    );
+    assert!(fixture.system.active_processes().unwrap().is_empty());
+    assert_eq!(
+        unsafe { libc::kill(process_id as i32, 0) },
+        -1,
+        "plugin must be reaped"
+    );
+    fixture.system.start(fixture.plugin_id).unwrap();
+    assert_ne!(fixture.process_id(), process_id);
+    fixture
+        .system
+        .invoke(fixture.plugin_id, "echo.value", json!({}))
+        .unwrap();
 }

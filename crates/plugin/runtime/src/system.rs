@@ -499,7 +499,10 @@ impl PluginSystem {
         let result = self
             .invoke_process_async(&process, declared_host_capabilities, invocation)
             .await;
-        if result.is_err() {
+        let cooperative_cancel =
+            matches!(&result, Err(PluginRuntimeError::InvocationCancelled { .. }))
+                && !process.is_terminated();
+        if result.is_err() && !cooperative_cancel {
             match entry.lifecycle() {
                 Ok(mut installation) => {
                     terminate_and_unpublish(entry, &mut installation, &process);

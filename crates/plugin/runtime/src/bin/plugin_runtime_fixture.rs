@@ -46,7 +46,7 @@ fn run() -> Result<(), String> {
     // Drop the stdout lock before entering the mux path so worker threads
     // can lock stdout individually.
     if plugin_id.starts_with("mux-") {
-        return serve_mux(codec, stdin, &session_id);
+        return serve_mux(codec, stdin, &session_id, &plugin_id);
     }
     serve(
         &codec,
@@ -160,6 +160,7 @@ fn serve_mux(
     codec: FrameCodec,
     mut stdin: StdinLock<'static>,
     session_id: &str,
+    plugin_id: &str,
 ) -> Result<(), String> {
     let shared = Arc::new(MuxShared {
         write_mutex: Mutex::new(()),
@@ -211,8 +212,15 @@ fn serve_mux(
                 };
                 return mux_write(&shared, &stopped);
             }
-            MessageBody::HostCancel { .. } => {
-                // Host-side cancellation terminates the process; nothing to answer.
+            MessageBody::HostCancel { invocation_id, .. } => {
+                if plugin_id == "mux-host-cancel-cooperative" {
+                    mux_write_result(
+                        &shared,
+                        session_id,
+                        invocation_id,
+                        json!({"cancelled": true}),
+                    )?;
+                }
             }
             other => return Err(format!("unexpected mux fixture request `{other:?}`")),
         }

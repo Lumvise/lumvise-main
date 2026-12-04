@@ -5,6 +5,9 @@ use std::ops::{Deref, DerefMut};
 use std::process::{Child, ChildStdin, Command};
 use std::sync::mpsc::{self, Receiver};
 
+#[path = "../../../process-lifecycle/child.rs"]
+mod child_lifecycle;
+
 pub(crate) struct SupervisedChild {
     child: Child,
     terminated: bool,
@@ -29,13 +32,7 @@ impl SupervisedChild {
             return;
         }
         self.terminated = true;
-        #[cfg(unix)]
-        // #105: descendants can retain pipes after their parent exits.
-        unsafe {
-            libc::kill(-(self.child.id() as i32), libc::SIGKILL);
-        }
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        child_lifecycle::terminate_child(&mut self.child);
     }
 }
 
