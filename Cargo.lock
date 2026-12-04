@@ -3782,7 +3782,7 @@ dependencies = [
 
 [[package]]
 name = "lumvise-plugin-semantic"
-version = "0.2.4-rc.2"
+version = "0.2.3"
 dependencies = [
  "chrono",
  "ed25519-dalek",
