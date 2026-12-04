@@ -135,6 +135,17 @@ fn ordered_quit_is_terminal_for_observed_generation_but_not_fresh_coordinator() 
         .begin_quit(QuitRequest::default())
         .expect("ordered quit");
 
+    let terminal_without_replacement = coordinator.ensure_ready(
+        ActivationRequest::default(),
+        std::time::Instant::now() + std::time::Duration::from_secs(1),
+        &cancelled,
+    );
+    assert!(matches!(
+        terminal_without_replacement,
+        Err(RuntimeCoordinatorError::Quitting)
+    ));
+    assert_eq!(launcher_calls.load(Ordering::SeqCst), 0);
+
     let fresh_coordinator = AppRuntimeCoordinator::new(workspace.path(), |_| Ok(()));
     let mut fresh_lease = match fresh_coordinator
         .acquire_or_forward(ActivationRequest::default())
@@ -143,19 +154,30 @@ fn ordered_quit_is_terminal_for_observed_generation_but_not_fresh_coordinator() 
         AcquireResult::Owner(lease) => lease,
         AcquireResult::Forwarded(_) => panic!("fresh coordinator must own later generation"),
     };
+    assert!(matches!(
+        coordinator.try_ready_connection(),
+        Err(RuntimeCoordinatorError::Quitting)
+    ));
     let fresh_generation = fresh_lease
         .mark_ready("http://127.0.0.1:61237")
         .expect("fresh ready generation");
-
-    let terminal_while_new_generation_is_ready = coordinator.ensure_ready(
-        ActivationRequest::default(),
-        std::time::Instant::now() + std::time::Duration::from_secs(1),
-        &cancelled,
+    assert_ne!(
+        fresh_generation.generation_nonce,
+        generation.generation_nonce
     );
-    assert!(matches!(
-        terminal_while_new_generation_is_ready,
-        Err(RuntimeCoordinatorError::Quitting)
-    ));
+
+    // b60ec2e permits recovery only after a distinct generation passes readiness.
+    let recovered = coordinator
+        .ensure_ready(
+            ActivationRequest::default(),
+            std::time::Instant::now() + std::time::Duration::from_secs(1),
+            &cancelled,
+        )
+        .expect("observing coordinator joins ready replacement");
+    assert_eq!(
+        recovered.generation_nonce,
+        fresh_generation.generation_nonce
+    );
     assert_eq!(launcher_calls.load(Ordering::SeqCst), 0);
 
     let fresh_observed = fresh_coordinator
