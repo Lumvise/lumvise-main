@@ -665,18 +665,11 @@ fn assert_catalog_guidance(server: &lumvise_mcp_core::LumviseMcpServer, expected
         .iter()
         .find(|tool| tool["name"] == "discover_app_plugins")
         .unwrap();
-    assert!(
-        discovery["description"]
-            .as_str()
-            .unwrap()
-            .contains("stale inventory")
-    );
-    assert!(
-        discovery["description"]
-            .as_str()
-            .unwrap()
-            .contains("availability=ready")
-    );
+    let guidance = discovery["description"].as_str().unwrap();
+    assert!(guidance.contains("stale inventory"));
+    assert!(guidance.contains("availability=ready"));
+    assert!(guidance.contains("on demand"));
+    assert!(!guidance.contains("at startup/resume"));
 }
 
 #[test]

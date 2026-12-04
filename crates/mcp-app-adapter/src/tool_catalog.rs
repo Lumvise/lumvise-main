@@ -25,7 +25,7 @@ fn set_current_project_tool() -> Value {
 fn discover_app_plugins_tool() -> Value {
     json!({
         "name": "discover_app_plugins",
-        "description": "Discover the currently linked Lumvise app's installed plugin capabilities and their plugin-owned workflow guidance. Call at startup/resume and after plugin changes; use each capability's description and input schema. Check freshness and availability=ready: stopped plugins may remain listed as unavailable, and a stale inventory does not prove a tool is ready. Missing plugins are not available; session-scoped tools require their active scope.",
+        "description": "Inspect installed plugin capabilities and pending connector requests on demand. Refresh after plugin changes or an unavailable tool. Use capabilities with availability=ready. Session tools require their active scope. A stale inventory may list stopped plugins.",
         "inputSchema": object_schema(Vec::<&'static str>::new())
     })
 }
