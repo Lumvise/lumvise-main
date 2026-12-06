@@ -1,4 +1,5 @@
 //! Real shared scanner -> Semantic -> public native persistence; only publication faults are faked.
+mod background_progress;
 #[cfg(unix)]
 mod index_log_failures;
 

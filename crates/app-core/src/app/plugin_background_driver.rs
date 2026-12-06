@@ -62,10 +62,13 @@ fn run_project_refresh(app: &AppCore, shutdown: &AtomicBool) {
     });
 }
 
-fn refresh_ready_local_projects(
+pub(super) fn refresh_ready_local_projects(
     app: &AppCore,
     active: &RwLock<BTreeSet<String>>,
 ) -> Result<(), String> {
+    app.plugin_host_services
+        .project_import_service()
+        .advance_pending_imports()?;
     if !project_refresh_ready(app)? {
         return Ok(());
     }

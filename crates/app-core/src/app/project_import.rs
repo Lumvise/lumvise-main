@@ -4,8 +4,8 @@
 //! The service reads source in the app process; compiled callers receive no
 //! filesystem handles or broader sandbox access. Semantic still owns ingestion.
 //!
-//! Preparation runs on a dedicated worker. Status requests schedule bounded
-//! publication steps, each using fresh controlled Semantic invocations.
+//! Preparation runs on a dedicated worker. Status requests and the background
+//! driver schedule bounded publication steps with fresh controlled Semantic invocations.
 //! The final receipt is required before acknowledging the scanner.
 
 use std::collections::{BTreeMap, BTreeSet};

@@ -151,6 +151,14 @@ impl ProjectFolderImportService {
         self.jobs.with_project_stopped(root, action)
     }
 
+    /// Advances accepted imports without a status requester.
+    /// Example: call once per app background refresh tick.
+    pub(crate) fn advance_pending_imports(self: &Arc<Self>) -> Result<(), String> {
+        super::jobs::schedule_pending_imports(self).map_err(|response| {
+            String::from_utf8_lossy(response.buffered_bytes().unwrap_or_default()).into_owned()
+        })
+    }
+
     pub(super) fn import_native(
         self: &Arc<Self>,
         input: ImportInput,

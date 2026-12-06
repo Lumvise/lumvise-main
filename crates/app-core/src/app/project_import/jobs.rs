@@ -5,7 +5,7 @@ use super::*;
 use crate::index_publication::{FrozenIndexPublication, IndexSourceBase};
 use lumvise_project_indexer::ScanMetrics;
 use std::sync::{
-    Mutex,
+    Mutex, OnceLock,
     atomic::{AtomicBool, Ordering},
     mpsc,
 };
@@ -29,6 +29,7 @@ struct ImportJob {
     started_at: String,
     cancel: Arc<AtomicBool>,
     advancing: AtomicBool,
+    publisher: OnceLock<Arc<dyn ImportPublicationPort>>,
     progress: Arc<Mutex<ScanMetrics>>,
     state: Mutex<ImportState>,
 }
@@ -285,6 +286,7 @@ fn start_import_job(
         started_at: Utc::now().to_rfc3339(),
         cancel: Arc::default(),
         advancing: AtomicBool::default(),
+        publisher: OnceLock::new(),
         progress: Arc::default(),
         state: Mutex::default(),
     });
@@ -815,6 +817,7 @@ pub(super) fn schedule_import_publication(
         .clone()
         .unwrap_or_else(|| root.to_string_lossy().into_owned());
     let job = authorized_import_job(&service, id, &root, &route, &owner)?;
+    let _ = job.publisher.set(publisher.clone());
     if job.advancing.swap(true, Ordering::AcqRel) {
         return Ok(());
     }
@@ -843,6 +846,32 @@ pub(super) fn schedule_import_publication(
                 format!("cannot schedule index publication: {error}"),
             )
         })?;
+    Ok(())
+}
+
+pub(super) fn schedule_pending_imports(
+    service: &Arc<ProjectFolderImportService>,
+) -> Result<(), HttpResponse> {
+    let jobs: Vec<_> = service
+        .jobs
+        .entries
+        .lock()
+        .map_err(|_| import_state_unavailable("import registry"))?
+        .values()
+        .cloned()
+        .collect();
+    for job in jobs {
+        let Some(publisher) = job.publisher.get() else {
+            continue;
+        };
+        if job.state.try_lock().map_or(true, |state| state.terminal()) {
+            continue;
+        }
+        let mut input = job.input.clone();
+        input.import_id = Some(job.id.clone());
+        input.status_only = false;
+        schedule_import_publication(service.clone(), input, job.owner.clone(), publisher.clone())?;
+    }
     Ok(())
 }
 
