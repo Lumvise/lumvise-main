@@ -10,17 +10,6 @@
     },
     "source_url": "https://github.com/rusticata/asn1-rs/tree/a20e5f7319c896737ad0f2557037817b91ad854f"
   },
-  "cargo:crc-catalog@2.5.0": {
-    "files": [
-      "upstream/cargo/crc-catalog/2.5.0/LICENSE-Apache-2.0.txt",
-      "upstream/cargo/crc-catalog/2.5.0/LICENSE-MIT.txt"
-    ],
-    "sha256": {
-      "upstream/cargo/crc-catalog/2.5.0/LICENSE-Apache-2.0.txt": "d3cdb764b98283ee7c3a3cea8d374e2a2957322374378d1f3263f4d512741fc3",
-      "upstream/cargo/crc-catalog/2.5.0/LICENSE-MIT.txt": "5ef8fcfb6cccec8fcae043c834099a60c8b7406408db576e026d2b7e67dc5cf5"
-    },
-    "source_url": "https://static.crates.io/crates/crc-catalog/crc-catalog-2.5.0.crate"
-  },
   "cargo:dasp_sample@0.11.0": {
     "files": [
       "upstream/cargo/rustaudio/sample/97c3bb9b2363c0b46ac1633858bf1054fd02a980/LICENSE-APACHE",
