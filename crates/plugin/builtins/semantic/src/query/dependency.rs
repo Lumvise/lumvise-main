@@ -16,7 +16,8 @@ use lumvise_plugin_sdk::{PluginContext, PluginError};
 use serde_json::Value;
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 
-pub(crate) const DEFAULT_DEPENDENCY_NODE_BUDGET: usize = 2000;
+// About 1 KB per emitted node: 300 keeps a hub's direct dependents in roughly 0.3 MB.
+pub(crate) const DEFAULT_DEPENDENCY_NODE_BUDGET: usize = 300;
 pub(crate) const MAX_DEPENDENCY_NODE_BUDGET: usize = 20000;
 
 pub(crate) fn dependency_tree(

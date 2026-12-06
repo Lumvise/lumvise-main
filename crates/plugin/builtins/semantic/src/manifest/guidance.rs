@@ -24,7 +24,7 @@ const EXPORT_GUIDANCE: &[(&str, &str)] = &[
     ),
     (
         "get_dependency_tree",
-        "Inspect indexed dependencies, dependents, or both breadth-first for an existing semantic_element_id from the current project. This ID-only request has no project_root field: verify returned project_root. Include descendants when assessing module impact. Budget-bounded to max_nodes (default 2000, range 1..20000), counting the root and repeat_of references; max_depth still applies. Each element is expanded once; repeats retain their edges and cycle markers with empty children. If truncated is true, truncated_at_depth is the shallowest omitted child depth (root is 0). Continue by querying again with semantic_element_id from a node marked children_truncated, or raise max_nodes. Missing or cyclic branches require investigation, not assumptions of complete call resolution.",
+        "Inspect indexed dependencies, dependents, or both breadth-first for an existing semantic_element_id from the current project. This ID-only request has no project_root field: verify returned project_root. Include descendants when assessing module impact. Budget-bounded to max_nodes (default 300, range 1..20000), counting the root and repeat_of references; max_depth still applies. Each element is expanded once; repeats retain their edges and cycle markers with empty children. If truncated is true, truncated_at_depth is the shallowest omitted child depth (root is 0). Continue by querying again with semantic_element_id from a node marked children_truncated, or raise max_nodes. Missing or cyclic branches require investigation, not assumptions of complete call resolution.",
     ),
     (
         "get_element_at_location",

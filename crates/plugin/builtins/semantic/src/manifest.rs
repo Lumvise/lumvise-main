@@ -333,7 +333,7 @@ fn exports() -> Vec<ExportDescriptor> {
                     "semantic_element_id": string(),
                     "direction": nullable(json!({"type": "string", "enum": ["dependencies", "dependents", "both"]})),
                     "max_depth": nullable(integer()), "include_descendants": nullable(boolean()),
-                    "max_nodes": nullable(json!({"type": "integer", "minimum": 1, "maximum": 20000, "default": 2000})),
+                    "max_nodes": nullable(json!({"type": "integer", "minimum": 1, "maximum": 20000, "default": 300})),
                     "include_inactive": nullable(boolean())
                 }),
             ),

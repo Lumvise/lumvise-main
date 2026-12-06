@@ -84,7 +84,7 @@ fn emitted_dependency_nodes(response: &Value) -> Vec<&Value> {
 
 #[test]
 fn dependency_tree_default_budget_keeps_near_nodes_and_marks_every_cut_parent() {
-    let fixture = DependencyBudgetFixture::new(wide_dependency_fixture(2001));
+    let fixture = DependencyBudgetFixture::new(wide_dependency_fixture(301));
     let response = success(fixture.invoke(json!({})));
     let nodes = emitted_dependency_nodes(&response);
     println!(
@@ -93,22 +93,19 @@ fn dependency_tree_default_budget_keeps_near_nodes_and_marks_every_cut_parent() 
         response["truncated"]
     );
     assert!(
-        nodes.len() <= 2000,
+        nodes.len() <= 300,
         "default node budget exceeded: {}",
         nodes.len()
     );
-    assert_eq!(nodes.len(), 2000);
+    assert_eq!(nodes.len(), 300);
     assert_eq!(response["truncated"], true);
     assert_eq!(response["truncated_at_depth"], 1);
     assert_eq!(
         response["root"]["dependents"].as_array().unwrap().len(),
-        1999
+        299
     );
     assert_eq!(nodes[1]["element"]["semantic_element_id"], "fn:near-0000");
-    assert_eq!(
-        nodes[1999]["element"]["semantic_element_id"],
-        "fn:near-1998"
-    );
+    assert_eq!(nodes[299]["element"]["semantic_element_id"], "fn:near-0298");
     assert!(
         nodes
             .iter()
@@ -118,7 +115,7 @@ fn dependency_tree_default_budget_keeps_near_nodes_and_marks_every_cut_parent() 
     let _: lumvise_contracts::RelationshipTreeResponseV2 =
         serde_json::from_value(response).unwrap();
     let raised = success(fixture.invoke(json!({"max_nodes":5000})));
-    assert_eq!(emitted_dependency_nodes(&raised).len(), 4005);
+    assert_eq!(emitted_dependency_nodes(&raised).len(), 605);
     assert!(raised.get("truncated").is_none());
     assert!(
         emitted_dependency_nodes(&raised)
