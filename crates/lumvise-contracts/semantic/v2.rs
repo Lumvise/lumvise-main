@@ -53,6 +53,9 @@ pub struct RelationshipTreeRequestV2 {
     pub direction: Option<String>,
     #[serde(default)]
     pub max_depth: Option<usize>,
+    /// Emitted node budget, including the root and repeat references (default 2000).
+    #[serde(default)]
+    pub max_nodes: Option<usize>,
     #[serde(default)]
     pub include_descendants: Option<bool>,
     #[serde(default)]
@@ -269,6 +272,9 @@ pub struct RelationshipTreeNodeV2 {
     /// References this element's earlier expansion; both branch lists are empty.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub repeat_of: Option<String>,
+    /// Children were omitted by the node budget; query again rooted at this element.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub children_truncated: bool,
 }
 
 /// A relationship edge and its recursively reachable target.
@@ -288,6 +294,12 @@ pub struct RelationshipTreeResponseV2 {
     pub direction: String,
     pub total_nodes: usize,
     pub max_depth: usize,
+    /// True only when the node budget omitted reachable children within max_depth.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub truncated: bool,
+    /// Shallowest omitted child depth, with the root at depth zero.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub truncated_at_depth: Option<usize>,
     pub root: RelationshipTreeNodeV2,
     pub commit_version: i64,
     pub published_at: String,

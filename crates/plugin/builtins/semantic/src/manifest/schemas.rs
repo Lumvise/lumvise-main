@@ -164,6 +164,7 @@ pub(super) fn dependency_output() -> Value {
         "required": ["element", "dependencies", "dependents"],
         "properties": {"element": {"$ref": "#/$defs/element"},
             "repeat_of": string(),
+            "children_truncated": boolean(),
             "dependencies": {"type": "array", "items": {"$ref": "#/$defs/branch"}},
             "dependents": {"type": "array", "items": {"$ref": "#/$defs/branch"}}}
     });
@@ -175,6 +176,7 @@ pub(super) fn dependency_output() -> Value {
             "max_depth", "commit_version", "published_at", "root"],
         "properties": {"project_root": string(), "semantic_element_id": string(),
             "direction": string(), "total_nodes": integer(), "max_depth": integer(),
+            "truncated": boolean(), "truncated_at_depth": integer(),
             "commit_version": integer(), "published_at": string(),
             "root": {"$ref": "#/$defs/node"}}
     })

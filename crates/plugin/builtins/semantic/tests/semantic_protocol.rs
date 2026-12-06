@@ -2,6 +2,8 @@
 mod code_intelligence;
 #[path = "semantic_protocol/context_scope.rs"]
 mod context_scope;
+#[path = "semantic_protocol/dependency_budget.rs"]
+mod dependency_budget;
 #[path = "semantic_protocol/dependency_repeats.rs"]
 mod dependency_repeats;
 #[path = "semantic_protocol/duplicate_identities.rs"]
