@@ -163,6 +163,7 @@ pub(super) fn dependency_output() -> Value {
         "type": "object", "additionalProperties": false,
         "required": ["element", "dependencies", "dependents"],
         "properties": {"element": {"$ref": "#/$defs/element"},
+            "repeat_of": string(),
             "dependencies": {"type": "array", "items": {"$ref": "#/$defs/branch"}},
             "dependents": {"type": "array", "items": {"$ref": "#/$defs/branch"}}}
     });

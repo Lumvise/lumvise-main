@@ -1,5 +1,5 @@
 //! Dependency response presentation. Storage owns coherent record selection;
-//! this module owns branch ordering, cycle markers and missing-node views.
+//! this module owns branch ordering, cycle/repeat markers and missing-node views.
 use super::{
     active_relationships, children_by_parent, collect_descendants, invalid_input, is_active,
     structural_depth,
@@ -66,7 +66,7 @@ pub(crate) fn dependency_tree(
         &request.semantic_element_id,
         0,
         direction,
-        &mut HashSet::new(),
+        &mut DependencyTraversal::default(),
         &scope,
     );
     serialize_response(RelationshipTreeResponseV2 {
@@ -114,6 +114,12 @@ struct DependencyScope {
     max_depth: usize,
 }
 
+#[derive(Default)]
+struct DependencyTraversal {
+    path: HashSet<String>,
+    expanded: HashSet<String>,
+}
+
 fn relationship_identity(relationship: &SemanticRelationship) -> (String, String, String, String) {
     (
         relationship.source_element_id.clone(),
@@ -136,24 +142,27 @@ fn dependency_node(
     element_id: &str,
     depth: usize,
     direction: Direction,
-    visited: &mut HashSet<String>,
+    visited: &mut DependencyTraversal,
     scope: &DependencyScope,
 ) -> RelationshipTreeNodeV2 {
+    let repeated = !visited.expanded.insert(element_id.to_owned());
     let Some(element) = scope.by_id.get(element_id) else {
         return RelationshipTreeNodeV2 {
             element: missing_element(element_id),
             dependencies: Vec::new(),
             dependents: Vec::new(),
+            repeat_of: repeated.then(|| element_id.to_owned()),
         };
     };
-    if depth >= scope.max_depth {
+    if repeated || depth >= scope.max_depth {
         return RelationshipTreeNodeV2 {
             element: element.view(element.parent_element_id.clone()),
             dependencies: Vec::new(),
             dependents: Vec::new(),
+            repeat_of: repeated.then(|| element_id.to_owned()),
         };
     }
-    visited.insert(element_id.to_owned());
+    visited.path.insert(element_id.to_owned());
     let dependencies = if direction.dependencies() {
         dependency_branches(element_id, true, depth, visited, scope)
     } else {
@@ -164,11 +173,12 @@ fn dependency_node(
     } else {
         Vec::new()
     };
-    visited.remove(element_id);
+    visited.path.remove(element_id);
     RelationshipTreeNodeV2 {
         element: element.view(element.parent_element_id.clone()),
         dependencies,
         dependents,
+        repeat_of: None,
     }
 }
 
@@ -176,7 +186,7 @@ fn dependency_branches(
     element_id: &str,
     outgoing: bool,
     depth: usize,
-    visited: &mut HashSet<String>,
+    visited: &mut DependencyTraversal,
     scope: &DependencyScope,
 ) -> Vec<RelationshipTreeBranchV2> {
     let ids = dependency_scope_ids(element_id, scope);
@@ -186,11 +196,22 @@ fn dependency_branches(
     } else {
         &scope.incoming
     };
-    let candidates = ids
+    let mut candidates = ids
         .iter()
         .flat_map(|id| adjacency.get(id).into_iter().flatten().copied())
-        .collect::<BTreeSet<_>>();
-    let mut branches = candidates
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect::<Vec<_>>();
+    // Choose the first expansion in response order, before walking any subtree.
+    candidates.sort_by_key(|index| {
+        let relationship = &scope.relationships[*index];
+        if outgoing {
+            &relationship.target_element_id
+        } else {
+            &relationship.source_element_id
+        }
+    });
+    candidates
         .into_iter()
         .map(|index| &scope.relationships[index])
         .filter_map(|relationship| {
@@ -204,31 +225,15 @@ fn dependency_branches(
             if !seen.insert(relationship_identity(relationship)) {
                 return None;
             }
-            let cycle = visited.contains(next);
-            let node = if cycle {
-                let element = scope.by_id.get(next)?;
-                RelationshipTreeNodeV2 {
-                    element: element.view(element.parent_element_id.clone()),
-                    dependencies: Vec::new(),
-                    dependents: Vec::new(),
-                }
-            } else {
-                dependency_node(next, depth + 1, Direction::Both, visited, scope)
-            };
+            let cycle = visited.path.contains(next);
+            let node = dependency_node(next, depth + 1, Direction::Both, visited, scope);
             Some(RelationshipTreeBranchV2 {
                 relationship: relationship_view(relationship),
                 node,
                 cycle,
             })
         })
-        .collect::<Vec<_>>();
-    branches.sort_by(|left, right| {
-        left.node
-            .element
-            .semantic_element_id
-            .cmp(&right.node.element.semantic_element_id)
-    });
-    branches
+        .collect()
 }
 
 fn dependency_scope_ids(element_id: &str, scope: &DependencyScope) -> HashSet<String> {

@@ -266,6 +266,9 @@ pub struct RelationshipTreeNodeV2 {
     pub element: SemanticElementV2,
     pub dependencies: Vec<RelationshipTreeBranchV2>,
     pub dependents: Vec<RelationshipTreeBranchV2>,
+    /// References this element's earlier expansion; both branch lists are empty.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repeat_of: Option<String>,
 }
 
 /// A relationship edge and its recursively reachable target.

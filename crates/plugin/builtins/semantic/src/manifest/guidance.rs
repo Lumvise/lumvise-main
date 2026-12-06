@@ -24,7 +24,7 @@ const EXPORT_GUIDANCE: &[(&str, &str)] = &[
     ),
     (
         "get_dependency_tree",
-        "Inspect indexed dependencies, dependents, or both for an existing semantic_element_id from the current project. This ID-only request has no project_root field: verify returned project_root. Include descendants when assessing module impact; missing or cyclic branches require investigation, not assumptions of complete call resolution.",
+        "Inspect indexed dependencies, dependents, or both for an existing semantic_element_id from the current project. This ID-only request has no project_root field: verify returned project_root. Include descendants when assessing module impact. Each element is expanded once; repeated nodes reference that expansion with repeat_of and empty children, preserving their relationship edges and cycle markers. Missing or cyclic branches require investigation, not assumptions of complete call resolution.",
     ),
     (
         "get_element_at_location",
