@@ -510,8 +510,9 @@ impl McpApplication for LumviseMcpApplication {
         &self,
         context: &McpInvocationContext,
         name: &str,
-        arguments: Value,
+        mut arguments: Value,
     ) -> std::result::Result<Value, McpApplicationError> {
+        crate::session_project_binding::canonicalize_argument_roots(&mut arguments);
         if name != "set_current_project" {
             self.project_binding.observe(&arguments);
             if let Err(error) = self.project_binding.ensure_bound(context) {

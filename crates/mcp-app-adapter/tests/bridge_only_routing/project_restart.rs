@@ -15,8 +15,8 @@ fn first_tool_after_explicit_quit_recovers_the_original_binding_before_dispatch(
 }
 
 fn assert_first_tool_recovers_binding(explicit: bool, explicit_quit: bool) {
-    let workspace = tempfile::tempdir().unwrap();
-    let runtime = tempfile::tempdir().unwrap();
+    let workspace = canonical_tempdir();
+    let runtime = canonical_tempdir();
     let first = FakeBridge::start(vec![
         BridgeResponse::RegistryAck,
         BridgeResponse::RegistryAck,

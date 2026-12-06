@@ -370,8 +370,13 @@ impl Connection {
     }
 }
 
+// Bound roots are canonical (macOS tempdirs live behind the /var -> /private/var link).
 fn path_text(path: &std::path::Path) -> String {
-    path.to_str().unwrap().to_owned()
+    std::fs::canonicalize(path)
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_owned()
 }
 
 #[test]

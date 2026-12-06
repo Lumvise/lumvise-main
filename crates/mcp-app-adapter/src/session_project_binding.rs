@@ -560,8 +560,33 @@ fn parse_selection(arguments: &Value) -> Result<Option<String>, String> {
     }
     match object.get("project_root") {
         Some(Value::Null) => Ok(None),
-        Some(Value::String(root)) => Ok(Some(root.clone())),
+        Some(Value::String(root)) => Ok(Some(canonical_project_root(root))),
         _ => Err(invalid()),
+    }
+}
+
+/// Resolves symlinks in an existing filesystem root so `/tmp/x` and `/private/tmp/x`
+/// name one project; online `lumvise://` IDs and missing paths pass through unchanged.
+pub(crate) fn canonical_project_root(root: &str) -> String {
+    if root.starts_with("lumvise://") || !Path::new(root).is_absolute() {
+        return root.to_owned();
+    }
+    std::fs::canonicalize(root)
+        .ok()
+        .and_then(|path| path.to_str().map(str::to_owned))
+        .unwrap_or_else(|| root.to_owned())
+}
+
+/// Canonicalizes a tool call's `project_root`, top-level or inside a nested `input`.
+pub(crate) fn canonicalize_argument_roots(arguments: &mut Value) {
+    // Mirrors observed_root: a nested `input` object carries the invocation's root.
+    let target = if arguments.get("input").is_some_and(Value::is_object) {
+        &mut arguments["input"]
+    } else {
+        arguments
+    };
+    if let Some(Value::String(root)) = target.get_mut("project_root") {
+        *root = canonical_project_root(root);
     }
 }
 

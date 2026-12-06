@@ -14,6 +14,12 @@ use std::thread::{self, JoinHandle};
 
 #[path = "bridge_only_routing/project_restart.rs"]
 mod project_restart;
+
+// Project roots are bound in canonical form, so create them under the resolved temp dir
+// (macOS keeps it behind the /var -> /private/var link).
+fn canonical_tempdir() -> tempfile::TempDir {
+    tempfile::tempdir_in(std::fs::canonicalize(std::env::temp_dir()).unwrap()).unwrap()
+}
 #[path = "bridge_only_routing/scoped_catalog.rs"]
 mod scoped_catalog;
 
@@ -68,7 +74,7 @@ fn installation_proof_follows_registration_heartbeat_and_each_invocation_without
         BridgeResponse::Protobuf(response.encode_to_vec()),
         BridgeResponse::RegistryAck,
     ]);
-    let workspace = tempfile::tempdir().unwrap();
+    let workspace = canonical_tempdir();
     let proof = "a1".repeat(32);
     let (server, _owner) = server_for_bridge_config(
         &bridge.base_url,
@@ -123,8 +129,8 @@ fn select_project(server: &lumvise_mcp_core::LumviseMcpServer, root: Value) -> V
 #[test]
 fn project_binding_replaces_and_unbinds_only_after_registry_acknowledgements() {
     let bridge = FakeBridge::start((0..7).map(|_| BridgeResponse::RegistryAck).collect());
-    let workspace = tempfile::tempdir().unwrap();
-    let second = tempfile::tempdir().unwrap();
+    let workspace = canonical_tempdir();
+    let second = canonical_tempdir();
     let (server, _owner) = server_for_bridge(&bridge.base_url, workspace.path());
     initialize_presence(&server);
     let first = select_project(&server, json!(workspace.path()));
@@ -154,8 +160,8 @@ fn project_binding_replaces_and_unbinds_only_after_registry_acknowledgements() {
 #[test]
 fn configured_instance_id_does_not_merge_independent_presence_connections() {
     let bridge = FakeBridge::start(vec![]);
-    let one = tempfile::tempdir().unwrap();
-    let two = tempfile::tempdir().unwrap();
+    let one = canonical_tempdir();
+    let two = canonical_tempdir();
     let (first, _first_owner) = server_for_bridge_config(&bridge.base_url, one.path(), |config| {
         config.with_native_assistant_caller("codex", "same-configured-id")
     });
@@ -177,7 +183,7 @@ fn configured_instance_id_does_not_merge_independent_presence_connections() {
 #[test]
 fn initial_project_binding_waits_for_initialized_and_eof_retires_it() {
     let bridge = FakeBridge::start((0..3).map(|_| BridgeResponse::RegistryAck).collect());
-    let workspace = tempfile::tempdir().unwrap();
+    let workspace = canonical_tempdir();
     let (server, _owner) = server_for_bridge_config(&bridge.base_url, workspace.path(), |config| {
         config.with_project_root(workspace.path().to_string_lossy())
     });
@@ -202,7 +208,7 @@ fn initial_project_binding_waits_for_initialized_and_eof_retires_it() {
 #[test]
 fn default_workspace_registers_on_connect_without_any_tool_call() {
     let bridge = FakeBridge::start((0..3).map(|_| BridgeResponse::RegistryAck).collect());
-    let workspace = tempfile::tempdir().unwrap();
+    let workspace = canonical_tempdir();
     let (server, _owner) = server_for_bridge_config(&bridge.base_url, workspace.path(), |config| {
         config.with_default_project_root(workspace.path().to_string_lossy())
     });
@@ -235,7 +241,7 @@ fn project_scoped_tool_call_binds_presence_without_an_explicit_selection() {
         BridgeResponse::Protobuf(invoked.encode_to_vec()),
         BridgeResponse::RegistryAck,
     ]);
-    let workspace = tempfile::tempdir().unwrap();
+    let workspace = canonical_tempdir();
     let (server, _owner) = server_for_bridge(&bridge.base_url, workspace.path());
     initialize_presence(&server);
     let result = response_value(
@@ -439,7 +445,7 @@ fn native_mcp_start_selects_the_requested_session_driver() {
             BridgeResponse::Json(assistant_plugin_surface()),
             BridgeResponse::Protobuf(started.encode_to_vec()),
         ]);
-        let root = tempfile::tempdir().unwrap();
+        let root = canonical_tempdir();
         let (server, _owner) = server_for_bridge(&bridge.base_url, root.path());
         let result = response_value(
             &server,
@@ -467,7 +473,7 @@ fn discovery_exposes_background_context_answers_without_starting_a_session() {
         }));
     }
     let bridge = FakeBridge::start(vec![BridgeResponse::Json(surface)]);
-    let root = tempfile::tempdir().unwrap();
+    let root = canonical_tempdir();
     let (server, _owner) = server_for_bridge(&bridge.base_url, root.path());
     let result = response_value(
         &server,
@@ -545,7 +551,7 @@ fn response_value(server: &lumvise_mcp_core::LumviseMcpServer, request: Value) -
 #[test]
 fn tool_catalog_contains_only_bridge_meta_and_discovered_plugin_tools() {
     let fake_bridge = FakeBridge::start(vec![BridgeResponse::Json(plugin_surface())]);
-    let workspace = tempfile::tempdir().unwrap();
+    let workspace = canonical_tempdir();
     let (server, _owner) =
         server_for_bridge(&fake_bridge.base_url, &workspace.path().join("runtime"));
 
@@ -589,7 +595,7 @@ fn plugin_owned_guidance_refreshes_through_discovery_and_disappears_with_its_cap
         BridgeResponse::Json(revised.clone()),
         BridgeResponse::Json(removed),
     ]);
-    let workspace = tempfile::tempdir().unwrap();
+    let workspace = canonical_tempdir();
     let (server, _owner) = server_for_bridge(&bridge.base_url, workspace.path());
     assert_catalog_guidance(&server, &original["capabilities"][0]["description"]);
     assert_eq!(discovered_surface(&server), revised);
@@ -610,7 +616,7 @@ fn discovery_marks_cached_guidance_stale_when_the_current_surface_cannot_be_read
         BridgeResponse::Json(original.clone()),
         BridgeResponse::Json(json!({"capabilities":"unreadable"})),
     ]);
-    let workspace = tempfile::tempdir().unwrap();
+    let workspace = canonical_tempdir();
     let (server, _owner) = server_for_bridge(&bridge.base_url, workspace.path());
     assert_eq!(discovered_surface(&server), original);
     let stale = discovered_surface(&server);
@@ -642,7 +648,7 @@ fn installed_but_unavailable_plugins_keep_their_guidance_and_explicit_readiness(
         BridgeResponse::Json(stopped.clone()),
         BridgeResponse::Json(stopped.clone()),
     ]);
-    let workspace = tempfile::tempdir().unwrap();
+    let workspace = canonical_tempdir();
     let (server, _owner) = server_for_bridge(&bridge.base_url, workspace.path());
     assert_eq!(discovered_surface(&server), stopped);
     assert_catalog_guidance(&server, &stopped["capabilities"][0]["description"]);
@@ -695,7 +701,7 @@ fn bound_assistant_catalog_routes_named_and_generic_calls_through_the_session_bi
         BridgeResponse::Protobuf(responded.encode_to_vec()),
         BridgeResponse::Protobuf(responded.encode_to_vec()),
     ]);
-    let workspace = tempfile::tempdir().unwrap();
+    let workspace = canonical_tempdir();
     let coordinator = AppRuntimeCoordinator::new(workspace.path().join("runtime"), |_| {
         panic!("bridge fixture must acquire its in-process owner")
     });
@@ -868,7 +874,7 @@ fn dynamic_plugin_invocation_uses_only_the_desktop_bridge_route() {
         BridgeResponse::Json(plugin_surface()),
         BridgeResponse::Protobuf(bridge_response.encode_to_vec()),
     ]);
-    let workspace = tempfile::tempdir().unwrap();
+    let workspace = canonical_tempdir();
     let (server, _owner) =
         server_for_bridge(&fake_bridge.base_url, &workspace.path().join("runtime"));
 
@@ -939,7 +945,7 @@ fn bound_workspace_and_knowledge_tools_keep_their_plugin_ownership() {
         BridgeResponse::Json(scoped),
         completed(json!({"results":[]})),
     ]);
-    let workspace = tempfile::tempdir().unwrap();
+    let workspace = canonical_tempdir();
     let (server, _owner) = server_for_bridge(&bridge.base_url, &workspace.path().join("runtime"));
     let requests = [
         (

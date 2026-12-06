@@ -698,3 +698,25 @@ fn tool_context() -> McpInvocationContext {
         Duration::from_secs(60),
     )
 }
+
+#[cfg(unix)]
+#[test]
+fn symlinked_project_roots_resolve_to_the_indexed_canonical_root() {
+    let folder = tempfile::tempdir().unwrap();
+    let real = folder.path().join("real");
+    std::fs::create_dir(&real).unwrap();
+    let link = folder.path().join("link");
+    std::os::unix::fs::symlink(&real, &link).unwrap();
+    let canonical = std::fs::canonicalize(&real).unwrap();
+    let canonical = canonical.to_str().unwrap();
+    assert_eq!(
+        parse_selection(&json!({"project_root": link.to_str().unwrap()})).unwrap(),
+        Some(canonical.to_owned())
+    );
+    let mut nested = json!({"input": {"project_root": link.to_str().unwrap()}});
+    canonicalize_argument_roots(&mut nested);
+    assert_eq!(nested["input"]["project_root"], canonical);
+    let online = "lumvise://projects/22222222-2222-4222-8222-222222222222";
+    assert_eq!(canonical_project_root(online), online);
+    assert_eq!(canonical_project_root("/missing/root"), "/missing/root");
+}
