@@ -351,6 +351,15 @@ impl AppServerTurn {
         invocation: &CodexInvocation<'_>,
         on_event: &mut LlmStreamEventSink<'_>,
     ) -> Result<String> {
+        if turn["status"] == "failed"
+            && let Some(message) = turn.pointer("/error/message").and_then(Value::as_str)
+        {
+            // Codex's own reason (usage limit, sign-in, ...) is the turn's failure.
+            return Err(NeuralError::ProviderFailed {
+                provider_id: "codex".into(),
+                message: message.into(),
+            });
+        }
         if turn["status"] != "completed" {
             return Err(invalid_response(turn, "completed Codex turn"));
         }

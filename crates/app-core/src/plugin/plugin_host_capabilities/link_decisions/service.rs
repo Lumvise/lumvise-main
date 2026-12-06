@@ -121,7 +121,9 @@ impl From<LlmFailureCode> for ProviderFailureKind {
             LlmFailureCode::AuthenticationRequired => Self::AuthenticationRequired,
             LlmFailureCode::ProviderBusy => Self::Busy,
             LlmFailureCode::MalformedProviderResponse => Self::MalformedResponse,
-            LlmFailureCode::ProviderRejected => Self::Rejected,
+            LlmFailureCode::ProviderRejected | LlmFailureCode::ProviderQuotaExceeded => {
+                Self::Rejected
+            }
             LlmFailureCode::TransportReset => Self::Transport,
             LlmFailureCode::ProcessCrashed => Self::ProcessFailure,
             LlmFailureCode::ToolRoundsExhausted => Self::ToolRounds,

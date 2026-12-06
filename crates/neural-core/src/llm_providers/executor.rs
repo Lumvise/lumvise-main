@@ -107,6 +107,7 @@ pub enum LlmFailureCode {
     MalformedProviderResponse,
     ProviderRejected,
     ProviderBusy,
+    ProviderQuotaExceeded,
     ProviderUnconfigured,
     AuthenticationRequired,
     Cancelled,
@@ -134,7 +135,8 @@ impl LlmFailure {
             | LlmFailureCode::ToolRoundsExhausted
             | LlmFailureCode::MalformedProviderResponse
             | LlmFailureCode::ProviderRejected
-            | LlmFailureCode::ProviderBusy => LlmFailureTier::Turn,
+            | LlmFailureCode::ProviderBusy
+            | LlmFailureCode::ProviderQuotaExceeded => LlmFailureTier::Turn,
         };
         Self {
             tier,
@@ -151,6 +153,9 @@ impl LlmFailure {
     }
 
     fn from_neural_error(error: NeuralError) -> Self {
+        if let Some((code, message)) = account_refusal(&error) {
+            return Self::new(code, message);
+        }
         let message = error.to_string();
         let code = match error {
             NeuralError::InvalidValue { .. } | NeuralError::DbCore(_) => {
@@ -184,6 +189,51 @@ impl LlmFailure {
         };
         Self::new(code, message)
     }
+}
+
+const QUOTA_PHRASES: [&str; 5] = [
+    "usage limit",
+    "rate limit",
+    "limit reached",
+    "hit your limit",
+    "quota",
+];
+const SIGN_IN_PHRASES: [&str; 6] = [
+    "not logged in",
+    "/login",
+    "codex login",
+    "invalid api key",
+    "sign in again",
+    "log in again",
+];
+
+/// An engine's refusal for an exhausted plan or a missing sign-in, in the
+/// engine's own words: the last line a failed CLI printed, or the error a
+/// provider returned.
+fn account_refusal(error: &NeuralError) -> Option<(LlmFailureCode, String)> {
+    let candidates = match error {
+        NeuralError::ProcessFailed { diagnostics, .. } => {
+            [diagnostics.stderr(), diagnostics.stdout()]
+                .into_iter()
+                .filter_map(|stream| stream.lines().rev().find(|line| !line.trim().is_empty()))
+                .collect()
+        }
+        NeuralError::ProviderFailed { message, .. } => vec![message.as_str()],
+        _ => return None,
+    };
+    candidates.into_iter().find_map(|candidate| {
+        let message = super::cli_output::parse_text_payload(candidate.trim())
+            .unwrap_or_else(|| candidate.trim().to_string());
+        let lower = message.to_lowercase();
+        let code = if QUOTA_PHRASES.iter().any(|phrase| lower.contains(phrase)) {
+            LlmFailureCode::ProviderQuotaExceeded
+        } else if SIGN_IN_PHRASES.iter().any(|phrase| lower.contains(phrase)) {
+            LlmFailureCode::AuthenticationRequired
+        } else {
+            return None;
+        };
+        Some((code, message))
+    })
 }
 
 impl fmt::Display for LlmFailure {

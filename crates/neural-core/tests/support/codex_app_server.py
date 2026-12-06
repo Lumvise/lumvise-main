@@ -3,6 +3,7 @@ import os
 import sys
 
 root = os.path.dirname(__file__)
+USAGE_LIMIT = 'You\u2019ve hit your usage limit. Upgrade to Pro (https://chatgpt.com/explore/pro), visit https://chatgpt.com/settings/usage to purchase more credits or try again at Dec 10th, 2026 9:50 AM.'
 
 def record(value):
     with open(os.path.join(root, 'calls'), 'a') as log:
@@ -64,6 +65,13 @@ for line in sys.stdin:
             continue
         turn_count += 1
         turn_id = 'turn-' + str(turn_count)
+        if 'usage-limit' in prompt:
+            # Shape recorded from a real out-of-quota `codex app-server` (Dec 2026).
+            error = {'message': USAGE_LIMIT, 'codexErrorInfo': 'usageLimitExceeded', 'additionalDetails': None}
+            result(request, {'turn': {'id': turn_id, 'status': 'inProgress', 'items': [], 'error': None}})
+            notify('error', {'error': error, 'willRetry': False, 'threadId': 'thread-1', 'turnId': turn_id})
+            notify('turn/completed', {'threadId': 'thread-1', 'turn': {'id': turn_id, 'status': 'failed', 'items': [], 'error': error}})
+            continue
         content = '' if 'tool-only' in prompt else 'final answer'
         if 'early-events' not in prompt:
             result(request, {'turn': {'id': turn_id, 'status': 'inProgress', 'items': []}})

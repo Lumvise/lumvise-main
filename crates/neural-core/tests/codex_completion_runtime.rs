@@ -2,7 +2,8 @@
 use lumvise_neural_core::llm_providers::codex::CodexProvider;
 use lumvise_neural_core::llm_providers::contract::{LlmHttpClient, LlmHttpRequest, LlmProvider};
 use lumvise_neural_core::llm_providers::{
-    LlmExecutionControl, LlmExecutorRegistry, LlmMcpServerConfig, LlmMessage, LlmRequest,
+    LlmExecutionControl, LlmExecutorRegistry, LlmFailureCode, LlmFailureTier, LlmMcpServerConfig,
+    LlmMessage, LlmRequest,
 };
 use lumvise_neural_core::{LlmProviderConfig, LlmProviderKind, LlmProviderRegistry, SpawnConfig};
 use lumvise_resource_routing::InvocationControl;
@@ -395,5 +396,60 @@ impl lumvise_neural_core::llm_providers::contract::ProviderCallControl
     }
     fn is_expired(&self) -> bool {
         self.0.calls().contains("initialize")
+    }
+}
+
+const USAGE_LIMIT: &str = "You\u{2019}ve hit your usage limit. Upgrade to Pro (https://chatgpt.com/explore/pro), visit https://chatgpt.com/settings/usage to purchase more credits or try again at Dec 10th, 2026 9:50 AM.";
+
+fn complete_once(
+    executor: &LlmExecutorRegistry,
+    request: LlmRequest,
+) -> Result<String, lumvise_neural_core::llm_providers::LlmFailure> {
+    let control =
+        LlmExecutionControl::new(InvocationControl::with_deadline(Duration::from_secs(5)));
+    executor
+        .complete("codex", request, control)
+        .map(|response| response.content)
+}
+
+#[test]
+fn codex_exec_usage_limit_is_a_turn_quota_failure_with_the_cli_message() {
+    let root = tempfile::tempdir().unwrap();
+    let script = root.path().join("fake-codex");
+    let line = format!("ERROR: {USAGE_LIMIT}");
+    fs::write(
+        &script,
+        format!("#!/bin/sh\necho 'hook: UserPromptSubmit' >&2\necho '{line}' >&2\nexit 1\n"),
+    )
+    .unwrap();
+    fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+    let mut config = FakePersistentCodex::new().config();
+    config.spawn.as_mut().unwrap().command = script.to_string_lossy().into();
+    let providers = LlmProviderRegistry::from_configs(vec![config], Arc::new(NoCodexHttp)).unwrap();
+    let executor = LlmExecutorRegistry::new(Arc::new(Mutex::new(providers)));
+    let mut plain = request("hello");
+    plain.mcp_servers.clear();
+
+    let failure = complete_once(&executor, plain).unwrap_err();
+
+    assert_eq!(failure.code, LlmFailureCode::ProviderQuotaExceeded);
+    assert_eq!(failure.tier, LlmFailureTier::Turn);
+    assert_eq!(failure.message, line);
+    assert!(!failure.retryable());
+}
+
+#[test]
+fn app_server_usage_limit_fails_each_turn_once_with_the_codex_message() {
+    let fake = FakePersistentCodex::new();
+    let providers =
+        LlmProviderRegistry::from_provider_instances(vec![Box::new(fake.provider())]).unwrap();
+    let executor = LlmExecutorRegistry::new(Arc::new(Mutex::new(providers)));
+    for turn in 1..=2 {
+        let failure = complete_once(&executor, request("usage-limit")).unwrap_err();
+        assert_eq!(failure.code, LlmFailureCode::ProviderQuotaExceeded);
+        assert_eq!(failure.tier, LlmFailureTier::Turn);
+        assert_eq!(failure.message, USAGE_LIMIT);
+        assert!(!failure.retryable());
+        assert_eq!(fake.calls().matches("turn/start ").count(), turn);
     }
 }
