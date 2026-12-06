@@ -253,9 +253,9 @@ fn vector_results(
             results: Some(Vec::new()),
         };
     }
-    let Some(embedded) = embed_texts(context, &[request.query.as_str()], EmbedTask::Query).ok()
-    else {
-        return failed_vector_search();
+    let embedded = match embed_texts(context, &[request.query.as_str()], EmbedTask::Query) {
+        Ok(embedded) => embedded,
+        Err(error) => return unavailable_vector_search(&error),
     };
     let Some(query_vector) = embedded.vectors.first().cloned() else {
         return failed_vector_search();
@@ -391,6 +391,17 @@ fn failed_vector_search() -> VectorSearch {
         index_state: "failed".into(),
         results: None,
     }
+}
+
+/// No embedding model selected yet is "missing" (choose one in Settings), not a failure.
+fn unavailable_vector_search(error: &PluginError) -> VectorSearch {
+    if error.code == "host_capability_unavailable" {
+        return VectorSearch {
+            index_state: "missing".into(),
+            results: None,
+        };
+    }
+    failed_vector_search()
 }
 
 fn declared_index_state(
@@ -858,5 +869,25 @@ mod tests {
         let big = "a".repeat(300 * 1024);
         let texts = ["x", big.as_str(), "y"];
         assert_eq!(embed_batch_ranges(&texts), vec![0..3]);
+    }
+}
+
+#[cfg(test)]
+mod unavailable_vector_tests {
+    use super::*;
+
+    #[test]
+    fn an_unconfigured_vectorizer_reports_missing_and_real_failures_stay_failed() {
+        let unconfigured = PluginError::new(
+            "host_capability_unavailable",
+            "no text vectorizer is configured",
+            false,
+        );
+        assert_eq!(
+            unavailable_vector_search(&unconfigured).index_state,
+            "missing"
+        );
+        let broken = PluginError::new("provider_unavailable", "embedding failed", false);
+        assert_eq!(unavailable_vector_search(&broken).index_state, "failed");
     }
 }
