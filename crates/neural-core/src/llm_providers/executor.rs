@@ -229,6 +229,11 @@ fn account_refusal(error: &NeuralError) -> Option<(LlmFailureCode, String)> {
             LlmFailureCode::ProviderQuotaExceeded
         } else if SIGN_IN_PHRASES.iter().any(|phrase| lower.contains(phrase)) {
             LlmFailureCode::AuthenticationRequired
+        } else if serde_json::from_str::<serde_json::Value>(candidate.trim())
+            .is_ok_and(|envelope| envelope["is_error"] == true)
+        {
+            // The engine ran and refused the turn itself, e.g. an unavailable model.
+            LlmFailureCode::ProviderRejected
         } else {
             return None;
         };
@@ -626,6 +631,27 @@ mod tests {
         assert_eq!(crash.tier, LlmFailureTier::Turn);
         assert_eq!(crash.code, LlmFailureCode::ProcessCrashed);
         assert!(!crash.retryable());
+
+        let refused = LlmFailure::from_neural_error(NeuralError::ProcessFailed {
+            command: "claude".into(),
+            status: "exit status: 1".into(),
+            diagnostics: crate::process::ProcessFailureDiagnostics::from_stdout(
+                r#"{"type":"result","is_error":true,"api_error_status":404,"result":"There's an issue with the selected model (claude-sonnet-4-5)."}"#,
+            ),
+        });
+        assert_eq!(refused.code, LlmFailureCode::ProviderRejected);
+        assert_eq!(
+            refused.message,
+            "There's an issue with the selected model (claude-sonnet-4-5)."
+        );
+        let answered = LlmFailure::from_neural_error(NeuralError::ProcessFailed {
+            command: "claude".into(),
+            status: "exit status: 1".into(),
+            diagnostics: crate::process::ProcessFailureDiagnostics::from_stdout(
+                r#"{"type":"result","is_error":false,"result":"partial"}"#,
+            ),
+        });
+        assert_eq!(answered.code, LlmFailureCode::ProcessCrashed);
 
         let timeout = LlmFailure::from_neural_error(NeuralError::ProcessTimeout {
             command: "fixture-cli".into(),
