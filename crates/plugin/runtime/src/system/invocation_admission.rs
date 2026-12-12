@@ -13,6 +13,8 @@ const CANCELLATION_POLL: Duration = Duration::from_millis(10);
 
 #[cfg(test)]
 mod cancellation_tests;
+#[cfg(test)]
+mod capacity_tests;
 
 pub(crate) struct PluginInvocationAdmission {
     mailboxes: Mutex<HashMap<String, Arc<PluginMailbox>>>,
@@ -285,13 +287,12 @@ impl PluginMailbox {
             .export_concurrency
             .get_policy(request.export_id)
             .max_concurrent();
-        let total_executing: u32 = state.executing_by_export.values().copied().sum();
         let current_executing = state
             .executing_by_export
             .get(request.export_id)
             .copied()
             .unwrap_or(0);
-        if total_executing >= request.pipeline_limit
+        if !state.has_capacity_for(request.class, request.pipeline_limit)
             || current_executing >= max_concurrent
             || !state.is_empty()
         {
@@ -448,8 +449,7 @@ impl MailboxState {
         max_concurrent: u32,
         pipeline_limit: u32,
     ) -> bool {
-        let total_executing: u32 = self.executing_by_export.values().copied().sum();
-        if total_executing >= pipeline_limit {
+        if !self.has_capacity_for(class, pipeline_limit) {
             return false;
         }
         let current_executing = self
@@ -466,6 +466,16 @@ impl MailboxState {
                 self.foreground_queue.is_empty() && self.background_queue.front() == Some(&ticket)
             }
         }
+    }
+
+    fn has_capacity_for(&self, class: PluginInvocationClass, pipeline_limit: u32) -> bool {
+        let total_executing: u32 = self.executing_by_export.values().copied().sum();
+        let class_limit = match class {
+            PluginInvocationClass::Foreground => pipeline_limit,
+            PluginInvocationClass::Background if pipeline_limit > 1 => pipeline_limit - 1,
+            PluginInvocationClass::Background => pipeline_limit,
+        };
+        total_executing < class_limit
     }
 
     fn dispatch(&mut self, ticket: u64, class: PluginInvocationClass, export_id: &str) {
