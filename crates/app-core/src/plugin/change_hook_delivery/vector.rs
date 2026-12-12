@@ -59,6 +59,12 @@ impl PluginEndpoints<'_> {
         registration: &ChangeHookRegistration,
         batch: &ChangeBatch,
     ) -> Result<VectorWork> {
+        if batch.changed.is_empty() {
+            return Ok(VectorWork {
+                elements: Vec::new(),
+                artifacts: Vec::new(),
+            });
+        }
         let ids = batch
             .changed
             .iter()

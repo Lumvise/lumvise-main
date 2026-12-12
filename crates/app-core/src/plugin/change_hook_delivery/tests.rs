@@ -8,7 +8,11 @@ struct CountingSemanticPersistence {
     inner: std::sync::Arc<dyn lumvise_db_core::SemanticPersistence>,
     dirty_batches: std::sync::atomic::AtomicUsize,
     element_batches: std::sync::atomic::AtomicUsize,
+    artifact_batches: std::sync::atomic::AtomicUsize,
     single_elements: std::sync::atomic::AtomicUsize,
+    registration_reads: std::sync::atomic::AtomicUsize,
+    registrations: std::sync::atomic::AtomicUsize,
+    deregistrations: std::sync::atomic::AtomicUsize,
 }
 
 impl lumvise_db_core::SemanticPersistence for CountingSemanticPersistence {
@@ -25,8 +29,20 @@ impl lumvise_db_core::SemanticPersistence for CountingSemanticPersistence {
             SemanticOperation::ElementsByIds { .. } => {
                 self.element_batches.fetch_add(1, Relaxed);
             }
+            SemanticOperation::ArtifactsForElements { .. } => {
+                self.artifact_batches.fetch_add(1, Relaxed);
+            }
             SemanticOperation::Element { .. } => {
                 self.single_elements.fetch_add(1, Relaxed);
+            }
+            SemanticOperation::ChangeHookRegistrations => {
+                self.registration_reads.fetch_add(1, Relaxed);
+            }
+            SemanticOperation::RegisterChangeHook { .. } => {
+                self.registrations.fetch_add(1, Relaxed);
+            }
+            SemanticOperation::DeregisterChangeHook { .. } => {
+                self.deregistrations.fetch_add(1, Relaxed);
             }
             _ => {}
         }
@@ -35,6 +51,21 @@ impl lumvise_db_core::SemanticPersistence for CountingSemanticPersistence {
     fn readiness(&self) -> lumvise_db_core::Result<lumvise_db_core::SemanticReadiness> {
         self.inner.readiness()
     }
+}
+
+fn counted_semantic(
+    inner: std::sync::Arc<dyn lumvise_db_core::SemanticPersistence>,
+) -> std::sync::Arc<CountingSemanticPersistence> {
+    std::sync::Arc::new(CountingSemanticPersistence {
+        inner,
+        dirty_batches: Default::default(),
+        element_batches: Default::default(),
+        artifact_batches: Default::default(),
+        single_elements: Default::default(),
+        registration_reads: Default::default(),
+        registrations: Default::default(),
+        deregistrations: Default::default(),
+    })
 }
 
 #[test]
@@ -49,12 +80,7 @@ fn unavailable_vectorizer_preserves_pending_work_without_scanning_then_reads_one
             relationships: vec![],
         },
     );
-    let counted = Arc::new(CountingSemanticPersistence {
-        inner: Arc::clone(&app.semantic),
-        dirty_batches: Default::default(),
-        element_batches: Default::default(),
-        single_elements: Default::default(),
-    });
+    let counted = counted_semantic(Arc::clone(&app.semantic));
     app.semantic = counted.clone();
     for cycle in 0..3 {
         assert!(
@@ -78,6 +104,86 @@ fn unavailable_vectorizer_preserves_pending_work_without_scanning_then_reads_one
     );
     assert_eq!(counted.element_batches.load(Relaxed), 1);
     assert_eq!(counted.single_elements.load(Relaxed), 0);
+}
+
+#[test]
+fn idle_cycles_skip_registration_and_empty_vector_lookups_but_acknowledge_changes() {
+    use std::sync::{Arc, atomic::Ordering::Relaxed};
+
+    let mut app = crate::AppCore::in_memory().expect("app");
+    execute(
+        &app,
+        SemanticOperation::SyncStructure {
+            project_root: "/repo".into(),
+            elements: vec![element("initial name")],
+            relationships: vec![],
+        },
+    );
+    app.plugin_endpoints()
+        .set_plugin_vectorizer(Box::new(TestVectorizer))
+        .expect("vectorizer");
+    let counted = counted_semantic(Arc::clone(&app.semantic));
+    app.semantic = counted.clone();
+
+    let initial = app
+        .plugin_endpoints()
+        .run_change_hook_cycle(1)
+        .expect("initial change cycle");
+    let initial_vector = vector_run_for(&initial);
+    assert_eq!(initial_vector.delivered, 1);
+    assert!(initial_vector.acknowledged);
+    let registrations = counted.registrations.load(Relaxed);
+    let deregistrations = counted.deregistrations.load(Relaxed);
+    let registration_reads = counted.registration_reads.load(Relaxed);
+    let element_batches = counted.element_batches.load(Relaxed);
+    let artifact_batches = counted.artifact_batches.load(Relaxed);
+    let single_elements = counted.single_elements.load(Relaxed);
+
+    for cycle in 2..5 {
+        let idle = app
+            .plugin_endpoints()
+            .run_change_hook_cycle(cycle)
+            .expect("idle cycle");
+        let vector = vector_run_for(&idle);
+        assert_eq!(vector.delivered, 0);
+        assert!(
+            vector.acknowledged,
+            "empty batches still advance their watermark"
+        );
+    }
+    assert_eq!(counted.registrations.load(Relaxed), registrations);
+    assert_eq!(counted.deregistrations.load(Relaxed), deregistrations);
+    assert_eq!(
+        counted.registration_reads.load(Relaxed),
+        registration_reads + 3
+    );
+    assert_eq!(counted.element_batches.load(Relaxed), element_batches);
+    assert_eq!(counted.artifact_batches.load(Relaxed), artifact_batches);
+    assert_eq!(counted.single_elements.load(Relaxed), single_elements);
+
+    execute(
+        &app,
+        SemanticOperation::SyncStructure {
+            project_root: "/repo".into(),
+            elements: vec![element("changed name")],
+            relationships: vec![],
+        },
+    );
+    let changed = app
+        .plugin_endpoints()
+        .run_change_hook_cycle(5)
+        .expect("changed cycle");
+    let changed_vector = vector_run_for(&changed);
+    assert_eq!(changed_vector.delivered, 1);
+    assert!(changed_vector.acknowledged);
+    assert_eq!(counted.registrations.load(Relaxed), registrations);
+    assert_eq!(counted.deregistrations.load(Relaxed), deregistrations);
+    assert_eq!(
+        counted.registration_reads.load(Relaxed),
+        registration_reads + 4
+    );
+    assert_eq!(counted.element_batches.load(Relaxed), element_batches + 1);
+    assert_eq!(counted.artifact_batches.load(Relaxed), artifact_batches + 1);
 }
 
 struct TestVectorizer;
@@ -137,6 +243,14 @@ fn execute(app: &crate::AppCore, operation: SemanticOperation) -> SemanticResult
     app.semantic
         .execute(operation, &InvocationControl::sixty_seconds())
         .expect("semantic operation")
+}
+
+fn vector_run_for(report: &ChangeHookCycleReport) -> &ChangeHookRun {
+    report
+        .hooks
+        .iter()
+        .find(|run| run.hook_name.starts_with(VECTOR_HOOK_PREFIX))
+        .expect("vector hook")
 }
 
 #[test]

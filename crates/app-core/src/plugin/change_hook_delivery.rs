@@ -1,6 +1,6 @@
 //! Fixed-cadence delivery of graph change-hook batches to internal consumers.
 
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 use lumvise_db_core::{
     ChangeDisposition, ChangeHookRegistration, ChangeHookScope, RelationalOperation,
@@ -48,8 +48,7 @@ impl PluginEndpoints<'_> {
     /// embeddings and focused tests can drive the worker without sleeping.
     pub fn run_change_hook_cycle(&self, now_unix_seconds: i64) -> Result<ChangeHookCycleReport> {
         let exports = self.app.plugin_system().background_exports()?;
-        self.ensure_internal_hooks(&exports)?;
-        let registrations = self.change_hook_registrations()?;
+        let registrations = self.ensure_internal_hooks(&exports)?;
         let mut report = ChangeHookCycleReport::default();
         for registration in registrations {
             // One registration stuck on unfixable data (e.g. an artifact whose
@@ -79,7 +78,13 @@ impl PluginEndpoints<'_> {
         Ok(report)
     }
 
-    fn ensure_internal_hooks(&self, exports: &[PublishedBackgroundExport]) -> Result<()> {
+    /// Brings the hook set in line with the desired scope and returns the live
+    /// registrations. Unchanged hooks are not rewritten; the list is re-read only
+    /// when something was registered or removed.
+    fn ensure_internal_hooks(
+        &self,
+        exports: &[PublishedBackgroundExport],
+    ) -> Result<Vec<ChangeHookRegistration>> {
         let roots = match self.app.semantic.execute(
             SemanticOperation::ProjectRoots,
             &InvocationControl::sixty_seconds(),
@@ -87,73 +92,65 @@ impl PluginEndpoints<'_> {
             SemanticResult::ProjectRoots(roots) => roots,
             result => return Err(semantic_result_error("project roots", result)),
         };
+        let mut desired = Vec::new();
         for root in &roots {
-            self.register_hook(
+            desired.push((
                 format!("{VECTOR_HOOK_PREFIX}{root}"),
-                root.clone(),
-                BTreeSet::new(),
-            )?;
+                ChangeHookScope {
+                    project_root: root.clone(),
+                    entity_kinds: BTreeSet::new(),
+                },
+            ));
             for export in exports.iter().filter(external_storage_export) {
                 let BackgroundExportKind::StorageTrigger { entity_kinds, .. } = &export.kind else {
                     continue;
                 };
-                self.register_hook(
+                desired.push((
                     format!(
                         "{STORAGE_HOOK_PREFIX}{}:{}:{}",
                         export.plugin_id, export.export_id, root
                     ),
-                    root.clone(),
-                    entity_kinds.iter().cloned().collect(),
-                )?;
+                    ChangeHookScope {
+                        project_root: root.clone(),
+                        entity_kinds: entity_kinds.iter().cloned().collect(),
+                    },
+                ));
             }
         }
-        let desired = roots
+        let mut registrations = self.change_hook_registrations()?;
+        let mut changed = false;
+        {
+            let current = registrations
+                .iter()
+                .map(|registration| (registration.hook_name.as_str(), &registration.scope))
+                .collect::<HashMap<_, _>>();
+            for (hook_name, scope) in &desired {
+                if current.get(hook_name.as_str()) == Some(&scope) {
+                    continue;
+                }
+                self.register_hook(hook_name.clone(), scope.clone())?;
+                changed = true;
+            }
+        }
+        let wanted = desired
             .iter()
-            .flat_map(|root| {
-                let vector = format!("{VECTOR_HOOK_PREFIX}{root}");
-                let storage = exports
-                    .iter()
-                    .filter(|export| {
-                        matches!(export.kind, BackgroundExportKind::StorageTrigger { .. })
-                    })
-                    .map(move |export| {
-                        format!(
-                            "{STORAGE_HOOK_PREFIX}{}:{}:{root}",
-                            export.plugin_id, export.export_id
-                        )
-                    });
-                std::iter::once(vector).chain(storage)
-            })
-            .collect::<BTreeSet<_>>();
-        let registrations = match self.app.semantic.execute(
-            SemanticOperation::ChangeHookRegistrations,
-            &InvocationControl::sixty_seconds(),
-        )? {
-            SemanticResult::ChangeHookRegistrations(registrations) => registrations,
-            result => return Err(semantic_result_error("change hook registrations", result)),
-        };
-        for registration in registrations {
-            if !desired.contains(&registration.hook_name) {
-                self.deregister_hook(registration.hook_name)?;
+            .map(|(hook_name, _)| hook_name.as_str())
+            .collect::<HashSet<_>>();
+        for registration in &registrations {
+            if !wanted.contains(registration.hook_name.as_str()) {
+                self.deregister_hook(registration.hook_name.clone())?;
+                changed = true;
             }
         }
-        Ok(())
+        if changed {
+            registrations = self.change_hook_registrations()?;
+        }
+        Ok(registrations)
     }
 
-    fn register_hook(
-        &self,
-        hook_name: String,
-        project_root: String,
-        entity_kinds: BTreeSet<String>,
-    ) -> Result<()> {
+    fn register_hook(&self, hook_name: String, scope: ChangeHookScope) -> Result<()> {
         let result = self.app.semantic.execute(
-            SemanticOperation::RegisterChangeHook {
-                hook_name,
-                scope: ChangeHookScope {
-                    project_root,
-                    entity_kinds,
-                },
-            },
+            SemanticOperation::RegisterChangeHook { hook_name, scope },
             &InvocationControl::sixty_seconds(),
         )?;
         if matches!(result, SemanticResult::ChangeHookRegistration(_)) {
