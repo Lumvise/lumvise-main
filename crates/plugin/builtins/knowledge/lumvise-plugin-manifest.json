@@ -15679,7 +15679,7 @@
     {
       "id": "search_documents",
       "name": "Search document content",
-      "description": "Return up to 10 relevant independent documents ranked by title, content, grouping path and tags, with a query and optional project/kind scope. Inspect returned mode rather than assuming vector retrieval. Results include standalone reports even when no source element is selected. Use list_documents for a complete inventory.",
+      "description": "Search up to 10 independent documents by ID, title, content, path or tags. Each result includes its numeric score. Use project_root and document_id together to identify a document across projects. Inspect mode to distinguish lexical and vector retrieval. Use list_documents for a complete inventory.",
       "kind": "mcp_tool",
       "input_schema": {
         "type": "object",
@@ -15714,8 +15714,7 @@
         "required": [
           "documents",
           "total",
-          "mode",
-          "scores"
+          "mode"
         ],
         "properties": {
           "documents": {
@@ -15733,7 +15732,8 @@
                 "tags",
                 "metadata",
                 "status",
-                "revision"
+                "revision",
+                "score"
               ],
               "properties": {
                 "document_id": {
@@ -16119,6 +16119,9 @@
                 },
                 "expires_at": {
                   "type": "string"
+                },
+                "score": {
+                  "type": "number"
                 }
               },
               "additionalProperties": false
@@ -16129,12 +16132,6 @@
           },
           "mode": {
             "type": "string"
-          },
-          "scores": {
-            "type": "object",
-            "additionalProperties": {
-              "type": "number"
-            }
           }
         },
         "additionalProperties": false
@@ -16144,7 +16141,7 @@
     {
       "id": "document.search",
       "name": "Assistant document search",
-      "description": "Return up to 10 relevant independent documents ranked by title, content, grouping path and tags, with a query and optional project/kind scope. Inspect returned mode rather than assuming vector retrieval. Results include standalone reports even when no source element is selected. Use list_documents for a complete inventory.",
+      "description": "Search up to 10 independent documents by ID, title, content, path or tags. Each result includes its numeric score. Use project_root and document_id together to identify a document across projects. Inspect mode to distinguish lexical and vector retrieval. Use list_documents for a complete inventory.",
       "kind": "scoped_mcp_tool",
       "scope": "assistant_session",
       "input_schema": {
@@ -16189,8 +16186,7 @@
         "required": [
           "documents",
           "total",
-          "mode",
-          "scores"
+          "mode"
         ],
         "properties": {
           "documents": {
@@ -16208,7 +16204,8 @@
                 "tags",
                 "metadata",
                 "status",
-                "revision"
+                "revision",
+                "score"
               ],
               "properties": {
                 "document_id": {
@@ -16594,6 +16591,9 @@
                 },
                 "expires_at": {
                   "type": "string"
+                },
+                "score": {
+                  "type": "number"
                 }
               },
               "additionalProperties": false
@@ -16604,12 +16604,6 @@
           },
           "mode": {
             "type": "string"
-          },
-          "scores": {
-            "type": "object",
-            "additionalProperties": {
-              "type": "number"
-            }
           }
         },
         "additionalProperties": false

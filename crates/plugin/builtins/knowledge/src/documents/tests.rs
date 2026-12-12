@@ -11,6 +11,8 @@ mod generated;
 mod indexed;
 #[path = "tests/maintenance.rs"]
 mod maintenance;
+#[path = "tests/search.rs"]
+mod search;
 #[path = "tests/spaces.rs"]
 mod spaces;
 
@@ -393,9 +395,9 @@ fn semantic_document_search_finds_related_content_without_a_literal_query_match(
         .unwrap();
     assert_eq!(found["mode"], "vector");
     assert_eq!(found["documents"][0]["document_id"], "overview");
-    assert_eq!(found["scores"]["overview"], 1.0);
+    assert_eq!(found["documents"][0]["score"], 1.0);
     assert_eq!(found["documents"].as_array().unwrap().len(), 1);
-    assert!(found["scores"].get("weather").is_none());
+    assert!(found.get("scores").is_none());
 }
 
 #[test]
@@ -441,7 +443,15 @@ fn signed_document_exports_publish_revision_and_search_score_contracts() {
             .unwrap()
             .contains(&json!("expected_revision"))
     );
-    assert!(search.output_schema["properties"].get("scores").is_some());
+    let item = &search.output_schema["properties"]["documents"]["items"];
+    assert_eq!(item["properties"]["score"]["type"], "number");
+    assert!(
+        item["required"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("score"))
+    );
+    assert!(search.output_schema["properties"].get("scores").is_none());
     assert!(
         manifest
             .exports

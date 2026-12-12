@@ -1,4 +1,9 @@
-use std::{cmp::Ordering, collections::BTreeMap, sync::Mutex};
+//! Knowledge search owns query embedding, artifact scoring and the final merge.
+//! Document discovery and access checks remain in the document owner.
+
+mod cache;
+use cache::SearchCache;
+use std::{cmp::Ordering, collections::BTreeMap, sync::Arc};
 
 use lumvise_plugin_sdk::{PluginContext, PluginError};
 use serde::{Deserialize, Serialize};
@@ -6,18 +11,15 @@ use serde_json::{Value, json};
 
 use crate::{KnowledgeArtifact, artifact, artifact::SearchRequest, outdated, storage};
 
-const EMBED_BATCH_SIZE: usize = 64;
+pub(crate) const EMBED_BATCH_SIZE: usize = 64;
 // Match neural.embed's input contract without dropping long artifact content.
 const EMBED_TEXT_BYTES: usize = 32 * 1024;
 const EMBED_REQUEST_BYTES: usize = 256 * 1024;
 // Related fixture hits score 0.60–0.80; the reported unrelated requirements score 0.53.
-const MIN_SEARCH_RELEVANCE_SCORE: f32 = 0.60;
+pub(crate) const MIN_SEARCH_RELEVANCE_SCORE: f32 = 0.60;
 
-#[derive(Deserialize)]
-struct DocumentSearchResults {
-    mode: String,
-    documents: Vec<lumvise_contracts::KnowledgeDocument>,
-    scores: BTreeMap<String, f32>,
+pub(crate) fn query_embedding(query: &str, context: &mut PluginContext<'_>) -> Option<Vec<f32>> {
+    embed(context, &[query], "query")?.pop()
 }
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -30,24 +32,24 @@ struct KnowledgeTextVector {
 /// Owns derived vectors for this plugin process. Artifact reads still authorize every search.
 #[derive(Default)]
 pub(crate) struct KnowledgeSearchVectors {
-    records: Mutex<BTreeMap<String, Option<KnowledgeTextVector>>>,
+    records: SearchCache<KnowledgeTextVector, { 48 * 1024 * 1024 }>,
+    pub(crate) documents: SearchCache<crate::documents::DocumentText, { 16 * 1024 * 1024 }>,
 }
 
 impl KnowledgeSearchVectors {
     pub(crate) fn rank_texts(
         &self,
-        query: &str,
-        texts: &[(String, String)],
+        query: &[f32],
+        texts: &[(&str, &str)],
         context: &mut PluginContext<'_>,
     ) -> Option<BTreeMap<String, f32>> {
-        let query = embed(context, &[query], "query")?.pop()?;
         let mut scores = BTreeMap::new();
         let missing = texts
             .iter()
-            .filter(|(id, text)| !self.append_cached_score(id, text, &query, context, &mut scores))
+            .filter(|(id, text)| !self.append_cached_score(id, text, query, context, &mut scores))
             .collect::<Vec<_>>();
         for batch in missing.chunks(EMBED_BATCH_SIZE) {
-            self.rank_missing(batch, &query, context, &mut scores)?;
+            self.rank_missing(batch, query, context, &mut scores)?;
         }
         Some(scores)
     }
@@ -75,18 +77,16 @@ impl KnowledgeSearchVectors {
 
     fn rank_missing(
         &self,
-        texts: &[&(String, String)],
+        texts: &[&(&str, &str)],
         query: &[f32],
         context: &mut PluginContext<'_>,
         scores: &mut BTreeMap<String, f32>,
     ) -> Option<()> {
-        let inputs = texts
-            .iter()
-            .map(|(_, text)| text.as_str())
-            .collect::<Vec<_>>();
+        let inputs = texts.iter().map(|(_, text)| *text).collect::<Vec<_>>();
         let embeddings = embed(context, &inputs, "document")?;
         let mut rows = Vec::new();
         for ((id, text), vector) in texts.iter().zip(embeddings) {
+            let id = (*id).to_owned();
             scores.insert(id.clone(), cosine(query, &vector)?);
             rows.push((
                 id.clone(),
@@ -107,31 +107,27 @@ impl KnowledgeSearchVectors {
         rows: Vec<(String, KnowledgeTextVector)>,
     ) -> Result<(), PluginError> {
         storage::put_rows(context, storage::VECTORS, &rows)?;
-        self.remember(rows);
+        for (id, record) in rows {
+            self.remember(&id, record);
+        }
         Ok(())
     }
 
-    fn find(
-        &self,
-        artifact_id: &str,
-        context: &mut PluginContext<'_>,
-    ) -> Option<KnowledgeTextVector> {
-        if let Some(cached) = self.records.lock().ok()?.get(artifact_id).cloned() {
-            return cached;
+    fn find(&self, id: &str, context: &mut PluginContext<'_>) -> Option<Arc<KnowledgeTextVector>> {
+        if let Some(cached) = self.records.get(id) {
+            return Some(cached);
         }
-        let stored = storage::get(context, storage::VECTORS, artifact_id).ok()?;
-        self.records
-            .lock()
-            .ok()?
-            .entry(artifact_id.to_owned())
-            .or_insert(stored)
-            .clone()
+        let stored = storage::get(context, storage::VECTORS, id).ok()??;
+        Some(self.remember(id, stored))
     }
 
-    fn remember(&self, rows: Vec<(String, KnowledgeTextVector)>) {
-        if let Ok(mut records) = self.records.lock() {
-            records.extend(rows.into_iter().map(|(id, vector)| (id, Some(vector))));
-        }
+    fn remember(&self, id: &str, record: KnowledgeTextVector) -> Arc<KnowledgeTextVector> {
+        let bytes = record.record_id.capacity()
+            + record.content_fingerprint.capacity()
+            + record.vector.capacity() * size_of::<f32>();
+        let record = Arc::new(record);
+        self.records.insert(id, record.clone(), bytes);
+        record
     }
 }
 
@@ -145,46 +141,29 @@ pub(crate) fn search(
         .into_iter()
         .filter(|item| artifact::filter_matches(item, request))
         .collect::<Vec<_>>();
-    let (mode, mut results) = vector_results(request, &artifacts, context, vectors)
+    let embedding = query_embedding(&request.query, context);
+    let (mode, mut results) = embedding
+        .as_deref()
+        .and_then(|query| vector_results(request, &artifacts, query, context, vectors))
         .unwrap_or_else(|| ("lexical", lexical_results(request, &artifacts)));
-    let document_mode = append_documents(request, context, vectors, &mut results)?;
+    let document_mode = crate::documents::append_search_hits(
+        request,
+        embedding.as_deref(),
+        context,
+        vectors,
+        &mut results,
+    )?;
     results.retain(|hit| {
         hit["score"].as_f64().unwrap_or_default() >= f64::from(MIN_SEARCH_RELEVANCE_SCORE)
     });
-    results.sort_by(|left, right| result_order(left, right, &request.query));
+    let query = request.query.trim().to_lowercase();
+    results.sort_by(|left, right| result_order(left, right, &query));
     results.truncate(request.limit.unwrap_or(20));
     mark_results(context, &artifacts, &mut results);
     let mode = document_mode
-        .filter(|document_mode| document_mode != mode)
+        .filter(|document_mode| *document_mode != mode)
         .map_or(mode, |_| "mixed");
     Ok(json!({"mode": mode, "results": results}))
-}
-
-fn append_documents(
-    request: &SearchRequest,
-    context: &mut PluginContext<'_>,
-    vectors: &KnowledgeSearchVectors,
-    results: &mut Vec<Value>,
-) -> Result<Option<String>, PluginError> {
-    if request.semantic_element_id.is_some() || request.knowledge_type.is_some() {
-        return Ok(None);
-    }
-    let output = crate::documents::invoke(
-        "search_documents",
-        json!({
-            "query":request.query, "project_root":request.project_root, "include_inactive":request.include_inactive.unwrap_or(false)
-        }),
-        context,
-        vectors,
-    )?;
-    let documents: DocumentSearchResults = crate::parse(output, "ranked Knowledge documents")?;
-    results.extend(documents.documents.iter().map(|document| json!({
-        "kind":"document", "document_id":document.document_id, "project_root":document.project_root,
-        "semantic_element_id":document.semantic_element_id, "document_kind":document.document_kind,
-        "title":document.title, "status":document.lifecycle.status,
-        "score":documents.scores.get(&document.document_id).copied().unwrap_or_default()
-    })));
-    Ok(Some(documents.mode))
 }
 
 /// Marks only the returned hits, so anchor lookups scale with the result limit, not the candidates.
@@ -234,27 +213,29 @@ fn artifacts_for_search(
 fn vector_results(
     request: &SearchRequest,
     artifacts: &[KnowledgeArtifact],
+    query: &[f32],
     context: &mut PluginContext<'_>,
     vectors: &KnowledgeSearchVectors,
 ) -> Option<(&'static str, Vec<Value>)> {
-    let texts = artifacts
-        .iter()
-        .map(|artifact| (artifact.artifact_id.clone(), searchable_text(artifact)))
-        .collect::<Vec<_>>();
-    let scores = vectors.rank_texts(&request.query, &texts, context)?;
-    // Literal title/tag/content matches must remain discoverable even when
-    // an embedding model ranks unrelated records above them.
-    let results = artifacts
-        .iter()
-        .filter_map(|artifact| {
-            scores.get(&artifact.artifact_id).map(|score| {
-                result(
-                    artifact,
-                    score.max(lexical_score(artifact, &request.query).unwrap_or_default()),
-                )
-            })
-        })
-        .collect();
+    let mut results = Vec::new();
+    for batch in artifacts.chunks(EMBED_BATCH_SIZE) {
+        let texts = batch.iter().map(searchable_text).collect::<Vec<_>>();
+        let inputs = batch
+            .iter()
+            .zip(&texts)
+            .map(|(artifact, text)| (artifact.artifact_id.as_str(), text.as_str()))
+            .collect::<Vec<_>>();
+        let scores = vectors.rank_texts(query, &inputs, context)?;
+        // Literal title/tag/content matches must remain discoverable even when
+        // an embedding model ranks unrelated records above them.
+        for artifact in batch {
+            let lexical = lexical_score(artifact, &request.query).unwrap_or_default();
+            let score = scores.get(&artifact.artifact_id)?.max(lexical);
+            if score >= MIN_SEARCH_RELEVANCE_SCORE {
+                results.push(result(artifact, score));
+            }
+        }
+    }
     Some(("vector", results))
 }
 
@@ -512,20 +493,19 @@ fn cosine(left: &[f32], right: &[f32]) -> Option<f32> {
 }
 
 fn lexical_score(artifact: &KnowledgeArtifact, query: &str) -> Option<f32> {
-    let query = query.trim().to_ascii_lowercase();
-    let title = artifact.title.to_ascii_lowercase();
-    let content = artifact.content.to_ascii_lowercase();
-    if title == query {
+    let query = query.trim().to_lowercase();
+    let title = artifact.title.to_lowercase();
+    if title.trim() == query || artifact.artifact_id.to_lowercase() == query {
         return Some(1.0);
     }
     if title.contains(&query) {
         return Some(0.8);
     }
-    if content.contains(&query)
+    if artifact.content.to_lowercase().contains(&query)
         || artifact
             .tags
             .iter()
-            .any(|tag| tag.to_ascii_lowercase().contains(&query))
+            .any(|tag| tag.to_lowercase().contains(&query))
     {
         return Some(MIN_SEARCH_RELEVANCE_SCORE);
     }
@@ -556,14 +536,19 @@ fn result(artifact: &KnowledgeArtifact, score: f32) -> Value {
 fn result_order(left: &Value, right: &Value, query: &str) -> Ordering {
     let left_score = left["score"].as_f64().unwrap_or_default();
     let right_score = right["score"].as_f64().unwrap_or_default();
-    let exact_title = |hit: &Value| {
-        hit["title"]
-            .as_str()
-            .is_some_and(|title| title.eq_ignore_ascii_case(query.trim()))
+    let exact = |hit: &Value| {
+        ["title", "document_id", "artifact_id"].iter().any(|key| {
+            hit[*key].as_str().is_some_and(|text| {
+                text.trim()
+                    .chars()
+                    .flat_map(char::to_lowercase)
+                    .eq(query.chars())
+            })
+        })
     };
-    right_score
-        .total_cmp(&left_score)
-        .then_with(|| exact_title(right).cmp(&exact_title(left)))
+    exact(right)
+        .cmp(&exact(left))
+        .then_with(|| right_score.total_cmp(&left_score))
         .then_with(|| {
             left["artifact_id"]
                 .as_str()

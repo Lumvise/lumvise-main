@@ -53,10 +53,12 @@ fn warm_search_observes_edits_and_rechecks_artifact_access() {
 fn rebuilding_vectors_replaces_the_warm_search_cache() {
     let workspace = tempfile::tempdir().unwrap();
     let broker = Arc::new(MemoryStorageBroker::default());
-    broker.put_knowledge("note", "file:note", "Note");
+    // An exact literal hit would mask a stale vector with a perfect lexical score.
+    broker.put_knowledge("other", "file:source", "Architecture");
     let system = start_packaged_knowledge(&workspace, broker.clone());
-    search_note(&system);
+    assert_eq!(search_note(&system)["results"][0]["artifact_id"], "other");
     *broker.embedding_vector.lock().unwrap() = Some(vec![0.0, 1.0]);
+    assert_eq!(search_note(&system)["results"], serde_json::json!([]));
     let rebuilt = invoke_value(
         &system,
         REBUILD_EXPORT_ID,
@@ -108,4 +110,22 @@ fn long_unicode_artifacts_and_large_batches_keep_vector_search() {
         batches.len() >= 3,
         "query plus at least two bounded artifact batches"
     );
+}
+
+#[test]
+fn signed_search_finds_exact_identifiers_and_unicode_titles_without_embeddings() {
+    let workspace = tempfile::tempdir().unwrap();
+    let broker = Arc::new(MemoryStorageBroker::default());
+    broker.put_knowledge("decision-42", "file:source", "Änderungsplan");
+    broker.deny("neural.embed");
+    let system = start_packaged_knowledge(&workspace, broker);
+    for query in ["DECISION-42", "änderungsplan"] {
+        let reply = invoke_value(
+            &system,
+            SEARCH_EXPORT_ID,
+            serde_json::json!({"query":query, "project_root":"/work/demo", "limit":1}),
+        );
+        assert_eq!(reply["mode"], "lexical");
+        assert_eq!(reply["results"][0]["artifact_id"], "decision-42");
+    }
 }

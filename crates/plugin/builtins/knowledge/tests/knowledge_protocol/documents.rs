@@ -276,6 +276,9 @@ fn independent_documents_round_trip_through_the_real_protobuf_process() {
         json!({"project_root": "/project", "query": "architecture"}),
     );
     assert_eq!(search["documents"][0]["document_id"], "report:independent");
+    assert!(search["documents"][0]["score"].is_number());
+    assert!(search.get("scores").is_none());
+    assert_eq!(process.call("get_document", identity.clone()), updated);
     // Create publishes its project root and then its pointer; the update publishes only its pointer.
     assert_eq!(broker.plugin_invoke_count("ingest_index_batch"), 3);
     let mut removal = identity;

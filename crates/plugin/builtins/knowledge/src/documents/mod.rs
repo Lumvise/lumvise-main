@@ -149,6 +149,7 @@ pub(crate) use publication::accepted_reference as publication_reference;
 pub(crate) use schema::{
     EXPORTS, description, input_schema, output_schema, record as record_schema,
 };
+pub(crate) use search::{DocumentText, append_search_hits};
 
 pub(crate) fn invoke(
     export_id: &str,

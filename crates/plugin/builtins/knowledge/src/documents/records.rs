@@ -268,7 +268,7 @@ pub(super) fn list(
     Ok(documents)
 }
 
-fn project_roots(
+pub(super) fn project_roots(
     context: &mut PluginContext<'_>,
     root: Option<&str>,
 ) -> Result<Vec<String>, PluginError> {
@@ -297,8 +297,7 @@ pub(super) fn project_document_records(
     root: &str,
     include_deleted: bool,
 ) -> Result<Vec<KnowledgeDocument>, PluginError> {
-    let mut elements = project_elements(context, root, include_deleted)?;
-    super::spaces::filter_elements(context, root, &mut elements)?;
+    let elements = visible_elements(context, root, include_deleted)?;
     let artifacts = read_indexed_bodies(context, &elements)?;
     let decoder = Decoder::new(&artifacts, &elements);
     elements
@@ -311,6 +310,16 @@ pub(super) fn project_document_records(
         })
         .filter_map(|element| decoder.decode(element).transpose())
         .collect()
+}
+
+pub(super) fn visible_elements(
+    context: &mut PluginContext<'_>,
+    root: &str,
+    include_deleted: bool,
+) -> Result<Vec<Value>, PluginError> {
+    let mut elements = project_elements(context, root, include_deleted)?;
+    super::spaces::filter_elements(context, root, &mut elements)?;
+    Ok(elements)
 }
 
 pub(super) fn project_elements(
@@ -367,9 +376,9 @@ pub(super) fn captured_records(
     Ok((elements, artifacts))
 }
 
-fn read_indexed_bodies(
+pub(super) fn read_indexed_bodies<'a>(
     context: &mut PluginContext<'_>,
-    elements: &[Value],
+    elements: impl IntoIterator<Item = &'a Value>,
 ) -> Result<Vec<Value>, PluginError> {
     let mut artifact_ids = HashSet::new();
     for element in elements {

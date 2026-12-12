@@ -58,7 +58,7 @@ pub(crate) fn description(id: &str) -> Option<&'static str> {
             "List independent documents in an exact project, optionally filtered by document_kind, query and include_inactive. Without a project, list accessible source projects and exclude private document spaces. Reports do not need source anchors; private spaces require an explicit authorized scope.",
         ),
         "search_documents" | "document.search" => Some(
-            "Return up to 10 relevant independent documents ranked by title, content, grouping path and tags, with a query and optional project/kind scope. Inspect returned mode rather than assuming vector retrieval. Results include standalone reports even when no source element is selected. Use list_documents for a complete inventory.",
+            "Search up to 10 independent documents by ID, title, content, path or tags. Each result includes its numeric score. Use project_root and document_id together to identify a document across projects. Inspect mode to distinguish lexical and vector retrieval. Use list_documents for a complete inventory.",
         ),
         "delete_document" | "document.delete" => Some(
             "Remove the document revision you read in its exact project scope. Pass expected_revision and expected_semantic_element_id from that read; stale deletion fails. Reuse operation_id only for an identical retry. A minimal deletion identity remains; wanted historical content follows retention and pins. Removing a citation target never implicitly deletes another report.",
@@ -231,6 +231,16 @@ pub(crate) fn record() -> Value {
     )
 }
 
+fn scored_record() -> Value {
+    let mut schema = record();
+    schema["properties"]["score"] = json!({"type": "number"});
+    schema["required"]
+        .as_array_mut()
+        .expect("required document fields")
+        .push(json!("score"));
+    schema
+}
+
 pub(crate) fn output_schema(id: &str) -> Option<Value> {
     if let Some(schema) = super::hooks::output_schema(id) {
         return Some(schema);
@@ -251,8 +261,8 @@ pub(crate) fn output_schema(id: &str) -> Option<Value> {
             json!({"documents": {"type": "array", "items": record()}, "total": {"type": "integer"}}),
         )),
         "search_documents" | "document.search" => Some(object(
-            &["documents", "total", "mode", "scores"],
-            json!({"documents": {"type": "array", "items": record()}, "total": {"type": "integer"}, "mode": {"type": "string"}, "scores": {"type": "object", "additionalProperties": {"type": "number"}}}),
+            &["documents", "total", "mode"],
+            json!({"documents": {"type": "array", "items": scored_record()}, "total": {"type": "integer"}, "mode": {"type": "string"}}),
         )),
         "delete_document" | "document.delete" => Some(object(
             &["document_id", "deleted"],

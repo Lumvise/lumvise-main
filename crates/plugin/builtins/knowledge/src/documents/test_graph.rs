@@ -43,12 +43,19 @@ pub(crate) struct FakeDocumentGraph {
 #[derive(Default)]
 pub(crate) struct FakeDocumentEmbeddings {
     pub(crate) enabled: bool,
+    pub(crate) queries: usize,
+    pub(crate) documents: usize,
 }
 
 impl FakeDocumentEmbeddings {
-    fn embed(&self, input: &Value) -> Result<Value, PluginError> {
+    fn embed(&mut self, input: &Value) -> Result<Value, PluginError> {
         if !self.enabled {
             return Err(PluginError::unknown_capability("neural.embed"));
+        }
+        match input["task"].as_str() {
+            Some("query") => self.queries += 1,
+            Some("document") => self.documents += input["texts"].as_array().unwrap().len(),
+            other => panic!("unexpected embedding task {other:?}, expected query or document"),
         }
         let vectors = input["texts"]
             .as_array()
@@ -56,7 +63,9 @@ impl FakeDocumentEmbeddings {
             .iter()
             .map(|text| {
                 let text = text.as_str().unwrap();
-                if text.contains("pipeline") || text.contains("connections") {
+                if text.contains("secondary") {
+                    vec![0.8, 0.6]
+                } else if text.contains("pipeline") || text.contains("connections") {
                     vec![1.0, 0.0]
                 } else {
                     vec![0.0, 1.0]
