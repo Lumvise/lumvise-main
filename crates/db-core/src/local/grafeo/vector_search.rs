@@ -6,7 +6,7 @@ use crate::domain::vector_search::{
 use crate::local::grafeo::committed_columns::CommittedPropertyRows;
 use crate::local::grafeo::graph_reads::{CommittedGraph, GrafeoResult};
 use crate::local::grafeo::graph_rows::{
-    artifact_is_current_in_project, semantic_element_by_id_selective,
+    artifact_is_current_in_project, project_member_ids, semantic_element_by_id_selective,
 };
 use crate::local::grafeo::semantic_storage::SemanticStorage;
 use crate::{Result, VectorSearchResult};
@@ -54,6 +54,7 @@ impl<'db> SemanticStorage<'db> {
     ///
     /// Candidates are scored once and retained in a bounded heap, so ranking
     /// memory is proportional to `k` rather than the number of stored vectors.
+    /// Example: `storage.search_artifact_text_vectors("/project", &query, 10, "engine", None)?`.
     pub fn search_artifact_text_vectors(
         &self,
         project_root: &str,
@@ -62,19 +63,18 @@ impl<'db> SemanticStorage<'db> {
         engine_id: &str,
         model: Option<&str>,
     ) -> Result<Vec<VectorSearchResult>> {
+        self.check_active()?;
         validate_search_input(project_root, query, k)?;
         self.graph.read(|graph| {
             let snapshot = graph.committed_snapshot()?;
-            let node_ids = snapshot
-                .nodes_by_label(ARTIFACT_VECTOR_LABEL, snapshot.view())
-                .db()?;
+            let node_ids = project_artifact_vector_node_ids(graph, &snapshot, project_root)?;
             let candidates = vector_candidates_from_properties(
                 &snapshot,
                 &node_ids,
                 "artifact_id",
                 None,
-                engine_id,
-                model,
+                (engine_id, model),
+                || self.check_active(),
                 |id, _| artifact_is_current_in_project(graph, project_root, id),
             )?;
             Ok(top_k(candidates, query, k))
@@ -82,6 +82,7 @@ impl<'db> SemanticStorage<'db> {
     }
 
     /// Returns the exact cosine top-k semantic element-name vectors in one project.
+    /// Example: `storage.search_element_name_vectors("/project", &query, 10, "engine", None)?`.
     pub fn search_element_name_vectors(
         &self,
         project_root: &str,
@@ -90,18 +91,23 @@ impl<'db> SemanticStorage<'db> {
         engine_id: &str,
         model: Option<&str>,
     ) -> Result<Vec<VectorSearchResult>> {
+        self.check_active()?;
         validate_search_input(project_root, query, k)?;
         self.graph.read(|graph| {
             let snapshot = graph.committed_snapshot()?;
-            let node_ids =
-                project_vector_node_ids(graph, &snapshot, ELEMENT_NAME_VECTOR_LABEL, project_root)?;
+            let node_ids = project_labeled_node_ids(
+                graph,
+                &snapshot,
+                ELEMENT_NAME_VECTOR_LABEL,
+                project_root,
+            )?;
             let candidates = vector_candidates_from_properties(
                 &snapshot,
                 &node_ids,
                 "semantic_element_id",
                 None,
-                engine_id,
-                model,
+                (engine_id, model),
+                || self.check_active(),
                 |id, _| {
                     Ok(semantic_element_by_id_selective(graph, id)?
                         .is_some_and(|element| element.project_root == project_root))
@@ -115,6 +121,7 @@ impl<'db> SemanticStorage<'db> {
     ///
     /// A vector is a candidate only while the element is active in `project_root`
     /// and its stored fingerprint equals the element's current fingerprint.
+    /// Example: `storage.search_element_text_vectors("/project", &query, 10, "engine", None)?`.
     pub fn search_element_text_vectors(
         &self,
         project_root: &str,
@@ -123,18 +130,23 @@ impl<'db> SemanticStorage<'db> {
         engine_id: &str,
         model: Option<&str>,
     ) -> Result<Vec<VectorSearchResult>> {
+        self.check_active()?;
         validate_search_input(project_root, query, k)?;
         self.graph.read(|graph| {
             let snapshot = graph.committed_snapshot()?;
-            let node_ids =
-                project_vector_node_ids(graph, &snapshot, ELEMENT_TEXT_VECTOR_LABEL, project_root)?;
+            let node_ids = project_labeled_node_ids(
+                graph,
+                &snapshot,
+                ELEMENT_TEXT_VECTOR_LABEL,
+                project_root,
+            )?;
             let candidates = vector_candidates_from_properties(
                 &snapshot,
                 &node_ids,
                 "semantic_element_id",
                 Some("content_fingerprint"),
-                engine_id,
-                model,
+                (engine_id, model),
+                || self.check_active(),
                 |id, fingerprint| {
                     Ok(
                         semantic_element_by_id_selective(graph, id)?.is_some_and(|element| {
@@ -149,9 +161,8 @@ impl<'db> SemanticStorage<'db> {
     }
 }
 
-/// Vector nodes of `label` that belong to `project_root`. Only ids are read here, so other
-/// projects' vectors are never loaded; uncommitted nodes stay out through the committed snapshot.
-fn project_vector_node_ids(
+/// Intersect the project index with the committed label to avoid reading node payloads.
+fn project_labeled_node_ids(
     graph: &GrafeoDB,
     snapshot: &Snapshot,
     label: &str,
@@ -170,18 +181,61 @@ fn project_vector_node_ids(
         .collect())
 }
 
+fn project_artifact_vector_node_ids(
+    graph: &GrafeoDB,
+    snapshot: &Snapshot,
+    project_root: &str,
+) -> Result<Vec<NodeId>> {
+    let element_ids = project_member_ids(graph, project_root, true)?;
+    let managed_ids = managed_project_artifact_ids(graph, snapshot, project_root)?;
+    let mut matched = HashSet::new();
+    for (property, identities) in [
+        ("semantic_element_id", element_ids),
+        ("artifact_id", managed_ids),
+    ] {
+        for id in identities {
+            matched.extend(
+                graph
+                    .find_nodes_by_property(property, &GrafeoValue::from(id))
+                    .db()?,
+            );
+        }
+    }
+    Ok(snapshot
+        .nodes_by_label(ARTIFACT_VECTOR_LABEL, snapshot.view())
+        .db()?
+        .into_iter()
+        .filter(|id| matched.contains(id))
+        .collect())
+}
+
+fn managed_project_artifact_ids(
+    graph: &GrafeoDB,
+    snapshot: &Snapshot,
+    project_root: &str,
+) -> Result<HashSet<String>> {
+    // Managed artifacts may point to owners outside the project or to collected revisions.
+    let node_ids = project_labeled_node_ids(graph, snapshot, "SemanticArtifact", project_root)?;
+    let rows = snapshot
+        .node_properties_selective_batch(&node_ids, &["artifact_id".into()], snapshot.view())
+        .db()?
+        .committed_nodes(snapshot, &node_ids)?;
+    Ok(rows
+        .iter()
+        .filter_map(|row| batch_string(row.get("artifact_id")))
+        .collect())
+}
+
 /// `extra_property` is one more string column handed to `include_record` next to the id.
 fn vector_candidates_from_properties(
     snapshot: &Snapshot,
     node_ids: &[NodeId],
     id_property: &str,
     extra_property: Option<&str>,
-    engine_id: &str,
-    model: Option<&str>,
+    embedding: (&str, Option<&str>),
+    check_active: impl Fn() -> Result<()>,
     include_record: impl Fn(&str, Option<&str>) -> Result<bool>,
 ) -> Result<Vec<(NodeId, String, Arc<[f32]>)>> {
-    #[cfg(test)]
-    LOADED_VECTOR_ROWS.with(|rows| rows.set(rows.get() + node_ids.len()));
     let mut keys: Vec<_> = vec![
         id_property.into(),
         "engine_id".into(),
@@ -189,33 +243,56 @@ fn vector_candidates_from_properties(
         VECTOR_PROPERTY.into(),
     ];
     keys.extend(extra_property.map(Into::into));
-    let rows = snapshot
-        .node_properties_selective_batch(node_ids, &keys, snapshot.view())
-        .db()?
-        .committed_nodes(snapshot, node_ids)?;
     let mut candidates = Vec::new();
-    for (row, node_id) in node_ids.iter().enumerate() {
-        let Some(properties) = rows.get(row) else {
-            continue;
-        };
-        let Some(id) = batch_string(properties.get(id_property)) else {
-            continue;
-        };
-        let extra = extra_property.and_then(|key| batch_string(properties.get(key)));
-        if batch_string(properties.get("engine_id")).as_deref() != Some(engine_id)
-            || batch_string(properties.get("model")).as_deref() != model.or(Some(""))
-            || !include_record(&id, extra.as_deref())?
-        {
-            continue;
-        }
-        let Some(GrafeoValue::Vector(vector)) = properties.get(VECTOR_PROPERTY) else {
-            continue;
-        };
-        if vector.iter().all(|value| value.is_finite()) {
-            candidates.push((*node_id, id, Arc::clone(vector)));
+    for batch in node_ids.chunks(256) {
+        check_active()?;
+        let rows = snapshot
+            .node_properties_selective_batch(batch, &keys, snapshot.view())
+            .db()?
+            .committed_nodes(snapshot, batch)?;
+        #[cfg(test)]
+        LOADED_VECTOR_ROWS.with(|loaded| loaded.set(loaded.get() + batch.len()));
+        for (&node_id, properties) in batch.iter().zip(&rows) {
+            let Some((id, vector)) = matching_vector_candidate(
+                |key| properties.get(key),
+                id_property,
+                extra_property,
+                embedding,
+                &include_record,
+            )?
+            else {
+                continue;
+            };
+            candidates.push((node_id, id, vector));
         }
     }
     Ok(candidates)
+}
+
+fn matching_vector_candidate<'row>(
+    property: impl Fn(&str) -> Option<&'row GrafeoValue>,
+    id_property: &str,
+    extra_property: Option<&str>,
+    (engine_id, model): (&str, Option<&str>),
+    include_record: impl Fn(&str, Option<&str>) -> Result<bool>,
+) -> Result<Option<(String, Arc<[f32]>)>> {
+    let Some(id) = batch_string(property(id_property)) else {
+        return Ok(None);
+    };
+    let extra = extra_property.and_then(|key| batch_string(property(key)));
+    if batch_string(property("engine_id")).as_deref() != Some(engine_id)
+        || batch_string(property("model")).as_deref() != model.or(Some(""))
+        || !include_record(&id, extra.as_deref())?
+    {
+        return Ok(None);
+    }
+    let Some(GrafeoValue::Vector(vector)) = property(VECTOR_PROPERTY) else {
+        return Ok(None);
+    };
+    Ok(vector
+        .iter()
+        .all(|value| value.is_finite())
+        .then(|| (id, Arc::clone(vector))))
 }
 
 fn batch_string(value: Option<&GrafeoValue>) -> Option<String> {
@@ -229,8 +306,11 @@ fn batch_string(value: Option<&GrafeoValue>) -> Option<String> {
 mod tests {
     use super::*;
     use crate::local::grafeo::graph_reads::CommittedGraph;
-    use crate::local::grafeo::graph_rows::string_property;
+    use crate::local::grafeo::graph_rows::{
+        artifact_vector_props, insert_artifact_node, string_property, upsert_artifact_vector_node,
+    };
     use crate::{ArtifactTextVector, SemanticArtifact, SemanticElement};
+    use lumvise_resource_routing::InvocationControl;
     use serde_json::json;
 
     #[test]
@@ -491,6 +571,133 @@ mod tests {
             .unwrap();
         assert_eq!(results.len(), 1);
         assert_eq!(results[0].id, "project-artifact");
+    }
+
+    #[test]
+    fn artifact_vector_search_loads_only_project_rows_including_managed_artifacts() {
+        let db = crate::local::runtime::DbCore::in_memory().unwrap();
+        let storage = db.storage_manager().semantic_storage();
+        seed_project_artifact_vectors(&storage);
+        seed_unrelated_artifact_vectors(&storage);
+
+        LOADED_VECTOR_ROWS.set(0);
+        let results = storage
+            .search_artifact_text_vectors("/project", &[1.0, 0.0], 10, "test", None)
+            .unwrap();
+        assert_eq!(
+            results
+                .iter()
+                .map(|result| result.id.as_str())
+                .collect::<Vec<_>>(),
+            ["a", "managed", "b", "c"]
+        );
+        assert_eq!(LOADED_VECTOR_ROWS.get(), 4);
+    }
+
+    fn seed_project_artifact_vectors(storage: &SemanticStorage<'_>) {
+        storage
+            .upsert_element(&element("project-owner", "Project"))
+            .unwrap();
+        let mut unrelated = element("other-owner", "Unrelated");
+        unrelated.project_root = "/unrelated".into();
+        storage.upsert_element(&unrelated).unwrap();
+        storage
+            .commit_graph_write(|graph, _, _| {
+                for (id, owner, vector) in [
+                    ("a", "project-owner", vec![1.0, 0.0]),
+                    ("managed", "other-owner", vec![0.9, 0.1]),
+                    ("b", "project-owner", vec![0.5, 0.5]),
+                    ("c", "project-owner", vec![0.0, 1.0]),
+                ] {
+                    let artifact = artifact(id, owner);
+                    let node_id = insert_artifact_node(graph, &artifact)?;
+                    if id == "managed" {
+                        graph.set_node_property(
+                            node_id,
+                            "project_root",
+                            GrafeoValue::from("/project"),
+                        )?;
+                    }
+                    upsert_artifact_vector_node(graph, &artifact, id, &vector_record(vector))?;
+                }
+                Ok(())
+            })
+            .unwrap();
+    }
+
+    fn seed_unrelated_artifact_vectors(storage: &SemanticStorage<'_>) {
+        let vector = vector_record(vec![1.0, 0.0]);
+        storage
+            .commit_graph_write(|graph, _, _| {
+                for index in 0..2_048 {
+                    let id = format!("unrelated-{index}");
+                    let artifact = artifact(&id, "other-owner");
+                    insert_artifact_node(graph, &artifact)?;
+                    graph.create_node_with_props(
+                        &[ARTIFACT_VECTOR_LABEL],
+                        artifact_vector_props(&artifact, &id, &vector)?,
+                    )?;
+                }
+                Ok(())
+            })
+            .unwrap();
+    }
+
+    #[test]
+    fn cancelled_vector_searches_return_before_loading_rows() {
+        let db = crate::local::runtime::DbCore::in_memory().unwrap();
+        let storage = db.storage_manager().semantic_storage();
+        seed_project_artifact_vectors(&storage);
+        seed_element_vectors_for_cancelled_searches(&storage);
+        let control = InvocationControl::sixty_seconds();
+        control.cancel();
+        let storage = storage.with_control(control);
+
+        LOADED_VECTOR_ROWS.set(0);
+        let query = &[1.0, 0.0];
+        for result in [
+            storage.search_artifact_text_vectors("/project", query, 10, "test", None),
+            storage.search_element_name_vectors("/project", query, 10, "test", None),
+            storage.search_element_text_vectors("/project", query, 10, "test", None),
+        ] {
+            assert!(matches!(
+                result,
+                Err(crate::DbError::InvalidValue { value, expected })
+                    if value == "cancelled invocation" && expected == "active invocation"
+            ));
+        }
+        assert_eq!(LOADED_VECTOR_ROWS.get(), 0);
+    }
+
+    fn seed_element_vectors_for_cancelled_searches(storage: &SemanticStorage<'_>) {
+        let mut section = element("section", "Section");
+        section.element_kind = "html_section".into();
+        let fingerprint = "fp1:0000000000000000:section";
+        section.content_fingerprint = Some(fingerprint.into());
+        storage.upsert_element(&section).unwrap();
+        storage
+            .store_element_name_vectors(
+                "/project",
+                &[crate::StoredSemanticElementNameVector {
+                    semantic_element_id: "section".into(),
+                    project_root: "/project".into(),
+                    source_text: "Section".into(),
+                    vector: vector_record(vec![1.0, 0.0]),
+                }],
+            )
+            .unwrap();
+        storage
+            .store_element_text_vectors(
+                "/project",
+                &[crate::StoredSemanticElementTextVector {
+                    semantic_element_id: "section".into(),
+                    project_root: "/project".into(),
+                    content_fingerprint: fingerprint.into(),
+                    chunk: 0,
+                    vector: vector_record(vec![1.0, 0.0]),
+                }],
+            )
+            .unwrap();
     }
 
     fn element(id: &str, name: &str) -> SemanticElement {
