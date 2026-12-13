@@ -646,4 +646,5 @@ fn storage_trigger_route_preserves_typed_batch_through_host_invoke_frame() {
     );
 }
 
+mod vector_chunks;
 mod vector_progress;

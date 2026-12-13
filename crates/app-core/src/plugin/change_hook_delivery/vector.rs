@@ -5,6 +5,7 @@ use lumvise_db_core::{
     ArtifactTextVector, ArtifactTextVectorizer, ChangeBatch, SemanticArtifact, SemanticElement,
     TextEmbeddingTask,
 };
+use std::collections::BTreeMap;
 
 const PROGRESS_GROUP_SIZE: usize = 16;
 type StoredVectorWork = (
@@ -106,31 +107,29 @@ impl PluginEndpoints<'_> {
         work: VectorWork,
         vectorizer: &dyn ArtifactTextVectorizer,
     ) -> Result<Option<EmbeddingBatch>> {
-        let texts = work.texts();
-        if texts.is_empty() {
+        let total = work.texts().len();
+        if total == 0 {
             return Ok(None);
         }
         let mut progress = self
             .app
             .plugin_host_services
             .activity()
-            .track_embeddings(root, texts.len());
-        let vectors = embed_work(vectorizer, &texts, &mut progress)?;
-        self.publish_vector_work(root, work, vectors, &progress)?;
+            .track_embeddings(root, total);
+        // One revision group can hold every element of a fresh index, so the
+        // dirty batch is not bounded; store each chunk as soon as it is embedded.
+        let chunks = work.into_chunks();
+        let last = chunks.len() - 1;
+        for (index, chunk) in chunks.into_iter().enumerate() {
+            let vectors = embed_work(vectorizer, &chunk.texts(), &mut progress)?;
+            if index == last {
+                progress.saving();
+            }
+            let (names, artifacts) = chunk.stored(vectors);
+            self.store_name_work(root, names)?;
+            self.store_artifact_work(root, artifacts)?;
+        }
         Ok(Some(progress))
-    }
-
-    fn publish_vector_work(
-        &self,
-        root: &str,
-        work: VectorWork,
-        vectors: Vec<ArtifactTextVector>,
-        progress: &EmbeddingBatch,
-    ) -> Result<()> {
-        progress.saving();
-        let (names, artifacts) = work.stored(vectors);
-        self.store_name_work(root, names)?;
-        self.store_artifact_work(root, artifacts)
     }
 
     fn store_name_work(
@@ -201,6 +200,39 @@ impl VectorWork {
             .map(|element| element.name.trim())
             .chain(self.artifacts.iter().filter_map(artifact_text))
             .collect()
+    }
+
+    /// Splits into chunks of at most `HOOK_BATCH_SIZE` elements, each with the
+    /// artifacts it owns; artifacts of unnamed owners trail in a final chunk.
+    fn into_chunks(mut self) -> Vec<Self> {
+        self.elements
+            .sort_by(|left, right| left.semantic_element_id.cmp(&right.semantic_element_id));
+        let mut owned = BTreeMap::<String, Vec<SemanticArtifact>>::new();
+        for artifact in self.artifacts {
+            owned
+                .entry(artifact.semantic_element_id.clone())
+                .or_default()
+                .push(artifact);
+        }
+        let mut chunks = self
+            .elements
+            .chunks(HOOK_BATCH_SIZE)
+            .map(|elements| Self {
+                artifacts: elements
+                    .iter()
+                    .filter_map(|element| owned.remove(&element.semantic_element_id))
+                    .flatten()
+                    .collect(),
+                elements: elements.to_vec(),
+            })
+            .collect::<Vec<_>>();
+        if !owned.is_empty() {
+            chunks.push(Self {
+                elements: Vec::new(),
+                artifacts: owned.into_values().flatten().collect(),
+            });
+        }
+        chunks
     }
 
     fn stored(self, vectors: Vec<ArtifactTextVector>) -> StoredVectorWork {
