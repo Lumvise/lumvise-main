@@ -58,7 +58,7 @@ impl ControlledTestInvoke for PluginSystem {
             format!("semantic-test-{export_id}"),
             "semantic-test-owner",
             PluginInvocationClass::Foreground,
-            std::time::Instant::now() + Duration::from_secs(3),
+            std::time::Instant::now() + Duration::from_secs(60),
         );
         self.invoke_controlled(PluginInvocationRequest::new(
             plugin_id, export_id, input, context,
@@ -598,12 +598,16 @@ pub fn signed_install(workspace: &Path, signing_key: &SigningKey) -> (PathBuf, I
     (archive, installed)
 }
 
+pub fn runtime_config() -> PluginRuntimeConfig {
+    let mut config =
+        PluginRuntimeConfig::default().with_controlled_test_deadline(Duration::from_secs(60));
+    // Parallel tests start many plugin processes at once; the 5 s default handshake fails under load.
+    config.handshake_timeout = Duration::from_secs(60);
+    config
+}
+
 pub fn system(broker: Arc<MemoryCapabilityBroker>) -> PluginSystem {
-    PluginSystem::with_broker_and_sandbox(
-        PluginRuntimeConfig::default().with_controlled_test_deadline(Duration::from_secs(60)),
-        broker,
-        Arc::new(TestSubprocessSandbox),
-    )
+    PluginSystem::with_broker_and_sandbox(runtime_config(), broker, Arc::new(TestSubprocessSandbox))
 }
 
 fn host_error(capability_id: &str, code: &str) -> HostCapabilityError {

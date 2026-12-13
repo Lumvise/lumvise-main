@@ -197,7 +197,7 @@ fn unscoped_artifact_context_uses_one_owner_and_preserves_all_records() {
     let inner = Arc::new(MemoryCapabilityBroker::default());
     let broker = Arc::new(ContextReadBroker::new(Arc::clone(&inner)));
     let runtime = PluginSystem::with_broker_and_sandbox(
-        PluginRuntimeConfig::default(),
+        crate::support::runtime_config(),
         broker.clone(),
         Arc::new(crate::support::TestSubprocessSandbox),
     );
@@ -278,7 +278,7 @@ fn unscoped_artifact_context_preserves_empty_and_unknown_roots() {
     let inner = Arc::new(MemoryCapabilityBroker::default());
     let broker = Arc::new(ContextReadBroker::new(Arc::clone(&inner)));
     let runtime = PluginSystem::with_broker_and_sandbox(
-        PluginRuntimeConfig::default(),
+        crate::support::runtime_config(),
         broker.clone(),
         Arc::new(crate::support::TestSubprocessSandbox),
     );
@@ -377,7 +377,7 @@ fn unscoped_artifact_context_rejects_project_mismatch() {
     test_broker.mismatch_structure_project = true;
     let broker = Arc::new(test_broker);
     let runtime = PluginSystem::with_broker_and_sandbox(
-        PluginRuntimeConfig::default(),
+        crate::support::runtime_config(),
         broker.clone(),
         Arc::new(crate::support::TestSubprocessSandbox),
     );
@@ -423,7 +423,7 @@ fn unscoped_artifact_context_rejects_revision_change_before_owner_structure() {
     test_broker.change_structure_revision = true;
     let broker = Arc::new(test_broker);
     let runtime = PluginSystem::with_broker_and_sandbox(
-        PluginRuntimeConfig::default(),
+        crate::support::runtime_config(),
         broker.clone(),
         Arc::new(crate::support::TestSubprocessSandbox),
     );
@@ -479,7 +479,7 @@ fn unscoped_artifact_context_rejects_final_revision_change() {
     test_broker.change_final_revision = true;
     let broker = Arc::new(test_broker);
     let runtime = PluginSystem::with_broker_and_sandbox(
-        PluginRuntimeConfig::default(),
+        crate::support::runtime_config(),
         broker.clone(),
         Arc::new(crate::support::TestSubprocessSandbox),
     );

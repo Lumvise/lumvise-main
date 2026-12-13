@@ -20,6 +20,8 @@ mod partition_replacement;
 mod provider_refresh;
 #[path = "semantic_protocol/revision_staging.rs"]
 mod revision_staging;
+#[path = "semantic_protocol/search_name_vectors.rs"]
+mod search_name_vectors;
 #[path = "semantic_protocol/snapshot_project.rs"]
 mod snapshot_project;
 #[path = "semantic_protocol/storage_triggers.rs"]
@@ -653,6 +655,7 @@ fn search_never_backfills_vectors_and_reports_index_readiness() {
         "file:parser"
     );
     assert_eq!(broker.row_count(PLUGIN_ID, "semantic_element_vectors"), 0);
+    assert!(broker.element_name_vectors("/work/demo").is_empty());
 
     let rebuild = success(support::run_rebuild(
         &runtime,

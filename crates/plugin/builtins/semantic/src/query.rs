@@ -265,24 +265,27 @@ fn vector_results(
         .map(|element| (element.semantic_element_id.as_str(), element))
         .collect::<HashMap<_, _>>();
     let mut best: HashMap<String, (f32, SemanticElement)> = HashMap::new();
-    for root in &candidate_roots {
+    let mut unlisted: BTreeMap<&str, Vec<(String, f32)>> = BTreeMap::new();
+    let mut has_vector_hits = false;
+    for root in &text_roots {
         let Some(hits) = vector_hits(
             context,
             "search_element_name_vectors",
             root,
             &query_vector,
-            candidates.len(),
+            text_limit,
             &embedded,
         ) else {
             return failed_vector_search();
         };
+        has_vector_hits |= !hits.is_empty();
         for (id, score) in hits {
-            if let Some(element) = elements_by_id.get(id.as_str()) {
-                keep_best(&mut best, score, element);
+            match elements_by_id.get(id.as_str()) {
+                Some(element) => keep_best(&mut best, score, element),
+                None => unlisted.entry(root).or_default().push((id, score)),
             }
         }
     }
-    let mut unlisted: BTreeMap<&str, Vec<(String, f32)>> = BTreeMap::new();
     for root in &text_roots {
         let Some(hits) = vector_hits(
             context,
@@ -307,6 +310,7 @@ fn vector_results(
         else {
             return failed_vector_search();
         };
+        has_vector_hits |= !hits.is_empty();
         let scores = hits
             .iter()
             .map(|(id, score)| (id.as_str(), *score))
@@ -326,7 +330,7 @@ fn vector_results(
         .collect::<Vec<_>>();
     if results.is_empty() {
         return VectorSearch {
-            index_state: "missing".into(),
+            index_state: if has_vector_hits { "ready" } else { "missing" }.into(),
             results: None,
         };
     }
