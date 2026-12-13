@@ -10,10 +10,14 @@ use crate::local::grafeo::graph_rows::{
 };
 use crate::local::grafeo::semantic_storage::SemanticStorage;
 use crate::{Result, VectorSearchResult};
-use grafeo::{NodeId, Snapshot, Value as GrafeoValue};
+use grafeo::{GrafeoDB, NodeId, Snapshot, Value as GrafeoValue};
 #[cfg(test)]
 use std::cell::Cell;
+use std::collections::HashSet;
 use std::sync::Arc;
+
+#[cfg(test)]
+thread_local! { static LOADED_VECTOR_ROWS: Cell<usize> = const { Cell::new(0) }; }
 
 fn top_k(
     candidates: impl IntoIterator<Item = (NodeId, String, Arc<[f32]>)>,
@@ -89,9 +93,8 @@ impl<'db> SemanticStorage<'db> {
         validate_search_input(project_root, query, k)?;
         self.graph.read(|graph| {
             let snapshot = graph.committed_snapshot()?;
-            let node_ids = snapshot
-                .nodes_by_label(ELEMENT_NAME_VECTOR_LABEL, snapshot.view())
-                .db()?;
+            let node_ids =
+                project_vector_node_ids(graph, &snapshot, ELEMENT_NAME_VECTOR_LABEL, project_root)?;
             let candidates = vector_candidates_from_properties(
                 &snapshot,
                 &node_ids,
@@ -123,9 +126,8 @@ impl<'db> SemanticStorage<'db> {
         validate_search_input(project_root, query, k)?;
         self.graph.read(|graph| {
             let snapshot = graph.committed_snapshot()?;
-            let node_ids = snapshot
-                .nodes_by_label(ELEMENT_TEXT_VECTOR_LABEL, snapshot.view())
-                .db()?;
+            let node_ids =
+                project_vector_node_ids(graph, &snapshot, ELEMENT_TEXT_VECTOR_LABEL, project_root)?;
             let candidates = vector_candidates_from_properties(
                 &snapshot,
                 &node_ids,
@@ -147,6 +149,27 @@ impl<'db> SemanticStorage<'db> {
     }
 }
 
+/// Vector nodes of `label` that belong to `project_root`. Only ids are read here, so other
+/// projects' vectors are never loaded; uncommitted nodes stay out through the committed snapshot.
+fn project_vector_node_ids(
+    graph: &GrafeoDB,
+    snapshot: &Snapshot,
+    label: &str,
+    project_root: &str,
+) -> Result<Vec<NodeId>> {
+    let owned: HashSet<NodeId> = graph
+        .find_nodes_by_property("project_root", &GrafeoValue::from(project_root))
+        .db()?
+        .into_iter()
+        .collect();
+    Ok(snapshot
+        .nodes_by_label(label, snapshot.view())
+        .db()?
+        .into_iter()
+        .filter(|id| owned.contains(id))
+        .collect())
+}
+
 /// `extra_property` is one more string column handed to `include_record` next to the id.
 fn vector_candidates_from_properties(
     snapshot: &Snapshot,
@@ -157,6 +180,8 @@ fn vector_candidates_from_properties(
     model: Option<&str>,
     include_record: impl Fn(&str, Option<&str>) -> Result<bool>,
 ) -> Result<Vec<(NodeId, String, Arc<[f32]>)>> {
+    #[cfg(test)]
+    LOADED_VECTOR_ROWS.with(|rows| rows.set(rows.get() + node_ids.len()));
     let mut keys: Vec<_> = vec![
         id_property.into(),
         "engine_id".into(),
@@ -279,6 +304,91 @@ mod tests {
             assert!(matches!(node.get_property(VECTOR_PROPERTY), Some(GrafeoValue::Vector(vector)) if vector.as_ref() == [1.0, 0.0]));
         });
     }
+    #[test]
+    fn element_vector_searches_load_only_the_searched_projects_rows() {
+        let db = crate::local::runtime::DbCore::in_memory().unwrap();
+        let storage = db.storage_manager().semantic_storage();
+        let mut names = Vec::new();
+        let mut chunks = Vec::new();
+        for (id, vector) in [
+            ("a", vec![1.0, 0.0]),
+            ("b", vec![0.9, 0.1]),
+            ("c", vec![0.0, 1.0]),
+        ] {
+            let mut section = element(id, id);
+            section.element_kind = "html_section".into();
+            section.content_fingerprint = Some(format!("fp1:0000000000000000:{id}"));
+            storage.upsert_element(&section).unwrap();
+            names.push(crate::StoredSemanticElementNameVector {
+                semantic_element_id: id.into(),
+                project_root: "/project".into(),
+                source_text: id.into(),
+                vector: vector_record(vector.clone()),
+            });
+            chunks.push(crate::StoredSemanticElementTextVector {
+                semantic_element_id: id.into(),
+                project_root: "/project".into(),
+                content_fingerprint: format!("fp1:0000000000000000:{id}"),
+                chunk: 0,
+                vector: vector_record(vector),
+            });
+        }
+        storage
+            .store_element_name_vectors("/project", &names)
+            .unwrap();
+        storage
+            .store_element_text_vectors("/project", &chunks)
+            .unwrap();
+        storage
+            .commit_graph_write(|graph, _, _| {
+                for index in 0..2_048 {
+                    let mut unrelated = element(&format!("other-{index}"), "Other");
+                    unrelated.project_root = "/unrelated".into();
+                    graph.create_node_with_props(
+                        &[ELEMENT_NAME_VECTOR_LABEL],
+                        crate::local::grafeo::graph_row_projection::element_name_vector_props(
+                            &unrelated,
+                            "other",
+                            &vector_record(vec![1.0, 0.0]),
+                        )?,
+                    )?;
+                    graph.create_node_with_props(
+                        &[ELEMENT_TEXT_VECTOR_LABEL],
+                        crate::local::grafeo::graph_row_projection::element_text_vector_props(
+                            &crate::StoredSemanticElementTextVector {
+                                semantic_element_id: unrelated.semantic_element_id,
+                                project_root: "/unrelated".into(),
+                                content_fingerprint: "fp".into(),
+                                chunk: 0,
+                                vector: vector_record(vec![1.0, 0.0]),
+                            },
+                        )?,
+                    )?;
+                }
+                Ok(())
+            })
+            .unwrap();
+
+        LOADED_VECTOR_ROWS.with(|rows| rows.set(0));
+        let named = storage
+            .search_element_name_vectors("/project", &[1.0, 0.0], 2, "test", None)
+            .unwrap();
+        assert_eq!(LOADED_VECTOR_ROWS.with(Cell::get), 3);
+        assert_eq!(
+            named.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(),
+            vec!["a", "b"]
+        );
+        LOADED_VECTOR_ROWS.with(|rows| rows.set(0));
+        let texts = storage
+            .search_element_text_vectors("/project", &[1.0, 0.0], 2, "test", None)
+            .unwrap();
+        assert_eq!(LOADED_VECTOR_ROWS.with(Cell::get), 3);
+        assert_eq!(
+            texts.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(),
+            vec!["a", "b"]
+        );
+    }
+
     #[test]
     fn exact_top_k_scores_each_eligible_candidate_once_and_is_order_stable() {
         let mut candidates = (0..2_000)
