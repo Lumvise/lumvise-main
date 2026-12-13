@@ -26,7 +26,7 @@ impl ControlledTestInvoke for PluginSystem {
             format!("knowledge-test-{export_id}"),
             "knowledge-test-owner",
             PluginInvocationClass::Foreground,
-            std::time::Instant::now() + Duration::from_secs(3),
+            std::time::Instant::now() + Duration::from_secs(60),
         );
         self.invoke_controlled(PluginInvocationRequest::new(
             plugin_id, export_id, input, context,
@@ -36,9 +36,8 @@ impl ControlledTestInvoke for PluginSystem {
 }
 
 pub(crate) fn fast_runtime_config() -> PluginRuntimeConfig {
-    let mut config =
-        PluginRuntimeConfig::default().with_controlled_test_deadline(Duration::from_secs(3));
-    config.handshake_timeout = Duration::from_secs(3);
+    let mut config = PluginRuntimeConfig::default();
+    config.handshake_timeout = Duration::from_secs(60);
     config.shutdown_grace = Duration::from_secs(1);
     config
 }

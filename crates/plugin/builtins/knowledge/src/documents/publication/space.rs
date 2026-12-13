@@ -22,11 +22,17 @@ pub(in crate::documents) fn ensure(
         None,
         |context, operation_id| proposal(context, descriptor, &anchor, operation_id),
     );
+    if let Err(publish_error) = published {
+        // A lost publish race surfaces as a storage conflict without its own code.
+        return match current(context, root) {
+            Ok(Some(stored)) => require_equal(&stored, descriptor),
+            Ok(None) | Err(_) => Err(publish_error),
+        };
+    }
     // Concurrent resolvers share only this immutable identity; adopt the winner.
     if let Some(stored) = current(context, root)? {
         return require_equal(&stored, descriptor);
     }
-    published?;
     Err(super::super::invalid(
         "knowledge_space_unavailable",
         root,

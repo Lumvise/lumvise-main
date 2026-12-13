@@ -29,12 +29,12 @@ pub(super) fn ensure(context: &mut PluginContext<'_>, root: &str) -> Result<Valu
             )))
         },
     );
-    // Independent first documents can race only on this fixed, content-free anchor.
-    if result
-        .as_ref()
-        .is_err_and(|error| error.code != "knowledge_revision_conflict")
-    {
-        result?;
+    if let Err(publish_error) = result {
+        // A lost anchor publish race can surface as a storage conflict without its own code.
+        return match current(context, root) {
+            Ok(Some(anchor)) => Ok(anchor),
+            Ok(None) | Err(_) => Err(publish_error),
+        };
     }
     current(context, root)?.ok_or_else(|| {
         super::super::invalid(
