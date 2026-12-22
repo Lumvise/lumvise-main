@@ -45,9 +45,19 @@ impl PluginHostServices {
     ///
     /// Reports names only, never model ids or service handles, so callers learn
     /// what to configure without seeing engine internals.
+    ///
+    /// Callers ask as a voice session opens, so this also starts loading the local
+    /// models: nothing loads them at startup, and the first sentence should not wait.
     pub(super) fn speech_availability(&self) -> Result<Value, HostCapabilityError> {
-        let recognizer_installed = self.available_speech_recognizer()?.is_some();
-        let synthesizer_installed = self.available_speech_synthesizer()?.is_some();
+        let recognizer = self.available_speech_recognizer()?;
+        let synthesizer = self.available_speech_synthesizer()?;
+        let recognizer_installed = recognizer.is_some();
+        let synthesizer_installed = synthesizer.is_some();
+        // A failed load is reported by the first request, which tries it again.
+        std::thread::spawn(move || {
+            let _ = recognizer.map(|service| service.warmup());
+            let _ = synthesizer.map(|service| service.warmup());
+        });
         let mut missing = Vec::new();
         if !recognizer_installed {
             missing.push("Speech-to-Text model");

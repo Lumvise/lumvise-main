@@ -61,10 +61,16 @@ impl LlmProvider for ConfiguredAssistantProvider {
 
 /// Installed-but-never-invoked recognizer: `speech_availability` reports only
 /// whether the slot is filled, so the double needs no working transcription.
-struct InstalledRecognizer;
+#[derive(Default)]
+struct InstalledRecognizer {
+    warmed: Option<std::sync::mpsc::Sender<()>>,
+}
 
 impl SpeechRecognizer for InstalledRecognizer {
     fn warmup(&self) -> lumvise_neural_core::Result<()> {
+        if let Some(warmed) = &self.warmed {
+            warmed.send(()).unwrap();
+        }
         Ok(())
     }
 
@@ -449,7 +455,7 @@ fn speech_availability_names_each_missing_dependency() {
 #[test]
 fn speech_availability_names_only_the_missing_synthesizer() {
     let services = services();
-    services.install_speech_recognizer(Arc::new(InstalledRecognizer));
+    services.install_speech_recognizer(Arc::new(InstalledRecognizer::default()));
 
     let result = services
         .invoke("plugin.test", SPEECH_AVAILABILITY, json!({}))
@@ -477,7 +483,7 @@ fn speech_availability_names_only_the_missing_recognizer() {
 #[test]
 fn speech_availability_reports_ready_when_both_are_installed() {
     let services = services();
-    services.install_speech_recognizer(Arc::new(InstalledRecognizer));
+    services.install_speech_recognizer(Arc::new(InstalledRecognizer::default()));
     services.install_speech_synthesizer(Arc::new(StreamingSynthesizer));
 
     let result = services
@@ -489,9 +495,26 @@ fn speech_availability_reports_ready_when_both_are_installed() {
 }
 
 #[test]
+fn opening_a_voice_session_starts_loading_the_speech_model() {
+    let services = services();
+    let (warmed, loading) = std::sync::mpsc::channel();
+    services.install_speech_recognizer(Arc::new(InstalledRecognizer {
+        warmed: Some(warmed),
+    }));
+
+    services
+        .invoke("plugin.test", SPEECH_AVAILABILITY, json!({}))
+        .expect("availability probe succeeds");
+
+    loading
+        .recv_timeout(std::time::Duration::from_secs(5))
+        .expect("the probe starts the model load");
+}
+
+#[test]
 fn replacing_or_clearing_speech_releases_cached_engines() {
     let services = services();
-    let recognizer: Arc<dyn SpeechRecognizer> = Arc::new(InstalledRecognizer);
+    let recognizer: Arc<dyn SpeechRecognizer> = Arc::new(InstalledRecognizer::default());
     let synthesizer: Arc<dyn SpeechSynthesizer> = Arc::new(StreamingSynthesizer);
     let replaced = Arc::downgrade(&recognizer);
     let cleared = Arc::downgrade(&synthesizer);
@@ -507,7 +530,7 @@ fn replacing_or_clearing_speech_releases_cached_engines() {
         .text_to_speech_executor("workspace:p")
         .expect("workspace synthesizer executor");
 
-    services.install_speech_recognizer(Arc::new(InstalledRecognizer));
+    services.install_speech_recognizer(Arc::new(InstalledRecognizer::default()));
     services.clear_speech_synthesizer();
 
     // Executor workers drop their engine once their queue closes.
@@ -531,7 +554,7 @@ fn replacing_or_clearing_speech_releases_cached_engines() {
 fn speech_preferences_gate_installed_services_independently() {
     let app = crate::AppCore::in_memory()
         .unwrap()
-        .with_speech_recognizer(Arc::new(InstalledRecognizer))
+        .with_speech_recognizer(Arc::new(InstalledRecognizer::default()))
         .with_speech_synthesizer(Arc::new(StreamingSynthesizer));
     for (input, output) in [(false, true), (true, false), (false, false), (true, true)] {
         app.frontend()

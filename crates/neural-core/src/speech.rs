@@ -59,6 +59,8 @@ pub(crate) fn ensure_active(control: &InvocationControl, operation: &str) -> Res
     Ok(())
 }
 
+// Local models load on their first request, not at startup: they hold over 1.5 GB. A request
+// waits for that load, since the engines themselves refuse one that is still warming up.
 impl SpeechRecognizer for crate::voice2text::Voice2TextService {
     fn warmup(&self) -> Result<()> {
         Self::warmup(self)
@@ -69,6 +71,8 @@ impl SpeechRecognizer for crate::voice2text::Voice2TextService {
         request: &Voice2TextRequest,
         control: &InvocationControl,
     ) -> Result<Voice2TextResponse> {
+        ensure_active(control, "voice2text")?;
+        self.warmup()?;
         ensure_active(control, "voice2text")?;
         let response = Self::transcribe(self, request)?;
         ensure_active(control, "voice2text")?;
@@ -81,6 +85,8 @@ impl SpeechRecognizer for crate::voice2text::Voice2TextService {
         control: &InvocationControl,
         on_event: &mut Voice2TextStreamEventSink<'_>,
     ) -> Result<()> {
+        ensure_active(control, "voice2text-stream")?;
+        self.warmup()?;
         ensure_active(control, "voice2text-stream")?;
         for event in Self::stream(self, request, crate::process::StreamControl::unbounded())? {
             ensure_active(control, "voice2text-stream")?;
@@ -101,6 +107,8 @@ impl SpeechSynthesizer for crate::text2voice::Text2VoiceService {
         control: &InvocationControl,
     ) -> Result<Text2VoiceResponse> {
         ensure_active(control, "text2voice")?;
+        self.warmup()?;
+        ensure_active(control, "text2voice")?;
         let response = Self::synthesize(self, request)?;
         ensure_active(control, "text2voice")?;
         Ok(response)
@@ -112,6 +120,8 @@ impl SpeechSynthesizer for crate::text2voice::Text2VoiceService {
         control: &InvocationControl,
         on_event: &mut Text2VoiceStreamEventSink<'_>,
     ) -> Result<()> {
+        ensure_active(control, "text2voice-stream")?;
+        self.warmup()?;
         ensure_active(control, "text2voice-stream")?;
         let cancellation = control.cancellation_token();
         let mut guarded = |event: Text2VoiceStreamEvent| {

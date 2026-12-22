@@ -110,63 +110,13 @@ fn initialize_desktop_app(
     let app = super::startup::build_app_runtime_with_selection(selection)?;
     startup_bridge
         .record_startup_phase("plugins_ready", Some("plugins and runtime initialized"))?;
-    let delegate = Arc::new(AppCoreDesktopBridge::new_with_owner_cell(
-        Arc::clone(&app),
-        owner_cell,
-    )?);
+    let delegate = Arc::new(AppCoreDesktopBridge::new_with_owner_cell(app, owner_cell)?);
     startup_bridge
         .install(delegate)
         .map_err(|error| format!("installing startup bridge delegate: {error}"))?;
     startup_bridge.record_startup_phase("ready", Some("startup complete"))?;
     info!(target: "app-core::desktop", event = "startup_ready", "desktop startup ready");
-    spawn_voice_warmup(app, startup_bridge);
     Ok(())
-}
-
-/// Warms deferred voice engines behind the live UI; reports readiness as a phase event.
-fn spawn_voice_warmup(app: Arc<AppCore>, startup_bridge: Arc<PendingDesktopBridge>) {
-    if app.plugin_host_services.realtime_audio_selected() {
-        let _ = startup_bridge.record_startup_phase(
-            "voice_ready",
-            Some("realtime audio selected; local voice models load on first use"),
-        );
-        return;
-    }
-    let stt = app.voice2text_service();
-    let tts = app.text2voice_service();
-    if stt.is_none() && tts.is_none() {
-        let _ = startup_bridge
-            .record_startup_phase("voice_ready", Some("voice services not configured"));
-        return;
-    }
-    let spawned = std::thread::Builder::new()
-        .name("lumvise-voice-warmup".to_string())
-        .spawn(move || {
-            let mut failures = Vec::new();
-            if let Some(stt) = stt
-                && let Err(error) = stt.warmup()
-            {
-                failures.push(format!("stt: {error}"));
-            }
-            if let Some(tts) = tts
-                && let Err(error) = tts.warmup()
-            {
-                failures.push(format!("tts: {error}"));
-            }
-            let report = if failures.is_empty() {
-                startup_bridge.record_startup_phase("voice_ready", Some("voice services ready"))
-            } else {
-                let message = failures.join("; ");
-                error!(target: "app-core::desktop", event = "voice_warmup_failed", error = %message, "voice warmup failed");
-                startup_bridge.record_startup_phase("voice_warmup_failed", Some(&message))
-            };
-            if let Err(error) = report {
-                error!(target: "app-core::desktop", event = "voice_phase_report_failed", error = %error, "failed to report voice phase");
-            }
-        });
-    if let Err(error) = spawned {
-        error!(target: "app-core::desktop", event = "voice_warmup_spawn_failed", error = %error, "failed to spawn voice warmup thread");
-    }
 }
 
 #[cfg(test)]

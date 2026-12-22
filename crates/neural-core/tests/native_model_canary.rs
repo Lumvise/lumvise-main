@@ -1,5 +1,7 @@
 #![cfg(any(feature = "fastembed", feature = "kokoros", feature = "whisper-rs"))]
 
+#[cfg(feature = "whisper-rs")]
+use lumvise_neural_core::SpeechRecognizer;
 #[cfg(feature = "fastembed")]
 use lumvise_neural_core::text2vector::{
     FastEmbedText2VectorConfig, FastEmbedText2VectorEngine, Text2VectorRequest,
@@ -10,8 +12,10 @@ use lumvise_neural_core::text2voice::{
 };
 #[cfg(feature = "whisper-rs")]
 use lumvise_neural_core::voice2text::{
-    Voice2TextRequest, WhisperRsVoice2TextConfig, WhisperRsVoice2TextEngine,
+    Voice2TextRequest, Voice2TextService, WhisperRsVoice2TextConfig, WhisperRsVoice2TextEngine,
 };
+#[cfg(feature = "whisper-rs")]
+use lumvise_resource_routing::InvocationControl;
 use std::path::PathBuf;
 
 const WHISPER_MODEL: &str = "base.en";
@@ -38,6 +42,32 @@ fn native_whisper_transcribes_fixed_speech_fixture() {
         "ask not what your country can do for you",
     );
     assert!(!response.segments.is_empty());
+}
+
+/// No speech model loads at startup, so a first request must wait for its model.
+#[cfg(feature = "whisper-rs")]
+#[test]
+#[ignore = "explicit cache-aware native model canary; run scripts/canaries/native-models"]
+fn native_whisper_service_answers_a_cold_first_request() {
+    let service: Box<dyn SpeechRecognizer> =
+        Box::new(Voice2TextService::whisper_rs(whisper_config()).unwrap());
+    let started = std::time::Instant::now();
+    let response = service
+        .transcribe(
+            &Voice2TextRequest {
+                audio: std::fs::read(speech_fixture()).unwrap(),
+                media_type: "audio/wav".into(),
+                model: None,
+            },
+            &InvocationControl::sixty_seconds(),
+        )
+        .unwrap();
+    eprintln!("cold first transcription took {:?}", started.elapsed());
+
+    assert_transcript_contains(
+        &response.transcript,
+        "ask not what your country can do for you",
+    );
 }
 
 #[cfg(feature = "kokoros")]
