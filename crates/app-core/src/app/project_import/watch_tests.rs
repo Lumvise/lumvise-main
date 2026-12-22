@@ -87,7 +87,10 @@ impl FakeProjectRefresh {
     fn observe(&mut self, watches: &mut ProjectFileWatchSet, duration: Duration) {
         let until = Instant::now() + duration;
         while Instant::now() < until {
-            watches.refresh_due(Instant::now(), |root| self.refresh(root));
+            watches.refresh_due(Instant::now(), |root| {
+                self.refresh(root);
+                true
+            });
             thread::sleep(Duration::from_millis(20));
         }
     }
@@ -96,16 +99,17 @@ impl FakeProjectRefresh {
 #[test]
 fn real_watch_debounces_only_enabled_root_while_other_root_keeps_polling() {
     let fixture = IndexedWatchFixture::new();
-    fixture.toggle(0, true);
+    fixture.toggle(1, false);
     let mut watches = ProjectFileWatchSet::default();
     fixture.sync(&mut watches);
     let mut refreshes = FakeProjectRefresh::default();
     refreshes.observe(&mut watches, Duration::from_millis(400));
-    assert!(
-        refreshes.roots.is_empty(),
-        "idle watcher refreshed {:?}",
-        refreshes.roots
+    assert_eq!(
+        refreshes.roots,
+        [fixture.roots[0].clone()],
+        "a new watch scans once for changes nobody saw"
     );
+    refreshes.roots.clear();
     for round in 0..3 {
         for root in &fixture.roots {
             std::fs::write(
@@ -138,15 +142,15 @@ fn real_watch_debounces_only_enabled_root_while_other_root_keeps_polling() {
 }
 
 #[test]
-fn project_boolean_defaults_off_and_round_trips_through_store() {
+fn project_boolean_defaults_on_and_round_trips_through_store() {
     let fixture = IndexedWatchFixture::new();
     assert!(
         settings::project_settings(&fixture.app)
             .unwrap()
             .iter()
-            .all(|project| !project.watch_files)
+            .all(|project| project.watch_files)
     );
-    fixture.toggle(0, true);
+    fixture.toggle(1, false);
     let reopened = IndexedWatchFixture::open_app(fixture.persistence.clone());
     let restored = settings::project_settings(&reopened).unwrap();
     assert!(
@@ -163,12 +167,12 @@ fn project_boolean_defaults_off_and_round_trips_through_store() {
             .unwrap()
             .watch_files
     );
-    fixture.toggle(0, false);
+    fixture.toggle(1, true);
     assert!(
         settings::project_settings(&reopened)
             .unwrap()
             .iter()
-            .all(|project| !project.watch_files)
+            .all(|project| project.watch_files)
     );
 }
 
@@ -177,8 +181,11 @@ fn project_boolean_changes_watch_set_live() {
     let fixture = IndexedWatchFixture::new();
     let mut watches = ProjectFileWatchSet::default();
     fixture.sync(&mut watches);
-    assert!(watches.watched_roots().is_empty());
-    fixture.toggle(0, true);
+    assert_eq!(
+        watches.watched_roots(),
+        BTreeSet::from(fixture.roots.clone())
+    );
+    fixture.toggle(1, false);
     fixture.sync(&mut watches);
     assert_eq!(
         watches.watched_roots(),
@@ -193,6 +200,8 @@ fn project_boolean_changes_watch_set_live() {
         BTreeSet::from([fixture.roots[1].clone()])
     );
     let mut refreshes = FakeProjectRefresh::default();
+    refreshes.observe(&mut watches, Duration::from_millis(100));
+    refreshes.roots.clear();
     std::fs::write(
         Path::new(&fixture.roots[0]).join("disabled.rs"),
         "fn a() {}",
@@ -206,19 +215,22 @@ fn project_boolean_changes_watch_set_live() {
 #[test]
 fn watched_roots_rescan_hourly_and_removed_roots_leave_the_watch_set() {
     let fixture = IndexedWatchFixture::new();
-    fixture.toggle(0, true);
+    fixture.toggle(1, false);
     let mut watches = ProjectFileWatchSet::default();
     let now = Instant::now();
     watches.sync(&settings::project_settings(&fixture.app).unwrap(), now);
-    let mut refreshes = FakeProjectRefresh::default();
-    watches.refresh_due(now + Duration::from_secs(3599), |root| {
-        refreshes.refresh(root)
-    });
-    assert!(refreshes.roots.is_empty());
-    watches.refresh_due(now + Duration::from_secs(3600), |root| {
-        refreshes.refresh(root)
-    });
-    assert_eq!(refreshes.roots, [fixture.roots[0].clone()]);
+    let refreshes: Vec<_> = [0, 1, 3599, 3600]
+        .into_iter()
+        .filter(|second| {
+            let mut refreshed = false;
+            watches.refresh_due(now + Duration::from_secs(*second), |_| {
+                refreshed = true;
+                true
+            });
+            refreshed
+        })
+        .collect();
+    assert_eq!(refreshes, [0, 3600]);
     fixture
         .persistence
         .execute(
@@ -237,7 +249,7 @@ fn watched_roots_rescan_hourly_and_removed_roots_leave_the_watch_set() {
 #[test]
 fn failed_watch_falls_back_to_polling_and_bad_ui_input_is_rejected() {
     let fixture = IndexedWatchFixture::new();
-    fixture.toggle(0, true);
+    fixture.toggle(1, false);
     std::fs::remove_dir(&fixture.roots[0]).unwrap();
     let mut watches = ProjectFileWatchSet::default();
     fixture.sync(&mut watches);
@@ -284,7 +296,7 @@ fn real_watch_ignores_generated_files_and_nested_ignore_rules() {
     std::fs::create_dir(root.join("target")).unwrap();
     std::fs::create_dir(root.join("src")).unwrap();
     std::fs::write(root.join("src/.lumignore"), "skip.rs\n").unwrap();
-    fixture.toggle(0, true);
+    fixture.toggle(1, false);
     let mut watches = ProjectFileWatchSet::default();
     fixture.sync(&mut watches);
     let mut refreshes = FakeProjectRefresh::default();

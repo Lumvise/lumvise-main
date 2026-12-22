@@ -180,11 +180,11 @@ impl ProjectFolderImportService {
             .project_root
             .clone()
             .unwrap_or_else(|| root.to_string_lossy().into_owned());
-        if existing_only
-            && (self.jobs.active(&route)
-                || !self.project_is_indexed(&route, &InvocationControl::sixty_seconds())?
-                || self.refresh_deferred(&root, &route)?)
-        {
+        if existing_only && (self.jobs.active(&route) || self.refresh_deferred(&root, &route)?) {
+            // Not scanned: the caller has to come back, or a change made meanwhile is missed.
+            return Ok(Value::Null);
+        }
+        if existing_only && !self.project_is_indexed(&route, &InvocationControl::sixty_seconds())? {
             return Ok(finished(&route, 0, 0, 0, vec![], &Utc::now().to_rfc3339()));
         }
         let mut request = json!({"folderPath":input.folder_path,"projectRoot":input.project_root,"replacePaths":input.replace_paths});

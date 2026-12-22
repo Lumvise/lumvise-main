@@ -74,7 +74,7 @@ pub(super) fn refresh_ready_local_projects(
     }
     let watched = active.read().map_err(|error| error.to_string())?.clone();
     project_import::refresh_local_projects(app, &watched, |root| {
-        project_import::refresh_local_project(app, root)
+        project_import::refresh_local_project(app, root);
     })
 }
 

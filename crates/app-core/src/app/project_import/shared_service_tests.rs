@@ -919,6 +919,34 @@ fn idle_refresh_rounds_write_no_index_log_rows_and_keep_a_bounded_job_registry()
 }
 
 #[test]
+fn a_refresh_reports_that_a_running_import_kept_it_from_scanning() {
+    let host = SharedImportHost::new(Arc::new(LocalPersistence::in_memory().unwrap()), "client");
+    let root = checkout();
+    host.import(root.path()).unwrap();
+    let service = host.app.plugin_host_services.project_import_service();
+    let refresh = || {
+        service
+            .import_native_via(
+                host.publisher.clone(),
+                refresh_input(root.path(), PROJECT),
+                true,
+            )
+            .ok()
+            .expect("a refresh")
+    };
+    assert!(!refresh().is_null());
+    // Observing only: the import stays active until somebody advances it.
+    service
+        .import_folder(
+            json!({"folderPath":root.path(),"projectRoot":PROJECT,"statusOnly":true}),
+            &import_context(),
+            host.publisher.clone(),
+        )
+        .unwrap();
+    assert!(refresh().is_null());
+}
+
+#[test]
 fn a_changed_file_refresh_still_logs_running_then_completed_under_one_import() {
     let host = SharedImportHost::new(Arc::new(LocalPersistence::in_memory().unwrap()), "client");
     let root = checkout();
@@ -963,7 +991,7 @@ fn background_refresh_rounds_keep_a_bounded_job_registry() {
     // The driver's own entry point: every round starts a job for the unchanged project.
     for round in 0..RETAINED_FINISHED_JOBS + 3 {
         refresh_local_projects(&host.app, &BTreeSet::new(), |root| {
-            refresh_local_project(&host.app, root)
+            refresh_local_project(&host.app, root);
         })
         .unwrap();
         assert!(

@@ -43,7 +43,7 @@ fn read_watch_files(relational: &dyn RelationalPersistence, root: &str) -> Resul
         ));
     };
     let Some(record) = record else {
-        return Ok(false);
+        return Ok(true);
     };
     record.value.as_bool().ok_or_else(|| {
         format!(

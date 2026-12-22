@@ -159,19 +159,20 @@ pub(super) fn refresh_local_projects(
 }
 
 /// Polling and filesystem events use the same per-root importer and retry policy.
-pub(super) fn refresh_local_project(app: &AppCore, root: &str) {
+/// Returns false when the project was not scanned and has to be refreshed again soon.
+pub(super) fn refresh_local_project(app: &AppCore, root: &str) -> bool {
     if !Path::new(&root).is_dir() {
-        return;
+        return false;
     }
     if let Ok(log) = semantic(app, "latest_index_log", json!({"project_root": root})) {
         // A PZ import restores the structure from the archive; demo trees
         // hold only `.lv/graph.pz` on disk, so a rescan would wipe it.
         // A failed log read keeps the existing rescan behaviour.
         if log["index_log"]["plugin_id"] == PZ_IMPORTER_PLUGIN_ID {
-            return;
+            return true;
         }
     }
-    if let Err(response) = import_project(
+    match import_project(
         app,
         ImportInput {
             folder_path: root.to_owned(),
@@ -181,8 +182,12 @@ pub(super) fn refresh_local_project(app: &AppCore, root: &str) {
         },
         true,
     ) {
-        tracing::error!(event = "project_refresh_failed", project_root = root,
+        Ok(result) => !result.is_null(),
+        Err(response) => {
+            tracing::error!(event = "project_refresh_failed", project_root = root,
                 error = %String::from_utf8_lossy(response.buffered_bytes().unwrap_or_default()));
+            false
+        }
     }
 }
 

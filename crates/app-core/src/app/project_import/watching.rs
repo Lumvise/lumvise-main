@@ -11,13 +11,16 @@ use std::sync::{
 
 pub(super) const FILE_WATCH_DEBOUNCE: Duration = Duration::from_secs(2);
 const WATCH_SAFETY_RESCAN: Duration = Duration::from_secs(3600);
+/// Steady writes and refreshes that could not run wait no longer than polling would.
+const WATCH_MAX_WAIT: Duration = Duration::from_secs(10);
 const WATCH_SETTINGS_SYNC: Duration = Duration::from_secs(1);
 const WATCH_TICK: Duration = Duration::from_millis(50);
 
 struct WatchedProject {
     _subscription: RecommendedWatcher,
     source: FilesystemProjectSource,
-    pending: Option<Instant>,
+    /// First and latest change since the last refresh.
+    pending: Option<(Instant, Instant)>,
     next_safety_scan: Instant,
 }
 
@@ -77,7 +80,8 @@ impl ProjectFileWatchSet {
             _subscription: subscription,
             source,
             pending: None,
-            next_safety_scan: now + WATCH_SAFETY_RESCAN,
+            // Changes made while nothing watched the folder send no event.
+            next_safety_scan: now,
         })
     }
 
@@ -112,24 +116,30 @@ impl ProjectFileWatchSet {
                 continue;
             }
             if event_needs_refresh(project, &event) {
-                project.pending = Some(now);
+                let first = project.pending.map_or(now, |(first, _)| first);
+                project.pending = Some((first, now));
             }
         }
     }
 
-    pub(crate) fn refresh_due(&mut self, now: Instant, mut refresh: impl FnMut(&str)) {
+    /// `refresh` returns false when it could not scan the project and must run again.
+    pub(crate) fn refresh_due(&mut self, now: Instant, mut refresh: impl FnMut(&str) -> bool) {
         self.collect_events(now);
         for (root, project) in &mut self.projects {
-            if project
-                .pending
-                .is_none_or(|changed| now.duration_since(changed) < FILE_WATCH_DEBOUNCE)
-                && now < project.next_safety_scan
+            if project.pending.is_none_or(|(first, latest)| {
+                now.duration_since(latest) < FILE_WATCH_DEBOUNCE
+                    && now.duration_since(first) < WATCH_MAX_WAIT
+            }) && now < project.next_safety_scan
             {
                 continue;
             }
             project.pending = None;
-            project.next_safety_scan = now + WATCH_SAFETY_RESCAN;
-            refresh(root);
+            let wait = if refresh(root) {
+                WATCH_SAFETY_RESCAN
+            } else {
+                WATCH_MAX_WAIT
+            };
+            project.next_safety_scan = now + wait;
         }
     }
 }
@@ -179,5 +189,54 @@ pub(crate) fn sync_current(app: &AppCore, watches: &mut ProjectFileWatchSet) {
     match project_settings(app) {
         Ok(settings) => watches.sync(&settings, Instant::now()),
         Err(error) => tracing::warn!(event = "project_watch_sync_failed", %error),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn steady_changes_and_skipped_refreshes_wait_at_most_ten_seconds() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().canonicalize().unwrap();
+        let project = root.to_str().unwrap().to_owned();
+        let start = Instant::now();
+        let mut watches = ProjectFileWatchSet::default();
+        watches.projects.insert(
+            project.clone(),
+            WatchedProject {
+                // Watches nothing: this test sends its own events and moves its own clock.
+                _subscription: notify::recommended_watcher(|_| {}).unwrap(),
+                source: FilesystemProjectSource::open(&root).unwrap(),
+                pending: None,
+                next_safety_scan: start,
+            },
+        );
+        let mut refreshed_at = |seconds: std::ops::Range<u64>, edited: bool, scanned: bool| {
+            seconds
+                .filter(|second| {
+                    if edited {
+                        let event = Event::new(EventKind::Any).add_path(root.join("a.rs"));
+                        watches.sender.send((project.clone(), Ok(event))).unwrap();
+                    }
+                    let mut refreshed = false;
+                    watches.refresh_due(start + Duration::from_secs(*second), |_| {
+                        refreshed = true;
+                        scanned
+                    });
+                    refreshed
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            refreshed_at(0..1, false, true),
+            [0],
+            "a new watch scans once"
+        );
+        assert_eq!(refreshed_at(1..23, true, true), [11, 22]);
+        assert!(refreshed_at(23..60, false, false).is_empty());
+        assert!(refreshed_at(60..61, true, false).is_empty());
+        assert_eq!(refreshed_at(61..90, false, false), [62, 72, 82]);
     }
 }

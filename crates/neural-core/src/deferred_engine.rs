@@ -1,8 +1,10 @@
 use crate::error::{NeuralError, Result};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, Weak};
 use std::time::{Duration, Instant};
 
 const DEFAULT_REQUEST_WARMUP_TIMEOUT_MS: u64 = 2_000;
+/// Native speech models hold up to 1.65 GB; the next request loads them again.
+const IDLE_UNLOAD: Duration = Duration::from_secs(600);
 
 pub(crate) struct DeferredEngine<T, F>
 where
@@ -12,6 +14,7 @@ where
     engine_id: String,
     factory: Arc<F>,
     request_warmup_timeout_ms: u64,
+    idle_unload: Duration,
     state: Arc<Mutex<DeferredEngineState<T>>>,
     condvar: Arc<Condvar>,
 }
@@ -20,7 +23,35 @@ enum DeferredEngineState<T> {
     NotReady,
     Initializing,
     Failed(String),
-    Ready(Arc<T>),
+    /// The engine and when it was last requested.
+    Ready(Arc<T>, Instant),
+}
+
+/// Drops the engine once nobody requested or held it for `idle`. Holds only a weak reference,
+/// so replacing a speech service still releases its model at once.
+fn unload_when_idle<T: Send + Sync + 'static>(
+    state: Weak<Mutex<DeferredEngineState<T>>>,
+    idle: Duration,
+) {
+    std::thread::spawn(move || {
+        let mut wait = idle;
+        loop {
+            std::thread::sleep(wait);
+            let Some(state) = state.upgrade() else { return };
+            let Ok(mut state) = state.lock() else { return };
+            let DeferredEngineState::Ready(engine, last_used) = &mut *state else {
+                return;
+            };
+            if Arc::strong_count(engine) > 1 {
+                *last_used = Instant::now();
+            }
+            wait = idle.saturating_sub(last_used.elapsed());
+            if wait.is_zero() {
+                *state = DeferredEngineState::NotReady;
+                return;
+            }
+        }
+    });
 }
 
 impl<T, F> DeferredEngine<T, F>
@@ -33,6 +64,7 @@ where
             engine_id,
             factory: Arc::new(factory),
             request_warmup_timeout_ms: DEFAULT_REQUEST_WARMUP_TIMEOUT_MS,
+            idle_unload: IDLE_UNLOAD,
             state: Arc::new(Mutex::new(DeferredEngineState::NotReady)),
             condvar: Arc::new(Condvar::new()),
         }
@@ -60,8 +92,9 @@ where
 
         let deadline = timeout.map(|value| Instant::now() + value);
         loop {
-            let action = match &*state {
-                DeferredEngineState::Ready(engine) => {
+            let action = match &mut *state {
+                DeferredEngineState::Ready(engine, last_used) => {
+                    *last_used = Instant::now();
                     return Ok(Arc::clone(engine));
                 }
                 DeferredEngineState::Failed(error) => {
@@ -126,7 +159,9 @@ where
                         match engine {
                             Ok(engine) => {
                                 let ready = Arc::new(engine);
-                                *state = DeferredEngineState::Ready(Arc::clone(&ready));
+                                *state =
+                                    DeferredEngineState::Ready(Arc::clone(&ready), Instant::now());
+                                unload_when_idle(Arc::downgrade(&self.state), self.idle_unload);
                                 self.condvar.notify_all();
                                 return Ok(ready);
                             }
@@ -142,6 +177,7 @@ where
                     let background_state = Arc::clone(&self.state);
                     let condvar = Arc::clone(&self.condvar);
                     let factory = Arc::clone(&self.factory);
+                    let idle_unload = self.idle_unload;
 
                     std::thread::spawn(move || {
                         let engine = (factory)();
@@ -153,7 +189,9 @@ where
 
                         match engine {
                             Ok(engine) => {
-                                *state = DeferredEngineState::Ready(Arc::new(engine));
+                                *state =
+                                    DeferredEngineState::Ready(Arc::new(engine), Instant::now());
+                                unload_when_idle(Arc::downgrade(&background_state), idle_unload);
                             }
                             Err(error) => {
                                 *state = DeferredEngineState::Failed(error.to_string());
@@ -238,6 +276,42 @@ mod tests {
         assert_eq!(first.marker, 7);
         assert_eq!(second.marker, 7);
         assert_eq!(counter.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn deferred_engine_unloads_only_when_idle_and_loads_again() {
+        let loads = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&loads);
+        let mut engine = DeferredEngine::new("fake".to_string(), move || {
+            counter.fetch_add(1, Ordering::SeqCst);
+            Ok(FakeEngine { marker: 7 })
+        });
+        engine.idle_unload = Duration::from_millis(50);
+        let released = |model: &Weak<FakeEngine>| {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while model.strong_count() > 0 && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            model.strong_count() == 0
+        };
+
+        // Requested in the foreground, then in the background: both paths must unload.
+        for load in 1..=2 {
+            let in_use = if load == 1 {
+                engine.get(None).unwrap()
+            } else {
+                engine.get_ready_for_request().unwrap()
+            };
+            std::thread::sleep(Duration::from_millis(200));
+            assert!(
+                Arc::ptr_eq(&in_use, &engine.get(None).unwrap()),
+                "a model in use must stay loaded"
+            );
+            assert_eq!(loads.load(Ordering::SeqCst), load);
+            let model = Arc::downgrade(&in_use);
+            drop(in_use);
+            assert!(released(&model), "load {load} never unloaded");
+        }
     }
 
     #[test]

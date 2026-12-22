@@ -12,6 +12,9 @@ use crate::{
 };
 
 const MAX_DUE_DELIVERIES: usize = 1_000;
+const COMPLETED_RECURRING_RETENTION_SECONDS: i64 = 7 * 24 * 60 * 60;
+/// Keeps each completion short while an old backlog drains over many runs.
+const COMPLETED_RECURRING_PRUNE_BATCH: i64 = 500;
 const MAX_BACKGROUND_REGISTRATIONS: usize = 256;
 
 /// SQL repository for idempotent background registration, leasing, and outcomes.
@@ -344,8 +347,9 @@ impl<'db> PluginDeliveryRepository<'db> {
         now_unix_seconds: i64,
     ) -> Result<bool> {
         require_non_empty(delivery_id, "non-empty delivery id")?;
-        let conn = self.conn.write_conn();
-        let changed = conn.execute(
+        let mut conn = self.conn.write_conn();
+        let transaction = conn.transaction()?;
+        let changed = transaction.execute(
             "UPDATE plugin_background_deliveries SET state = ?2,
              next_attempt_at = COALESCE(?3, next_attempt_at), lease_expires_at = NULL,
              last_error = ?4, updated_at = ?5
@@ -358,8 +362,37 @@ impl<'db> PluginDeliveryRepository<'db> {
                 unix_timestamp(now_unix_seconds),
             ],
         )?;
+        if changed == 1 && state == "completed" {
+            prune_completed_recurring(&transaction, delivery_id, now_unix_seconds)?;
+        }
+        transaction.commit()?;
         Ok(changed == 1)
     }
+}
+
+/// Drops old finished timer runs of the same export. A timer slot never recurs, because its
+/// cadence cursor only moves forward. Change-hook rows stay: their keys prevent a second delivery.
+fn prune_completed_recurring(
+    conn: &Connection,
+    delivery_id: &str,
+    now_unix_seconds: i64,
+) -> Result<()> {
+    conn.execute(
+        "DELETE FROM plugin_background_deliveries WHERE delivery_id IN (
+             SELECT old.delivery_id FROM plugin_background_deliveries done
+             JOIN plugin_background_deliveries old
+               ON old.plugin_id = done.plugin_id AND old.export_id = done.export_id
+             WHERE done.delivery_id = ?1 AND old.state = 'completed'
+               AND old.delivery_kind = 'recurring_task' AND old.updated_at < ?2
+             ORDER BY old.updated_at LIMIT ?3
+         )",
+        params![
+            delivery_id,
+            unix_timestamp(now_unix_seconds.saturating_sub(COMPLETED_RECURRING_RETENTION_SECONDS)),
+            COMPLETED_RECURRING_PRUNE_BATCH,
+        ],
+    )?;
+    Ok(())
 }
 
 fn registrations_match_active(
@@ -673,6 +706,58 @@ mod tests {
             .updated_at;
 
         assert_eq!(first_updated_at, second_updated_at);
+    }
+
+    #[test]
+    fn completing_a_timer_run_drops_only_its_finished_runs_older_than_a_week() {
+        const DAY: i64 = 86_400;
+        let connections = SqlConnections::in_memory().expect("database");
+        let repository = PluginDeliveryRepository::new(&connections);
+        let timer = |export: &str| PluginBackgroundRegistrationSpec {
+            export_kind: "recurring_task".to_owned(),
+            next_due_at: Some(0),
+            ..registration("plugin", export, "first")
+        };
+        repository
+            .sync_registrations(&[
+                timer("tick"),
+                timer("other"),
+                registration("plugin", "hook", "first"),
+            ])
+            .expect("registrations");
+        let run = |export: &str, at: i64| {
+            let delivery = repository
+                .enqueue_recurring("plugin", export, at, at, DAY as u64, &json!({}))
+                .expect("enqueue")
+                .expect("delivery");
+            repository
+                .claim(&delivery.delivery_id, at, 60)
+                .expect("claim")
+                .expect("claimed");
+            assert!(repository.complete_at(&delivery.delivery_id, at).unwrap());
+            delivery.delivery_id
+        };
+        let hook = |element: &str, at: i64| {
+            let id = change_hook_delivery_id("plugin", "hook", element);
+            repository
+                .enqueue_change_hook_batch("plugin", "hook", at, &[(element.into(), json!({}))])
+                .expect("hook delivery");
+            repository.claim(&id, at, 60).unwrap().expect("claimed");
+            assert!(repository.complete_at(&id, at).unwrap());
+            id
+        };
+        let old_hook = hook("old", 0);
+        hook("new", 8 * DAY);
+        let other = run("other", 0);
+        let runs: Vec<_> = (0..=8).map(|day| run("tick", day * DAY)).collect();
+
+        let kept = |id: &String| repository.delivery(id).unwrap().is_some();
+        assert_eq!(
+            runs.iter().map(kept).collect::<Vec<_>>(),
+            [false, true, true, true, true, true, true, true, true]
+        );
+        assert!(kept(&other), "another export's runs");
+        assert!(kept(&old_hook), "change-hook key");
     }
 
     #[test]

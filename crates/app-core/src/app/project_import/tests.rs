@@ -345,7 +345,7 @@ fn failed_refresh_waits_for_backoff_while_manual_import_still_runs() {
     assert!(refresh(&app).is_err());
     assert_eq!(retry(&app).unwrap().failures, 1);
     let deferred = refresh(&app).ok().expect("deferred refresh is a no-op");
-    assert_eq!(deferred["elementsUpserted"], json!(0));
+    assert!(deferred.is_null(), "a deferred refresh did not scan");
     assert_eq!(retry(&app).unwrap().failures, 1, "deferral must not retry");
 
     let manual = settled_import_response(&app, &request(json!({"folderPath": project_root})));
@@ -675,7 +675,7 @@ fn automatic_refresh_uses_the_semantic_catalog_without_a_canvas_plugin() {
     let project_root = root.to_string_lossy().into_owned();
     index_fixture_project(&app, &project_root);
     refresh_local_projects(&app, &BTreeSet::new(), |root| {
-        refresh_local_project(&app, root)
+        refresh_local_project(&app, root);
     })
     .unwrap();
     let sessions = app.project_import_sessions.lock().unwrap();
