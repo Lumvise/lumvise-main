@@ -211,12 +211,15 @@ impl<'db> ChangeHooks<'db> {
         }
         let _operation = lock(&self.db.change_hook_operations);
         let conn = self.db.conn.write_conn();
-        let updated = conn.execute(
-            "UPDATE change_hook_registrations SET watermark = ?4, updated_at = ?5 WHERE hook_name = ?1 AND registration_generation = ?2 AND watermark = ?3",
-            params![hook_name, batch.registration_generation, batch.base_revision, batch.target_revision, Utc::now().to_rfc3339()],
-        )?;
-        if updated != 0 {
-            return Ok(true);
+        // Idle cycles acknowledge every hook; an unmoved watermark must not cost a synced commit.
+        if batch.target_revision > batch.base_revision {
+            let updated = conn.execute(
+                "UPDATE change_hook_registrations SET watermark = ?4, updated_at = ?5 WHERE hook_name = ?1 AND registration_generation = ?2 AND watermark = ?3",
+                params![hook_name, batch.registration_generation, batch.base_revision, batch.target_revision, Utc::now().to_rfc3339()],
+            )?;
+            if updated != 0 {
+                return Ok(true);
+            }
         }
         let current = registration_from_connection(&conn, hook_name)?;
         Ok(current.is_some_and(|registration| {
@@ -557,5 +560,44 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec!["a", "b", "c"]
         );
+    }
+
+    #[test]
+    fn acknowledging_an_idle_hook_does_not_rewrite_its_registration() {
+        let db = DbCore::in_memory().unwrap();
+        let hooks = db.change_hooks();
+        let scope = ChangeHookScope {
+            project_root: "/repo".into(),
+            entity_kinds: BTreeSet::new(),
+        };
+        hooks.register("idle", scope).unwrap();
+        db.storage_manager()
+            .semantic_storage()
+            .upsert_element(&element("a"))
+            .unwrap();
+        let updated_at = || -> String {
+            db.conn
+                .write_conn()
+                .query_row(
+                    "SELECT updated_at FROM change_hook_registrations",
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap()
+        };
+        let registered = updated_at();
+        assert!(
+            hooks
+                .acknowledge(&hooks.dirty_batch("idle", 10).unwrap())
+                .unwrap()
+        );
+        let advanced = updated_at();
+        assert_ne!(advanced, registered);
+        assert!(
+            hooks
+                .acknowledge(&hooks.dirty_batch("idle", 10).unwrap())
+                .unwrap()
+        );
+        assert_eq!(updated_at(), advanced);
     }
 }

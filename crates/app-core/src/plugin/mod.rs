@@ -72,7 +72,7 @@ impl<'app> PluginEndpoints<'app> {
 
     /// Lists MCP tools from ready compiled plugins.
     pub fn plugin_mcp_tools(&self) -> crate::Result<Vec<PluginMcpTool>> {
-        Ok(McpCatalog::load(self)?.tools())
+        Ok(McpCatalog::load(self)?.into_tools())
     }
 
     /// Lists ready compiled View exports with signed renderer constraints.
@@ -89,7 +89,7 @@ impl<'app> PluginEndpoints<'app> {
         &self,
         request: PluginInvocationRequest,
     ) -> crate::Result<PluginInvocationResponse> {
-        let route = McpCatalog::load(self)?.route(&request.tool_name)?;
+        let route = mcp_catalog::resolve_route(self, &request.tool_name)?;
         self.invoke_plugin_mcp_tool_inner(request, route)
     }
 
@@ -98,7 +98,7 @@ impl<'app> PluginEndpoints<'app> {
         request: PluginInvocationRequest,
         lifecycle: PluginInvocationLifecycle,
     ) -> crate::Result<PluginInvocationResponse> {
-        let route = McpCatalog::load(self)?.route(&request.tool_name)?;
+        let route = mcp_catalog::resolve_route(self, &request.tool_name)?;
         mcp_catalog::invoke_compiled_controlled(
             self,
             &route.plugin_id,

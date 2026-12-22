@@ -15,8 +15,10 @@ impl SemanticStorage<'_> {
     ) -> Result<SemanticProjectSnapshot> {
         crate::local::sql::validation::require_non_empty(project_root, "non-empty project root")?;
         self.graph.read(|graph| {
-            let (elements, relationships) = live_search_records(graph, project_root)?;
+            // Watermark first: a publication landing mid-read then leaves an older label, so
+            // callers that cache by version reload instead of keeping mixed records.
             let (commit_version, published_at) = self.graph.published_graph_watermark()?;
+            let (elements, relationships) = live_search_records(graph, project_root)?;
             Ok(SemanticProjectSnapshot {
                 commit_version,
                 published_at,

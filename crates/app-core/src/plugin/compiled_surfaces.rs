@@ -232,7 +232,7 @@ fn invocation_error_response(error: PluginInvocationError) -> HttpResponse {
 }
 
 fn append_plugin_http_routes(plugin: &PublishedPlugin, routes: &mut Vec<CompiledHttpRoute>) {
-    for export in &plugin.exports {
+    for export in plugin.exports.iter() {
         if let ExportSurface::HttpRoute {
             method,
             path_template,
@@ -253,7 +253,7 @@ fn append_plugin_http_routes(plugin: &PublishedPlugin, routes: &mut Vec<Compiled
 }
 
 fn append_plugin_views(plugin: &PublishedPlugin, views: &mut Vec<RendererViewDescriptor>) {
-    for export in &plugin.exports {
+    for export in plugin.exports.iter() {
         match &export.surface {
             ExportSurface::HttpRoute { .. } => {}
             ExportSurface::View {

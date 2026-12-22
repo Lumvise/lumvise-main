@@ -20,7 +20,7 @@ use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use super::{mcp_catalog::McpCatalog, scoped_mcp::scoped_mcp_route};
+use super::{mcp_catalog::resolve_route, scoped_mcp::scoped_mcp_route};
 
 /// Every path under this prefix is App Bridge territory and requires the
 /// runtime bridge credential; everything else bypasses the bridge entirely.
@@ -270,7 +270,7 @@ fn global_mcp_route(
     payload: &AppBridgeInvocationRequestV3,
 ) -> crate::Result<(String, String)> {
     let tool_name = tool_name(&payload.plugin_id, &payload.capability_id);
-    let route = McpCatalog::load(&app.plugin_endpoints())?.route(&tool_name)?;
+    let route = resolve_route(&app.plugin_endpoints(), &tool_name)?;
     if route.plugin_id != payload.plugin_id || route.export_id != payload.capability_id {
         return Err(crate::AppCoreError::invalid_value(
             format!("{}/{}", payload.plugin_id, payload.capability_id),

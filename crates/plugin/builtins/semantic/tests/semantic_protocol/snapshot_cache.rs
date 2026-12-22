@@ -109,7 +109,7 @@ fn analysis_snapshot_cache_reuses_unchanged_revision() {
     );
     assert_eq!(
         fixture.broker.semantic_operation_count("semantic_revision"),
-        3
+        2
     );
     let schema = fixture.analyze("get_graph_schema", "/work/demo", json!({}));
     assert_eq!(schema["element_kinds"]["function"], 2);

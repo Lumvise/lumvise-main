@@ -18,7 +18,6 @@ pub(crate) struct IndexSourceCheckout {
 
 pub(crate) struct IndexSourceBase {
     generation: Option<i64>,
-    inventory: Vec<IndexPathDigest>,
     invalidated_records: BTreeMap<SemanticRecordRef, String>,
     recovery_observation: Option<super::recovery_observation::RecoveredSourceObservation>,
     pub(crate) invalidated_paths: BTreeSet<String>,
@@ -89,22 +88,6 @@ impl IndexSourceCheckout {
             .journal
             .rows
             .get::<CheckpointHeader>("header", control)?;
-        let inventory = if header.is_some() {
-            self.journal.inventory(control)?
-        } else {
-            vec![]
-        };
-        if self
-            .journal
-            .rows
-            .get::<CheckpointHeader>("header", control)?
-            != header
-        {
-            return Err(invalid_checkpoint(
-                &self.journal.binding.checkout_id,
-                "a stable producer base before scanning",
-            ));
-        }
         let invalidated_records = self.unavailable_element_records(control)?;
         let invalidated_paths = invalidated_records
             .values()
@@ -123,7 +106,6 @@ impl IndexSourceCheckout {
                     .as_ref()
                     .is_none_or(|header| header.producer_generation == 0),
             generation: header.map(|header| header.generation),
-            inventory,
             invalidated_records,
             invalidated_paths,
             recovery_observation,
@@ -225,16 +207,6 @@ impl IndexSourceCheckout {
             .filter(|path| !protected.contains(path.as_str()))
             .cloned()
             .collect::<BTreeSet<_>>();
-        let retained: Vec<_> = before
-            .inventory
-            .iter()
-            .filter(|previous| {
-                protected.contains(previous.path.as_str()) && !projected.contains(&previous.path)
-            })
-            .cloned()
-            .collect();
-        inventory.extend(retained);
-        inventory.sort_by(|left, right| left.path.cmp(&right.path));
         let current = self
             .journal
             .rows
@@ -257,6 +229,22 @@ impl IndexSourceCheckout {
                 "the unchanged checkout checkpoint and unavailable source records captured before parsing",
             ));
         }
+        // Loaded only here: idle rounds never compare it, and it decodes one row per source file.
+        // The token above and the generation check in `establish_base` bracket this read.
+        let accepted = if before.generation.is_some() {
+            self.journal.inventory(control)?
+        } else {
+            vec![]
+        };
+        let retained: Vec<_> = accepted
+            .iter()
+            .filter(|previous| {
+                protected.contains(previous.path.as_str()) && !projected.contains(&previous.path)
+            })
+            .cloned()
+            .collect();
+        inventory.extend(retained);
+        inventory.sort_by(|left, right| left.path.cmp(&right.path));
         self.establish_base(&inventory, full, before.generation, control)?;
         let initial = self.journal.header(control)?.producer_generation == 0;
         if initial && !full {
@@ -268,7 +256,7 @@ impl IndexSourceCheckout {
         let mut changed = if initial || recovery.is_some() {
             inventory.iter().map(|entry| entry.path.clone()).collect()
         } else {
-            changed_paths(&inventory, &before.inventory)
+            changed_paths(&inventory, &accepted)
         };
         changed.extend(successfully_projected_invalidations);
         changed.retain(|path| !protected.contains(path.as_str()));
@@ -280,7 +268,7 @@ impl IndexSourceCheckout {
         } else {
             changed.extend(callers);
         }
-        let mut removed = removed_paths(&batch, full, &inventory, &before.inventory);
+        let mut removed = removed_paths(&batch, full, &inventory, &accepted);
         removed.retain(|path| !protected.contains(path.as_str()));
         if changed.is_empty()
             && removed.is_empty()
@@ -293,8 +281,7 @@ impl IndexSourceCheckout {
             return Ok(None);
         }
         // A never-accepted failed path has nothing to preserve in the source partition.
-        let protects_accepted = before
-            .inventory
+        let protects_accepted = accepted
             .iter()
             .any(|entry| protected.contains(entry.path.as_str()));
         let replace_all = full && !protects_accepted && changed.len() == inventory.len();

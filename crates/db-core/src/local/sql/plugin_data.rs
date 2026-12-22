@@ -45,6 +45,12 @@ impl<'db> PluginDataRepository<'db> {
         schema: &Value,
     ) -> Result<PluginDataTableRecord> {
         validate_table_ref(plugin_id, table_name)?;
+        // Callers ensure their tables before most operations; an unchanged table needs no write.
+        if let Some(table) = table_by_name(&self.conn.read_conn(), plugin_id, table_name)?
+            && table.schema == *schema
+        {
+            return Ok(table);
+        }
         let now = Utc::now().to_rfc3339();
         let conn = self.conn.write_conn();
         conn.execute(
@@ -230,6 +236,7 @@ impl<'db> PluginDataRepository<'db> {
         }
         let prefix = key_prefix.unwrap_or_default();
         let after = after_key.unwrap_or_default();
+        let prefix_end = prefix_end(prefix);
         let fetch_limit = i64::try_from(limit + 1)
             .map_err(|_| DbError::invalid_value(limit.to_string(), "SQLite page limit"))?;
         let conn = self.conn.read_conn();
@@ -238,12 +245,19 @@ impl<'db> PluginDataRepository<'db> {
             "SELECT plugin_id, table_name, row_key, value_json, created_at, updated_at
              FROM plugin_data_rows
              WHERE plugin_id = ?1 AND table_name = ?2
-               AND row_key > ?3
+               AND row_key > ?3 AND row_key >= ?4 AND row_key < COALESCE(?6, x'')
                AND substr(CAST(row_key AS BLOB), 1, length(CAST(?4 AS BLOB))) = CAST(?4 AS BLOB)
              ORDER BY row_key LIMIT ?5",
         )?;
         let mapped = stmt.query_map(
-            params![plugin_id, table_name, after, prefix, fetch_limit],
+            params![
+                plugin_id,
+                table_name,
+                after,
+                prefix,
+                fetch_limit,
+                prefix_end
+            ],
             row_from_row,
         )?;
         let mut rows = mapped
@@ -476,6 +490,20 @@ fn execute_mutation(
     Ok(())
 }
 
+/// The first text that sorts after every key with this prefix. `None` means no upper bound:
+/// the query then compares with an empty BLOB, which SQLite sorts after all text.
+fn prefix_end(prefix: &str) -> Option<String> {
+    let mut end = prefix.to_owned();
+    while let Some(last) = end.pop() {
+        // `char` ranges skip the surrogate gap, so the result stays valid UTF-8.
+        if let Some(next) = (last..=char::MAX).nth(1) {
+            end.push(next);
+            return Some(end);
+        }
+    }
+    None
+}
+
 fn table_by_name(
     conn: &Connection,
     plugin_id: &str,
@@ -610,6 +638,54 @@ mod tests {
         assert_eq!(first.next_after_key.as_deref(), Some("element:b"));
         assert_eq!(second.rows[0].row_key, "element:c");
         assert!(second.next_after_key.is_none());
+    }
+
+    #[test]
+    fn rows_page_prefix_bounds_keep_the_last_key_and_exclude_neighbours() {
+        let db = DbCore::in_memory().expect("database");
+        let repository = db.plugin_data();
+        repository
+            .ensure_table("plugin.alpha", "records", &json!({}))
+            .expect("table");
+        // The highest character has no successor, so its bound must carry to the one before it.
+        let prefix = "a\u{10FFFF}";
+        let last = "a\u{10FFFF}\u{10FFFF}z";
+        for key in ["a", prefix, last, "b"] {
+            repository
+                .put_row("plugin.alpha", "records", key, &json!({}))
+                .expect("row");
+        }
+        for (prefix, expected) in [
+            (Some(prefix), vec![prefix, last]),
+            (Some("\u{10FFFF}"), vec![]),
+            (None, vec!["a", prefix, last, "b"]),
+        ] {
+            let page = repository
+                .rows_page("plugin.alpha", "records", prefix, None, 10)
+                .expect("page");
+            let keys = page
+                .rows
+                .iter()
+                .map(|row| row.row_key.as_str())
+                .collect::<Vec<_>>();
+            assert_eq!(keys, expected, "{prefix:?}");
+        }
+    }
+
+    #[test]
+    fn ensure_table_writes_only_a_new_or_changed_schema() {
+        let db = DbCore::in_memory().expect("database");
+        let repository = db.plugin_data();
+        let ensure = |schema| {
+            repository
+                .ensure_table("plugin.alpha", "records", &schema)
+                .expect("table")
+        };
+        let created = ensure(json!({"version": 1}));
+        assert_eq!(ensure(json!({"version": 1})), created);
+        let changed = ensure(json!({"version": 2}));
+        assert_eq!(changed.schema, json!({"version": 2}));
+        assert_ne!(changed.updated_at, created.updated_at);
     }
 
     #[test]

@@ -18,7 +18,7 @@ use crate::{
 
 pub(crate) struct PluginEntry {
     plugin_id: String,
-    exports: Vec<ExportDescriptor>,
+    exports: Arc<[ExportDescriptor]>,
     validators: HashMap<String, ExportValidators>,
     package_root: PathBuf,
     view_file_sha256: BTreeMap<String, String>,
@@ -31,7 +31,7 @@ impl PluginEntry {
     pub(crate) fn from_package(package: &InstalledPlugin) -> Result<Self, PluginRuntimeError> {
         Ok(Self {
             plugin_id: package.plugin_id().to_owned(),
-            exports: package.exports().to_vec(),
+            exports: package.exports().into(),
             validators: compile_exports(package)?,
             package_root: package.root().to_path_buf(),
             view_file_sha256: signed_view_files(package),
@@ -45,7 +45,7 @@ impl PluginEntry {
         &self.plugin_id
     }
 
-    pub(crate) fn exports(&self) -> &[ExportDescriptor] {
+    pub(crate) fn exports(&self) -> &Arc<[ExportDescriptor]> {
         &self.exports
     }
 

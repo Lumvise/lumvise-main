@@ -138,7 +138,12 @@ fn read_current(
             Some("code_intelligence"),
         )?
     };
-    validate_publication(&snapshot, project_root, context)?;
+    // Live search promises current entries, not one frozen publication. Any project's commit moves
+    // the watermark, so retrying here reloaded the whole project until the deadline during imports.
+    // The next search still notices the newer watermark and reloads.
+    if !live_search {
+        validate_publication(&snapshot, project_root, context)?;
+    }
     retain_active(&mut snapshot);
     Ok(snapshot)
 }

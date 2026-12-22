@@ -59,11 +59,11 @@ impl PluginSystem {
 fn commands_for_plugin(plugin: super::PublishedPlugin) -> Vec<PublishedCommand> {
     plugin
         .exports
-        .into_iter()
+        .iter()
         .filter(|export| export.surface == ExportSurface::Command)
         .map(|export| PublishedCommand {
             plugin_id: plugin.plugin_id.clone(),
-            export,
+            export: export.clone(),
         })
         .collect()
 }

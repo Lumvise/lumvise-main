@@ -114,8 +114,8 @@ pub struct PluginSystem {
 pub struct PublishedPlugin {
     /// Stable signed plugin identity.
     pub plugin_id: String,
-    /// Signed exports available through the ready process.
-    pub exports: Vec<ExportDescriptor>,
+    /// Signed exports available through the ready process, shared with the catalog.
+    pub exports: Arc<[ExportDescriptor]>,
 }
 
 /// Read-only identity of one ready supervised plugin subprocess.
@@ -656,7 +656,7 @@ impl PluginSystem {
                 .filter(|entry| entry.is_ready())
                 .map(|entry| PublishedPlugin {
                     plugin_id: entry.plugin_id().to_owned(),
-                    exports: entry.exports().to_vec(),
+                    exports: Arc::clone(entry.exports()),
                 })
                 .collect()
         })
@@ -669,7 +669,7 @@ impl PluginSystem {
                 .into_iter()
                 .map(|entry| PublishedPlugin {
                     plugin_id: entry.plugin_id().to_owned(),
-                    exports: entry.exports().to_vec(),
+                    exports: Arc::clone(entry.exports()),
                 })
                 .collect()
         })
@@ -870,13 +870,14 @@ fn active_process(entry: &PluginEntry) -> Result<Option<ActivePluginProcess>, Pl
 fn filter_scoped_plugin(plugin: PublishedPlugin, scope: &str) -> Option<PublishedPlugin> {
     let exports = plugin
         .exports
-        .into_iter()
+        .iter()
         .filter(|export| {
             matches!(&export.surface,
             lumvise_plugin_package::ExportSurface::ScopedMcpTool { scope: signed }
                 if signed == scope)
         })
-        .collect::<Vec<_>>();
+        .cloned()
+        .collect::<Arc<[_]>>();
     (!exports.is_empty()).then_some(PublishedPlugin {
         plugin_id: plugin.plugin_id,
         exports,

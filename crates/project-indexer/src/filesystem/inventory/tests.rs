@@ -55,3 +55,25 @@ fn raw_non_utf8_events_are_excluded_without_touching_the_filesystem() {
             .is_err()
     );
 }
+
+#[test]
+fn only_directories_with_ignore_files_compile_their_own_policy() {
+    let root = tempfile::tempdir().unwrap();
+    let (plain, own) = (root.path().join("plain"), root.path().join("own"));
+    for directory in [&plain, &own] {
+        fs::create_dir(directory).unwrap();
+    }
+    fs::write(own.join(".lumignore"), "*.log\n").unwrap();
+    let mut inventory = ProjectInventory::new(root.path(), None);
+    for directory in [&plain, &own] {
+        inventory.ensure_policy(directory).unwrap();
+    }
+    let shares_root = |directory: &Path| {
+        Arc::ptr_eq(
+            &inventory.policies[directory],
+            &inventory.policies[root.path()],
+        )
+    };
+    assert!(shares_root(&plain));
+    assert!(!shares_root(&own));
+}

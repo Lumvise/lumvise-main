@@ -5,8 +5,6 @@
 //! unavailability on invocation instead of vanishing from `tools/list`. This contract
 //! is covered by `compiled_plugin_restart_keeps_route_and_recovers_invocation`.
 
-use std::collections::BTreeMap;
-
 use lumvise_plugin_package::ExportSurface;
 use lumvise_plugin_protocol::WireOutcome;
 use lumvise_plugin_runtime::{
@@ -29,7 +27,6 @@ pub(crate) struct McpToolRoute {
 
 pub(crate) struct McpCatalog {
     tools: Vec<PluginMcpTool>,
-    routes: BTreeMap<String, McpToolRoute>,
 }
 
 impl McpCatalog {
@@ -38,16 +35,43 @@ impl McpCatalog {
         finalize_catalog(candidates)
     }
 
-    pub(crate) fn tools(&self) -> Vec<PluginMcpTool> {
-        self.tools.clone()
+    pub(crate) fn into_tools(self) -> Vec<PluginMcpTool> {
+        self.tools
     }
+}
 
-    pub(crate) fn route(&self, tool_name: &str) -> Result<McpToolRoute> {
-        self.routes
-            .get(tool_name)
-            .cloned()
-            .ok_or_else(|| AppCoreError::invalid_value(tool_name, "ready compiled plugin tool"))
+/// Finds the one export behind a tool name without copying any tool schema.
+/// For example, `resolve_route(endpoints, "app_plugin.builtin.semantic.search_graph")`.
+pub(crate) fn resolve_route(
+    endpoints: &PluginEndpoints<'_>,
+    tool_name: &str,
+) -> Result<McpToolRoute> {
+    let mut plugins = endpoints.app.plugin_system().cataloged_plugins()?;
+    plugins.sort_by(|left, right| left.plugin_id.cmp(&right.plugin_id));
+    let mut matches = plugins.iter().flat_map(|plugin| {
+        plugin
+            .exports
+            .iter()
+            .filter(|export| {
+                matches!(export.surface, ExportSurface::McpTool)
+                    && tool_name_for(&plugin.plugin_id, &export.id) == tool_name
+            })
+            .map(|export| McpToolRoute {
+                plugin_id: plugin.plugin_id.clone(),
+                export_id: export.id.clone(),
+            })
+    });
+    let route = matches
+        .next()
+        .ok_or_else(|| AppCoreError::invalid_value(tool_name, "ready compiled plugin tool"))?;
+    if let Some(other) = matches.next() {
+        return Err(collision(tool_name, &route.plugin_id, &other.plugin_id));
     }
+    Ok(route)
+}
+
+fn tool_name_for(plugin_id: &str, export_id: &str) -> String {
+    format!("app_plugin.{plugin_id}.{export_id}")
 }
 
 pub(crate) fn invoke_compiled(
@@ -89,7 +113,7 @@ pub(crate) fn invoke_compiled_controlled(
     Ok(invocation_response(outcome))
 }
 
-fn compiled_candidates(mut plugins: Vec<PublishedPlugin>) -> Vec<CatalogCandidate> {
+fn compiled_candidates(mut plugins: Vec<PublishedPlugin>) -> Vec<PluginMcpTool> {
     plugins.sort_by(|left, right| left.plugin_id.cmp(&right.plugin_id));
     plugins
         .into_iter()
@@ -97,22 +121,22 @@ fn compiled_candidates(mut plugins: Vec<PublishedPlugin>) -> Vec<CatalogCandidat
         .collect()
 }
 
-fn compiled_plugin_candidates(plugin: PublishedPlugin) -> Vec<CatalogCandidate> {
+fn compiled_plugin_candidates(plugin: PublishedPlugin) -> Vec<PluginMcpTool> {
     plugin
         .exports
-        .into_iter()
+        .iter()
         .filter(|export| matches!(export.surface, ExportSurface::McpTool))
         .map(|export| {
             let description = if export.description.trim().is_empty() {
-                export.name
+                &export.name
             } else {
-                export.description
+                &export.description
             };
             candidate(
                 &plugin.plugin_id,
-                export.id,
-                description,
-                export.input_schema,
+                export.id.clone(),
+                description.clone(),
+                export.input_schema.clone(),
             )
         })
         .collect()
@@ -123,46 +147,39 @@ fn candidate(
     export_id: String,
     description: String,
     input_schema: serde_json::Value,
-) -> CatalogCandidate {
-    let tool_name = format!("app_plugin.{plugin_id}.{export_id}");
-    CatalogCandidate {
-        tool: PluginMcpTool {
-            plugin_id: plugin_id.into(),
-            tool_name,
-            description,
-            input_schema,
-        },
-        route: McpToolRoute {
-            plugin_id: plugin_id.into(),
-            export_id,
-        },
+) -> PluginMcpTool {
+    let tool_name = tool_name_for(plugin_id, &export_id);
+    PluginMcpTool {
+        plugin_id: plugin_id.into(),
+        tool_name,
+        description,
+        input_schema,
     }
 }
 
-fn finalize_catalog(mut candidates: Vec<CatalogCandidate>) -> Result<McpCatalog> {
-    candidates.sort_by(|left, right| left.tool.tool_name.cmp(&right.tool.tool_name));
-    reject_collisions(&candidates)?;
-    let mut tools = Vec::with_capacity(candidates.len());
-    let mut routes = BTreeMap::new();
-    for candidate in candidates {
-        routes.insert(candidate.tool.tool_name.clone(), candidate.route);
-        tools.push(candidate.tool);
-    }
-    Ok(McpCatalog { tools, routes })
+fn finalize_catalog(mut tools: Vec<PluginMcpTool>) -> Result<McpCatalog> {
+    tools.sort_by(|left, right| left.tool_name.cmp(&right.tool_name));
+    reject_collisions(&tools)?;
+    Ok(McpCatalog { tools })
 }
 
-fn reject_collisions(candidates: &[CatalogCandidate]) -> Result<()> {
-    for collision in candidates.windows(2) {
-        if collision[0].tool.tool_name != collision[1].tool.tool_name {
+fn collision(tool_name: &str, left: &str, right: &str) -> AppCoreError {
+    AppCoreError::PluginMcpCollision {
+        tool_name: tool_name.into(),
+        plugin_ids: vec![left.into(), right.into()],
+    }
+}
+
+fn reject_collisions(tools: &[PluginMcpTool]) -> Result<()> {
+    for pair in tools.windows(2) {
+        if pair[0].tool_name != pair[1].tool_name {
             continue;
         }
-        return Err(AppCoreError::PluginMcpCollision {
-            tool_name: collision[0].tool.tool_name.clone(),
-            plugin_ids: vec![
-                collision[0].tool.plugin_id.clone(),
-                collision[1].tool.plugin_id.clone(),
-            ],
-        });
+        return Err(collision(
+            &pair[0].tool_name,
+            &pair[0].plugin_id,
+            &pair[1].plugin_id,
+        ));
     }
     Ok(())
 }
@@ -181,9 +198,4 @@ fn invocation_response(outcome: WireOutcome) -> PluginInvocationResponse {
             job_id: None,
         },
     }
-}
-
-struct CatalogCandidate {
-    tool: PluginMcpTool,
-    route: McpToolRoute,
 }

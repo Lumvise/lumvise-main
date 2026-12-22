@@ -4,6 +4,7 @@ use crate::{ScanError, ScanScope, SourceEntry, SourceKind};
 use ignore::gitignore::{Gitignore, GitignoreBuilder};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 #[cfg(all(test, unix))]
 mod tests;
@@ -11,7 +12,7 @@ mod tests;
 pub(super) struct ProjectInventory<'root> {
     root: &'root Path,
     user_ignore: Option<&'root Path>,
-    policies: BTreeMap<PathBuf, (GitignoreBuilder, Gitignore)>,
+    policies: BTreeMap<PathBuf, Arc<(GitignoreBuilder, Gitignore)>>,
     entries: BTreeMap<String, SourceEntry>,
     failures: Vec<ScanError>,
 }
@@ -191,25 +192,53 @@ impl<'root> ProjectInventory<'root> {
         if self.policies.contains_key(directory) {
             return Ok(());
         }
-        let mut builder = self.inherited_policy(directory)?;
+        let inherited = self.inherited_policy(directory)?;
+        let mut ignore_files = Vec::new();
         for name in [".gitignore", ".lumignore"] {
-            add_ignore_file(&mut builder, &directory.join(name))?;
+            let path = directory.join(name);
+            if path
+                .try_exists()
+                .map_err(|error| path_error(&path, error))?
+            {
+                ignore_files.push(path);
+            }
         }
-        let policy = builder
-            .build()
-            .map_err(|error| path_error(directory, error))?;
-        self.policies
-            .insert(directory.to_owned(), (builder, policy));
+        // Compiling a policy dominates a scan, and most directories add no rules of their own.
+        let policy = match inherited {
+            Some(parent) if ignore_files.is_empty() => parent,
+            inherited => {
+                let mut builder = match inherited {
+                    Some(parent) => parent.0.clone(),
+                    None => self.root_builder()?,
+                };
+                for path in ignore_files {
+                    add_ignore_file(&mut builder, &path)?;
+                }
+                let policy = builder
+                    .build()
+                    .map_err(|error| path_error(directory, error))?;
+                Arc::new((builder, policy))
+            }
+        };
+        self.policies.insert(directory.to_owned(), policy);
         Ok(())
     }
-    fn inherited_policy(&mut self, directory: &Path) -> Result<GitignoreBuilder, ScanError> {
+
+    fn root_builder(&self) -> Result<GitignoreBuilder, ScanError> {
+        // User-wide rules come first, so a project's own ignore files can re-include paths.
+        let mut builder = GitignoreBuilder::new(self.root);
+        if let Some(user_ignore) = self.user_ignore {
+            add_ignore_file(&mut builder, user_ignore)?;
+        }
+        Ok(builder)
+    }
+
+    fn inherited_policy(
+        &mut self,
+        directory: &Path,
+    ) -> Result<Option<Arc<(GitignoreBuilder, Gitignore)>>, ScanError> {
         if directory == self.root {
-            // User-wide rules come first, so a project's own ignore files can re-include paths.
-            let mut builder = GitignoreBuilder::new(self.root);
-            if let Some(user_ignore) = self.user_ignore {
-                add_ignore_file(&mut builder, user_ignore)?;
-            }
-            return Ok(builder);
+            return Ok(None);
         }
         let parent = directory.parent().ok_or_else(|| {
             invalid(
@@ -218,7 +247,7 @@ impl<'root> ProjectInventory<'root> {
             )
         })?;
         self.ensure_policy(parent)?;
-        Ok(self.policies[parent].0.clone())
+        Ok(Some(Arc::clone(&self.policies[parent])))
     }
 }
 

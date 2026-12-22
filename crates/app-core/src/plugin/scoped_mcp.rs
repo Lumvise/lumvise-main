@@ -95,19 +95,23 @@ fn compiled_candidates(plugins: Vec<PublishedPlugin>) -> Vec<(PluginMcpTool, Sco
     plugins
         .into_iter()
         .flat_map(|plugin| {
-            plugin.exports.into_iter().map(move |export| {
-                let description = if export.description.trim().is_empty() {
-                    export.name
-                } else {
-                    export.description
-                };
-                candidate(
-                    &plugin.plugin_id,
-                    export.id,
-                    description,
-                    export.input_schema,
-                )
-            })
+            plugin
+                .exports
+                .iter()
+                .map(|export| {
+                    let description = if export.description.trim().is_empty() {
+                        &export.name
+                    } else {
+                        &export.description
+                    };
+                    candidate(
+                        &plugin.plugin_id,
+                        export.id.clone(),
+                        description.clone(),
+                        export.input_schema.clone(),
+                    )
+                })
+                .collect::<Vec<_>>()
         })
         .collect()
 }
