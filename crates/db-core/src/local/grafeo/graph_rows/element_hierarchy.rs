@@ -4,8 +4,9 @@ use super::{
 };
 use crate::local::grafeo::graph_reads::GrafeoResult;
 use crate::local::grafeo::graph_row_projection::{semantic_element_from_node, string_property};
+use crate::local::grafeo::indexed_graph::IndexedGraph;
 use crate::{Result, SemanticElement, SemanticRelationship};
-use grafeo::{GrafeoDB, Value as GrafeoValue};
+use grafeo::Value as GrafeoValue;
 use std::collections::BTreeMap;
 fn relationship_is_contains(relationship: &SemanticRelationship) -> bool {
     relationship.relationship_kind == CONTAINS_RELATIONSHIP_KIND
@@ -13,7 +14,7 @@ fn relationship_is_contains(relationship: &SemanticRelationship) -> bool {
 }
 
 pub(crate) fn semantic_elements_for_paths_including_inactive(
-    database: &GrafeoDB,
+    database: &IndexedGraph,
     project_root: &str,
     paths: &[String],
 ) -> Result<Vec<SemanticElement>> {
@@ -25,7 +26,7 @@ pub(crate) fn semantic_elements_for_paths_including_inactive(
 }
 
 fn semantic_elements_for_path(
-    database: &GrafeoDB,
+    database: &IndexedGraph,
     project_root: &str,
     path: &str,
 ) -> Result<Vec<SemanticElement>> {
@@ -55,7 +56,7 @@ fn semantic_elements_for_path(
 }
 
 pub(super) fn parent_element_id_for(
-    database: &GrafeoDB,
+    database: &IndexedGraph,
     semantic_element_id: &str,
 ) -> Result<Option<String>> {
     let mut property_parent = None;

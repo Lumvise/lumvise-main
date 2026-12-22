@@ -23,6 +23,8 @@ impl GraphState {
         &self,
         publish: impl FnOnce(&GraphPublication<'_>) -> Result<R>,
     ) -> Result<R> {
+        // Initialize before taking any gate: startup publishes through these gates itself.
+        self.snapshot()?;
         let (admission, writer) = self.acquire_publication_gate();
         let publication = GraphPublication {
             store: self,
@@ -98,7 +100,7 @@ impl GraphPublication<'_> {
         after_commit: impl FnOnce(R) -> Result<T>,
         mutation_count: impl FnOnce(&T) -> usize,
     ) -> Result<GraphPostCommit<T>> {
-        let graph = self.store.snapshot();
+        let graph = self.store.snapshot()?;
         let transaction = GraphTransaction::begin(graph.as_ref(), &self.store.work)?;
         let write_result = write(&transaction);
         let elements_changed = transaction.elements_changed.get();

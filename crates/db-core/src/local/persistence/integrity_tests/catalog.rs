@@ -1,4 +1,5 @@
 use super::*;
+use crate::local::grafeo::indexed_graph::IndexedGraph;
 
 fn metadata_key(kind: &str, identity: &str) -> String {
     serde_json::to_string(&(ROOT, kind, identity)).unwrap()
@@ -18,7 +19,7 @@ fn revision_row_ids(persistence: &LocalPersistence, key: &str) -> Vec<grafeo::No
         .storage_manager()
         .semantic_storage()
         .graph
-        .read(|graph| {
+        .read_open(|graph| {
             graph
                 .find_nodes_by_property("revision_row_key", &grafeo::Value::from(key))
                 .unwrap()
@@ -39,7 +40,7 @@ fn revision_row_payload_by_id(persistence: &LocalPersistence, id: grafeo::NodeId
         .storage_manager()
         .semantic_storage()
         .graph
-        .read(|graph| {
+        .read_open(|graph| {
             let node = graph.get_node(id).unwrap().expect("revision metadata row");
             let Some(grafeo::Value::String(payload)) = node.get_property("revision_row_json")
             else {
@@ -56,7 +57,7 @@ fn revision_row_payload(persistence: &LocalPersistence, key: &str) -> String {
 }
 
 fn revision_row_snapshot_from_graph(
-    graph: &grafeo::GrafeoDB,
+    graph: &IndexedGraph,
     id: grafeo::NodeId,
 ) -> (Vec<String>, Vec<(String, grafeo::Value)>) {
     let source = graph.get_node(id).unwrap().expect("source revision row");
@@ -82,7 +83,7 @@ fn revision_row_snapshot(
         .storage_manager()
         .semantic_storage()
         .graph
-        .read(|graph| revision_row_snapshot_from_graph(graph, id))
+        .read_open(|graph| revision_row_snapshot_from_graph(graph, id))
 }
 
 fn clone_revision_row(persistence: &LocalPersistence, key: &str) {
@@ -216,7 +217,7 @@ fn element_body_ids(persistence: &LocalPersistence, record_id: &str) -> Vec<graf
         .storage_manager()
         .semantic_storage()
         .graph
-        .read(|graph| {
+        .read_open(|graph| {
             graph
                 .find_nodes_by_property("semantic_element_id", &grafeo::Value::from(record_id))
                 .unwrap()

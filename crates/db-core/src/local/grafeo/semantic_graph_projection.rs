@@ -1,15 +1,16 @@
 use crate::domain::graph_views::{BatchedGraphRows, ProjectionArtifact, ProjectionElement};
+use crate::local::grafeo::indexed_graph::IndexedGraph;
 use crate::{
     Result, SemanticGraphProjection, SemanticGraphProjectionRequest, SemanticRelationship,
 };
-use grafeo::{Direction, EdgeId, GrafeoDB, NodeId, Snapshot, Value as GrafeoValue};
+use grafeo::{Direction, EdgeId, NodeId, Snapshot, Value as GrafeoValue};
 use std::collections::{HashMap, HashSet};
 const EDGE_PROPERTIES: &[&str] = &["relationship_kind", "label"];
 mod row_decoding;
 pub(super) use crate::domain::graph_views::slice_file_projection;
 use row_decoding::*;
 pub(crate) fn project(
-    graph: &GrafeoDB,
+    graph: &IndexedGraph,
     request: &SemanticGraphProjectionRequest,
     commit_version: i64,
     published_at: String,

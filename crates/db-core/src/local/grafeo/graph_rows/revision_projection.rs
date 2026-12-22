@@ -1,5 +1,6 @@
 //! Native projection of accepted identities; only policy-approved working artifact bodies change in place.
 use super::*;
+use crate::local::grafeo::indexed_graph::IndexedGraph;
 use crate::local::grafeo::revision_rows::DEFAULT_SELECTION;
 use crate::{
     SemanticRecordKind, SemanticRecordRef, SemanticRevisionBody, SemanticRevisionConnection,
@@ -63,7 +64,7 @@ impl RevisionProjectionFlag {
 
 impl RevisionProjection {
     pub(crate) fn prepare(
-        database: &GrafeoDB,
+        database: &IndexedGraph,
         state: &SemanticRevisionState,
         plan: &SemanticRevisionPublicationPlan,
         adopted: bool,
@@ -82,7 +83,7 @@ impl RevisionProjection {
     }
 
     pub(crate) fn prepare_restore(
-        database: &GrafeoDB,
+        database: &IndexedGraph,
         before: &SemanticRevisionState,
         after: &SemanticRevisionState,
         adopted: bool,
@@ -101,7 +102,7 @@ impl RevisionProjection {
     }
 
     fn prepare_changes(
-        database: &GrafeoDB,
+        database: &IndexedGraph,
         state: &SemanticRevisionState,
         changes: RevisionProjectionChanges<'_>,
         adopted: bool,
@@ -439,7 +440,7 @@ fn connection_has_unavailable_endpoint(
 type RevisionNodeIndex = BTreeMap<SemanticRecordRef, Option<NodeId>>;
 
 fn prepare_nodes(
-    database: &GrafeoDB,
+    database: &IndexedGraph,
     root: &str,
     records: &BTreeMap<&SemanticRecordRef, &SemanticStoredRevision>,
     mut pending: Vec<SemanticRecordRef>,
@@ -500,7 +501,7 @@ fn prepare_node_insert(stored: &SemanticStoredRevision, root: &str) -> Result<Re
 }
 
 pub(crate) fn existing_projection_node(
-    database: &GrafeoDB,
+    database: &IndexedGraph,
     record: &SemanticRecordRef,
     root: &str,
 ) -> Result<Option<NodeId>> {
@@ -570,7 +571,7 @@ pub(crate) fn existing_projection_node(
 }
 
 pub(crate) fn prepare_revision_body_collection(
-    database: &GrafeoDB,
+    database: &IndexedGraph,
     root: &str,
     records: &[SemanticRecordRef],
 ) -> Result<Vec<NodeId>> {

@@ -44,8 +44,14 @@ pub(in crate::local) fn lock_graph_startup(path: &Path) -> Result<GraphStartupLo
     Ok(GraphStartupLock(lock))
 }
 
-trait CompactionEnvironment {
+/// Disk probe and checkpoint seam shared by startup compaction and the startup
+/// checkpoint, so both see the same free space and checkpoint outcome.
+pub(in crate::local) trait StartupCheckpointEnvironment {
     fn available_bytes(&self, directory: &Path) -> Result<u64>;
+
+    fn checkpoint(&self, checkpoint: impl FnOnce() -> Result<()>) -> Result<()> {
+        checkpoint()
+    }
 
     #[cfg(test)]
     fn before_verify(&self, _path: &Path) -> Result<()> {
@@ -58,9 +64,9 @@ trait CompactionEnvironment {
     }
 }
 
-struct SystemCompactionEnvironment;
+pub(in crate::local) struct SystemStartupCheckpointEnvironment;
 
-impl CompactionEnvironment for SystemCompactionEnvironment {
+impl StartupCheckpointEnvironment for SystemStartupCheckpointEnvironment {
     fn available_bytes(&self, directory: &Path) -> Result<u64> {
         available_disk_bytes(directory)
     }
@@ -105,18 +111,11 @@ struct PackedGraphCopy {
 }
 
 /// Packs eligible files before runtime shares the handle. For example, runtime
-/// calls `compact_graph_on_startup(graph, &config)?` immediately after replay.
+/// calls `compact_graph_on_startup(graph, &config, environment)?` immediately after replay.
 pub(in crate::local) fn compact_graph_on_startup(
     graph: GrafeoDB,
     config: &Config,
-) -> Result<GrafeoDB> {
-    compact_with_environment(graph, config, &SystemCompactionEnvironment)
-}
-
-fn compact_with_environment(
-    graph: GrafeoDB,
-    config: &Config,
-    environment: &impl CompactionEnvironment,
+    environment: &impl StartupCheckpointEnvironment,
 ) -> Result<GrafeoDB> {
     match prepare_packed_copy(&graph, environment) {
         Ok(Some(copy)) => install_packed_copy(graph, config, copy, environment),
@@ -130,12 +129,18 @@ fn compact_with_environment(
 
 fn prepare_packed_copy(
     graph: &GrafeoDB,
-    environment: &impl CompactionEnvironment,
+    environment: &impl StartupCheckpointEnvironment,
 ) -> Result<Option<PackedGraphCopy>> {
     if !graph_is_eligible(graph, environment)? {
         return Ok(None);
     }
-    graph.wal_checkpoint().map_err(graph_error)?;
+    environment.checkpoint(|| {
+        // Typed I/O errors match what the startup checkpoint reports through the seam.
+        graph.wal_checkpoint().map_err(|error| match error {
+            grafeo::Error::Io(error) => DbError::Io(error),
+            error => graph_error(error),
+        })
+    })?;
     // Replay can change occupancy; the checkpoint can also reclaim space itself.
     if !graph_is_eligible(graph, environment)? {
         return Ok(None);
@@ -143,7 +148,10 @@ fn prepare_packed_copy(
     stage_packed_copy(graph, environment).map(Some)
 }
 
-fn graph_is_eligible(graph: &GrafeoDB, environment: &impl CompactionEnvironment) -> Result<bool> {
+fn graph_is_eligible(
+    graph: &GrafeoDB,
+    environment: &impl StartupCheckpointEnvironment,
+) -> Result<bool> {
     let usage = GraphFileUsage::read(graph)?;
     if !usage.exceeds_threshold() {
         tracing::info!(target: "db-core::startup", event = "graph_compaction_skipped", reason = "below_threshold",
@@ -159,7 +167,7 @@ fn graph_is_eligible(graph: &GrafeoDB, environment: &impl CompactionEnvironment)
 fn copy_fits_disk(
     path: &Path,
     usage: &GraphFileUsage,
-    environment: &impl CompactionEnvironment,
+    environment: &impl StartupCheckpointEnvironment,
 ) -> Result<bool> {
     let available_bytes = environment.available_bytes(parent_directory(path))?;
     // The whole current file is a conservative upper bound for a packed copy.
@@ -174,7 +182,7 @@ fn copy_fits_disk(
 
 fn stage_packed_copy(
     graph: &GrafeoDB,
-    _environment: &impl CompactionEnvironment,
+    _environment: &impl StartupCheckpointEnvironment,
 ) -> Result<PackedGraphCopy> {
     let file = graph
         .file_manager()
@@ -226,7 +234,7 @@ fn install_packed_copy(
     graph: GrafeoDB,
     config: &Config,
     copy: PackedGraphCopy,
-    environment: &impl CompactionEnvironment,
+    environment: &impl StartupCheckpointEnvironment,
 ) -> Result<GrafeoDB> {
     // close() checkpoints, closes WAL handles and removes the old database's WAL.
     // No old handle may survive the rename and later checkpoint over the new file.
@@ -242,7 +250,7 @@ fn install_packed_copy(
 fn replace_and_reopen(
     config: &Config,
     copy: PackedGraphCopy,
-    environment: &impl CompactionEnvironment,
+    environment: &impl StartupCheckpointEnvironment,
 ) -> Result<GrafeoDB> {
     let mut swapped = false;
     let result = swap_packed_copy(config, &copy, &mut swapped, environment);
@@ -266,7 +274,7 @@ fn swap_packed_copy(
     config: &Config,
     copy: &PackedGraphCopy,
     swapped: &mut bool,
-    _environment: &impl CompactionEnvironment,
+    _environment: &impl StartupCheckpointEnvironment,
 ) -> Result<GrafeoDB> {
     // A retained backup-chain WAL belongs to the old database id: leave it alone.
     if copy.wal_path.try_exists()? {

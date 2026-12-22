@@ -136,7 +136,7 @@ fn failed_post_commit_invalidates_projection_cache_and_blocks_stable_reads() {
     }
     assert_eq!(store.projection_cache_len(), 0);
     assert!(store.checkpoint().is_err());
-    assert_eq!(store.read(|graph| graph.all_nodes().unwrap().len()), 1);
+    assert_eq!(store.read_open(|graph| graph.all_nodes().unwrap().len()), 1);
     let read_error = store.stable_read(|_| Ok(())).unwrap_err();
     assert!(
         read_error
@@ -168,21 +168,21 @@ fn failed_graph_transaction_rolls_back_all_changes() {
     let store = GraphStore::new(GrafeoDB::new_in_memory());
     let result = write_then_fail(&store);
     assert!(result.is_err());
-    assert_eq!(store.read(|graph| graph.all_nodes().unwrap().len()), 0);
+    assert_eq!(store.read_open(|graph| graph.all_nodes().unwrap().len()), 0);
     assert!(rolled_back_property_index_is_empty(&store));
 }
 
 #[test]
 fn leased_snapshot_does_not_observe_uncommitted_graph_changes() {
     let store = Arc::new(GraphStore::new(GrafeoDB::new_in_memory()));
-    let snapshot = store.snapshot();
+    let snapshot = store.snapshot().unwrap();
     let (changed_rx, release_tx, writer) = spawn_pending_writer(Arc::clone(&store));
     changed_rx.recv().unwrap();
     let visible_before_commit = snapshot.all_nodes().unwrap().len();
     release_tx.send(()).unwrap();
     writer.join().unwrap();
     assert_eq!(visible_before_commit, 0);
-    assert_eq!(store.read(|graph| graph.all_nodes().unwrap().len()), 1);
+    assert_eq!(store.read_open(|graph| graph.all_nodes().unwrap().len()), 1);
 }
 
 #[test]
@@ -257,7 +257,7 @@ fn stale_plan_retries_without_losing_the_intervening_write() {
             Ok(())
         })
         .unwrap();
-    assert_eq!(store.read(|graph| graph.all_nodes().unwrap().len()), 2);
+    assert_eq!(store.read_open(|graph| graph.all_nodes().unwrap().len()), 2);
 }
 
 #[test]
@@ -372,7 +372,7 @@ fn write_then_fail(store: &GraphStore) -> Result<()> {
 }
 
 fn rolled_back_property_index_is_empty(store: &GraphStore) -> bool {
-    store.read(|graph| {
+    store.read_open(|graph| {
         graph
             .find_nodes_by_property("kind", &grafeo::Value::from("uncommitted"))
             .unwrap()
@@ -470,7 +470,7 @@ fn checkpoint_persists_state_across_reopen() {
     }
 
     let reopened = GraphStore::new(GrafeoDB::open(&graph_path).unwrap());
-    let surviving = reopened.read(|graph| graph.all_nodes().unwrap().len());
+    let surviving = reopened.read_open(|graph| graph.all_nodes().unwrap().len());
     assert_eq!(surviving, 1, "written node survives checkpoint and reopen");
 }
 

@@ -1,8 +1,9 @@
 //! Canonical physical membership copies represent one set member; other duplicate metadata stays invalid.
 use super::*;
+use crate::local::grafeo::indexed_graph::IndexedGraph;
 
 pub(in super::super) fn validate_membership_row_copies(
-    graph: &GrafeoDB,
+    graph: &IndexedGraph,
     root: &str,
     key: &str,
     copies: &[NodeId],
@@ -21,7 +22,7 @@ pub(in super::super) fn validate_membership_row_copies(
 }
 
 fn validate_canonical_membership_copy(
-    graph: &GrafeoDB,
+    graph: &IndexedGraph,
     root: &str,
     key: &str,
     id: NodeId,
@@ -54,7 +55,7 @@ fn require_membership_copy_identity(root: &str, key: &str, row: &RevisionRow) ->
 }
 
 fn validate_membership_copy_properties(
-    graph: &GrafeoDB,
+    graph: &IndexedGraph,
     key: &str,
     id: NodeId,
     canonical: &str,
@@ -78,7 +79,7 @@ fn validate_membership_copy_properties(
 }
 
 fn validate_membership_copy_lookups(
-    graph: &GrafeoDB,
+    graph: &IndexedGraph,
     root: &str,
     key: &str,
     id: NodeId,

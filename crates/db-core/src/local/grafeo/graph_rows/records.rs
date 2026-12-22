@@ -1,5 +1,6 @@
 use super::*;
 use crate::local::grafeo::committed_columns::CommittedPropertyRows;
+use crate::local::grafeo::indexed_graph::IndexedGraph;
 
 #[cfg(test)]
 pub(crate) fn semantic_node_id_index(
@@ -65,7 +66,7 @@ const COMPLETE_ARTIFACT_PROPERTIES: &[&str] = &[
     "revision_selected",
 ];
 pub(crate) fn semantic_element_by_id_selective(
-    database: &GrafeoDB,
+    database: &IndexedGraph,
     semantic_element_id: &str,
 ) -> Result<Option<SemanticElement>> {
     let node_ids = database
@@ -84,7 +85,7 @@ pub(crate) fn semantic_element_by_id_selective(
 /// Tests current project membership without requiring an artifact's historical owner body.
 /// Example: vector search uses this projection predicate before scoring candidates.
 pub(crate) fn artifact_is_current_in_project(
-    database: &GrafeoDB,
+    database: &IndexedGraph,
     root: &str,
     artifact: &str,
 ) -> Result<bool> {
@@ -101,7 +102,7 @@ pub(crate) fn artifact_is_current_in_project(
     Ok(false)
 }
 
-fn current_artifact_root(database: &GrafeoDB, node: NodeId) -> Result<Option<String>> {
+fn current_artifact_root(database: &IndexedGraph, node: NodeId) -> Result<Option<String>> {
     let Some(node) = database.get_node(node).db()? else {
         return Ok(None);
     };
@@ -130,7 +131,7 @@ const COMPLETE_EDGE_PROPERTIES: &[&str] = &[
 ];
 
 pub(crate) fn complete_project_rows(
-    database: &GrafeoDB,
+    database: &IndexedGraph,
     project_root: &str,
 ) -> Result<CompleteProjectRows> {
     let element_ids = database
@@ -147,7 +148,7 @@ pub(crate) fn complete_project_rows(
 }
 
 pub(crate) fn project_artifacts_selective(
-    database: &GrafeoDB,
+    database: &IndexedGraph,
     project_root: &str,
     artifact_namespace: Option<&str>,
 ) -> Result<Vec<SemanticArtifact>> {
@@ -192,7 +193,7 @@ pub(crate) fn project_artifacts_selective(
 }
 
 pub(crate) fn artifacts_by_ids_selective(
-    database: &GrafeoDB,
+    database: &IndexedGraph,
     artifact_ids: &HashSet<String>,
 ) -> Result<Vec<SemanticArtifact>> {
     let mut node_ids = Vec::new();
@@ -213,14 +214,15 @@ pub(super) fn selective_node_property_batch(
     #[cfg(test)]
     record_selective_node_batch_call();
     // GRAFEO06-REVIEW(3): read through the snapshot's committed view; 0.5 read the live store.
-    snapshot
-        .node_property_batch(node_ids, &key.into(), snapshot.view())
-        .db()?
-        .committed_nodes(snapshot, node_ids)
+    read_in_chunks(node_ids, |chunk| {
+        snapshot.node_property_batch(chunk, &key.into(), snapshot.view())
+    })
+    .db()?
+    .committed_nodes(snapshot, node_ids)
 }
 
 pub(crate) fn elements_by_ids_selective(
-    database: &GrafeoDB,
+    database: &IndexedGraph,
     project_root: &str,
     semantic_element_ids: &HashSet<String>,
     include_inactive: bool,
@@ -244,7 +246,7 @@ pub(crate) fn elements_by_ids_selective(
 /// fingerprint, normalized `(kind, name)`, and normalized `(kind, file name)`
 /// - into one deduplicated candidate element set spanning every project.
 pub(crate) fn candidate_elements_by_identity_keys(
-    database: &GrafeoDB,
+    database: &IndexedGraph,
     content_fingerprints: &HashSet<String>,
     kind_name_keys: &HashSet<String>,
     kind_file_name_keys: &HashSet<String>,
@@ -285,7 +287,7 @@ pub(crate) fn candidate_elements_by_identity_keys(
 }
 
 pub(crate) fn selective_elements(
-    database: &GrafeoDB,
+    database: &IndexedGraph,
     node_ids: &[NodeId],
     project_root: Option<&str>,
     include_inactive: bool,
@@ -300,7 +302,7 @@ pub(crate) fn selective_elements(
 }
 
 pub(crate) fn selective_current_elements(
-    database: &GrafeoDB,
+    database: &IndexedGraph,
     node_ids: &[NodeId],
     project_root: Option<&str>,
     include_inactive: bool,
@@ -320,7 +322,7 @@ enum ElementReadView {
 }
 
 fn selective_elements_in_view(
-    database: &GrafeoDB,
+    database: &IndexedGraph,
     node_ids: &[NodeId],
     project_root: Option<&str>,
     include_inactive: bool,
@@ -334,10 +336,11 @@ fn selective_elements_in_view(
     #[cfg(test)]
     record_selective_node_batch_call();
     // GRAFEO06-REVIEW(4): committed ReadView batch; 0.5 read live columns then masked by epoch.
-    let rows = snapshot
-        .node_properties_selective_batch(node_ids, &keys, snapshot.view())
-        .db()?
-        .committed_nodes(&snapshot, node_ids)?;
+    let rows = read_in_chunks(node_ids, |chunk| {
+        snapshot.node_properties_selective_batch(chunk, &keys, snapshot.view())
+    })
+    .db()?
+    .committed_nodes(&snapshot, node_ids)?;
     Ok(node_ids
         .iter()
         .enumerate()
@@ -401,7 +404,7 @@ pub(super) fn match_evidence_from_properties<'a>(
 }
 
 pub(super) fn selective_adjacency(
-    database: &GrafeoDB,
+    database: &IndexedGraph,
     element_nodes: &[NodeId],
     project_root: &str,
 ) -> Result<(Vec<SemanticRelationship>, Vec<NodeId>)> {
@@ -427,10 +430,11 @@ pub(super) fn selective_adjacency(
         .collect::<Vec<_>>();
     #[cfg(test)]
     record_selective_edge_batch_call();
-    let properties = snapshot
-        .edge_properties_selective_batch(&edge_ids, &edge_keys, view)
-        .db()?
-        .committed_edges(&snapshot, &edge_ids)?;
+    let properties = read_in_chunks(&edge_ids, |chunk| {
+        snapshot.edge_properties_selective_batch(chunk, &edge_keys, view)
+    })
+    .db()?
+    .committed_edges(&snapshot, &edge_ids)?;
     let mut relationships = Vec::new();
     let mut artifact_nodes = Vec::new();
     for ((_, target, _), properties) in adjacency.into_iter().zip(properties) {
@@ -452,7 +456,7 @@ pub(super) fn selective_adjacency(
 }
 
 pub(super) fn selective_relationships(
-    database: &GrafeoDB,
+    database: &IndexedGraph,
     edge_ids: &[EdgeId],
 ) -> Result<Vec<SemanticRelationship>> {
     let snapshot = database.committed_snapshot()?;
@@ -462,13 +466,14 @@ pub(super) fn selective_relationships(
         .collect::<Vec<_>>();
     #[cfg(test)]
     record_selective_edge_batch_call();
-    Ok(snapshot
-        .edge_properties_selective_batch(edge_ids, &keys, snapshot.view())
-        .db()?
-        .committed_edges(&snapshot, edge_ids)?
-        .iter()
-        .filter_map(|row| relationship_from_properties(|key| row.get(key)))
-        .collect())
+    Ok(read_in_chunks(edge_ids, |chunk| {
+        snapshot.edge_properties_selective_batch(chunk, &keys, snapshot.view())
+    })
+    .db()?
+    .committed_edges(&snapshot, edge_ids)?
+    .iter()
+    .filter_map(|row| relationship_from_properties(|key| row.get(key)))
+    .collect())
 }
 
 fn relationship_from_properties<'a>(
@@ -487,7 +492,7 @@ fn relationship_from_properties<'a>(
 }
 
 pub(super) fn semantic_owner_ids(
-    database: &GrafeoDB,
+    database: &IndexedGraph,
     node_ids: &[NodeId],
 ) -> Result<HashSet<String>> {
     let snapshot = database.committed_snapshot()?;
@@ -500,7 +505,7 @@ pub(super) fn semantic_owner_ids(
 }
 
 pub(super) fn selective_artifacts_for_owners(
-    database: &GrafeoDB,
+    database: &IndexedGraph,
     owner_ids: HashSet<String>,
     artifact_namespace: Option<&str>,
 ) -> Result<Vec<SemanticArtifact>> {
@@ -530,10 +535,11 @@ pub(super) fn selective_artifacts_for_owners(
         .collect::<Vec<_>>();
     #[cfg(test)]
     record_selective_node_batch_call();
-    let rows = snapshot
-        .node_properties_selective_batch(&node_ids, &keys, snapshot.view())
-        .db()?
-        .committed_nodes(&snapshot, &node_ids)?;
+    let rows = read_in_chunks(&node_ids, |chunk| {
+        snapshot.node_properties_selective_batch(chunk, &keys, snapshot.view())
+    })
+    .db()?
+    .committed_nodes(&snapshot, &node_ids)?;
     let mut seen = HashSet::new();
     Ok(node_ids
         .iter()
@@ -560,7 +566,7 @@ pub(super) fn selective_artifacts_for_owners(
 }
 
 pub(super) fn selective_artifacts(
-    database: &GrafeoDB,
+    database: &IndexedGraph,
     elements: &[SemanticElement],
     edge_artifact_nodes: &[NodeId],
     artifact_namespace: Option<&str>,
@@ -589,10 +595,11 @@ pub(super) fn selective_artifacts(
         .collect::<Vec<_>>();
     #[cfg(test)]
     record_selective_node_batch_call();
-    let rows = snapshot
-        .node_properties_selective_batch(&node_ids, &keys, snapshot.view())
-        .db()?
-        .committed_nodes(&snapshot, &node_ids)?;
+    let rows = read_in_chunks(&node_ids, |chunk| {
+        snapshot.node_properties_selective_batch(chunk, &keys, snapshot.view())
+    })
+    .db()?
+    .committed_nodes(&snapshot, &node_ids)?;
     let mut seen = HashSet::new();
     Ok(node_ids
         .iter()
@@ -668,7 +675,7 @@ pub(super) fn value_json(value: &GrafeoValue) -> serde_json::Value {
 }
 #[cfg(test)]
 pub(crate) fn semantic_elements_for_project(
-    database: &GrafeoDB,
+    database: &IndexedGraph,
     project_root: &str,
 ) -> Result<Vec<SemanticElement>> {
     Ok(
@@ -680,7 +687,7 @@ pub(crate) fn semantic_elements_for_project(
 }
 
 pub(crate) fn semantic_elements_for_project_including_inactive(
-    database: &GrafeoDB,
+    database: &IndexedGraph,
     project_root: &str,
 ) -> Result<Vec<SemanticElement>> {
     let snapshot = database.committed_snapshot()?;
@@ -699,7 +706,7 @@ pub(crate) fn semantic_elements_for_project_including_inactive(
 }
 
 pub(crate) fn semantic_element_by_id(
-    database: &GrafeoDB,
+    database: &IndexedGraph,
     semantic_element_id: &str,
 ) -> Result<Option<SemanticElement>> {
     let node_ids = database
@@ -720,7 +727,7 @@ pub(crate) fn semantic_element_by_id(
 }
 
 pub(crate) fn semantic_artifacts_for_elements(
-    database: &GrafeoDB,
+    database: &IndexedGraph,
     semantic_element_ids: &HashSet<String>,
 ) -> Result<Vec<SemanticArtifact>> {
     let mut artifacts = BTreeMap::new();
@@ -736,14 +743,14 @@ pub(crate) fn semantic_artifacts_for_elements(
 }
 
 pub(super) fn semantic_artifacts_for_elements_by_property(
-    database: &GrafeoDB,
+    database: &IndexedGraph,
     semantic_element_ids: &HashSet<String>,
 ) -> Result<Vec<SemanticArtifact>> {
     selective_artifacts_for_owners(database, semantic_element_ids.clone(), None)
 }
 
 pub(crate) fn semantic_artifacts_for_element(
-    database: &GrafeoDB,
+    database: &IndexedGraph,
     semantic_element_id: &str,
 ) -> Result<Vec<SemanticArtifact>> {
     let mut element_ids = HashSet::with_capacity(1);
@@ -752,7 +759,7 @@ pub(crate) fn semantic_artifacts_for_element(
 }
 
 pub(crate) fn semantic_artifact_by_id(
-    database: &GrafeoDB,
+    database: &IndexedGraph,
     artifact_id: &str,
 ) -> Result<Option<SemanticArtifact>> {
     let node_ids = database
@@ -770,7 +777,7 @@ pub(crate) fn semantic_artifact_by_id(
 
 /// Looks up nodes carrying `label` via the `property = value` index instead of a full scan.
 pub(crate) fn node_ids_by_label_and_property(
-    database: &GrafeoDB,
+    database: &IndexedGraph,
     label: &str,
     property: &str,
     value: &str,
@@ -800,7 +807,7 @@ pub(crate) fn node_ids_by_label_and_property(
 }
 
 pub(crate) fn nodes_by_label_and_property(
-    database: &GrafeoDB,
+    database: &IndexedGraph,
     label: &str,
     property: &str,
     value: &str,
@@ -850,7 +857,7 @@ pub(super) fn relationship_edge_touches_element(
         || edge_string_property(edge, "target_element_id").as_deref() == Some(semantic_element_id)
 }
 pub(super) fn semantic_artifacts_for_elements_from_edges(
-    database: &GrafeoDB,
+    database: &IndexedGraph,
     semantic_element_ids: &HashSet<String>,
 ) -> Result<Vec<SemanticArtifact>> {
     let snapshot = database.committed_snapshot()?;
@@ -880,7 +887,7 @@ pub(super) fn semantic_artifacts_for_elements_from_edges(
 }
 
 pub(super) fn active_element_nodes(
-    database: &GrafeoDB,
+    database: &IndexedGraph,
     semantic_element_ids: &HashSet<String>,
 ) -> Result<Vec<NodeId>> {
     let mut nodes = Vec::new();
@@ -902,14 +909,15 @@ pub(super) fn active_element_nodes(
         }
     }
     let snapshot = database.committed_snapshot()?;
-    let rows = snapshot
-        .node_properties_selective_batch(
-            &nodes,
+    let rows = read_in_chunks(&nodes, |chunk| {
+        snapshot.node_properties_selective_batch(
+            chunk,
             &["active".into(), "lifecycle".into()],
             snapshot.view(),
         )
-        .db()?
-        .committed_nodes(&snapshot, &nodes)?;
+    })
+    .db()?
+    .committed_nodes(&snapshot, &nodes)?;
     Ok(nodes
         .into_iter()
         .zip(rows)
@@ -919,7 +927,7 @@ pub(super) fn active_element_nodes(
 }
 
 pub(super) fn semantic_element_node_id(
-    database: &GrafeoDB,
+    database: &IndexedGraph,
     semantic_element_id: &str,
 ) -> Result<Option<NodeId>> {
     let direct_id = semantic_element_node_id_for(semantic_element_id);
@@ -988,7 +996,7 @@ pub(super) fn active_properties(
 }
 
 pub(super) fn semantic_element_id_matches(
-    database: &GrafeoDB,
+    database: &IndexedGraph,
     node_id: NodeId,
     semantic_element_id: &str,
 ) -> Result<bool> {

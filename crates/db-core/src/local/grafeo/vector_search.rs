@@ -4,13 +4,14 @@ use crate::domain::vector_search::{
     top_k as rank_vectors, top_k_best_per_id, validate_search_input,
 };
 use crate::local::grafeo::committed_columns::CommittedPropertyRows;
-use crate::local::grafeo::graph_reads::{CommittedGraph, GrafeoResult};
+use crate::local::grafeo::graph_reads::{CommittedGraph, GrafeoResult, read_in_chunks};
 use crate::local::grafeo::graph_rows::{
     artifact_is_current_in_project, project_member_ids, semantic_element_by_id_selective,
 };
+use crate::local::grafeo::indexed_graph::IndexedGraph;
 use crate::local::grafeo::semantic_storage::SemanticStorage;
 use crate::{Result, VectorSearchResult};
-use grafeo::{GrafeoDB, NodeId, Snapshot, Value as GrafeoValue};
+use grafeo::{NodeId, Snapshot, Value as GrafeoValue};
 #[cfg(test)]
 use std::cell::Cell;
 use std::collections::HashSet;
@@ -163,7 +164,7 @@ impl<'db> SemanticStorage<'db> {
 
 /// Intersect the project index with the committed label to avoid reading node payloads.
 fn project_labeled_node_ids(
-    graph: &GrafeoDB,
+    graph: &IndexedGraph,
     snapshot: &Snapshot,
     label: &str,
     project_root: &str,
@@ -182,7 +183,7 @@ fn project_labeled_node_ids(
 }
 
 fn project_artifact_vector_node_ids(
-    graph: &GrafeoDB,
+    graph: &IndexedGraph,
     snapshot: &Snapshot,
     project_root: &str,
 ) -> Result<Vec<NodeId>> {
@@ -210,16 +211,17 @@ fn project_artifact_vector_node_ids(
 }
 
 fn managed_project_artifact_ids(
-    graph: &GrafeoDB,
+    graph: &IndexedGraph,
     snapshot: &Snapshot,
     project_root: &str,
 ) -> Result<HashSet<String>> {
     // Managed artifacts may point to owners outside the project or to collected revisions.
     let node_ids = project_labeled_node_ids(graph, snapshot, "SemanticArtifact", project_root)?;
-    let rows = snapshot
-        .node_properties_selective_batch(&node_ids, &["artifact_id".into()], snapshot.view())
-        .db()?
-        .committed_nodes(snapshot, &node_ids)?;
+    let rows = read_in_chunks(&node_ids, |chunk| {
+        snapshot.node_properties_selective_batch(chunk, &["artifact_id".into()], snapshot.view())
+    })
+    .db()?
+    .committed_nodes(snapshot, &node_ids)?;
     Ok(rows
         .iter()
         .filter_map(|row| batch_string(row.get("artifact_id")))
@@ -246,10 +248,11 @@ fn vector_candidates_from_properties(
     let mut candidates = Vec::new();
     for batch in node_ids.chunks(256) {
         check_active()?;
-        let rows = snapshot
-            .node_properties_selective_batch(batch, &keys, snapshot.view())
-            .db()?
-            .committed_nodes(snapshot, batch)?;
+        let rows = read_in_chunks(batch, |chunk| {
+            snapshot.node_properties_selective_batch(chunk, &keys, snapshot.view())
+        })
+        .db()?
+        .committed_nodes(snapshot, batch)?;
         #[cfg(test)]
         LOADED_VECTOR_ROWS.with(|loaded| loaded.set(loaded.get() + batch.len()));
         for (&node_id, properties) in batch.iter().zip(&rows) {
@@ -374,7 +377,7 @@ mod tests {
         assert_eq!(SCORE_CALLS.with(Cell::get), 3);
         assert!((results[0].score - 1.0).abs() < 1e-5);
         assert!((results[1].score - 0.993_883_7).abs() < 1e-5);
-        db.graph.read(|graph| {
+        db.graph.read_open(|graph| {
             let node = graph
                 .all_nodes()
                 .unwrap()

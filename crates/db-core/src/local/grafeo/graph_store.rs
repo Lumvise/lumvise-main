@@ -1,16 +1,17 @@
 use super::element_lookup::SemanticElementLookup;
 use super::graph_reads::{CommittedGraph, GrafeoResult};
 use super::path_index::ElementPathIndex;
+use crate::local::grafeo::indexed_graph::IndexedGraph;
 use crate::{
     DbError, Result, SemanticElement, SemanticGraphProjection, SemanticGraphProjectionRequest,
 };
-use grafeo::{EdgeId, GrafeoDB, NodeId, Session, Value as GrafeoValue};
+use grafeo::{EdgeId, NodeId, Session, Value as GrafeoValue};
 use grafeo_common::utils::error::TransactionError;
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, RwLock, Weak};
-use std::thread::JoinHandle;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, RwLock, Weak};
+use std::thread::{JoinHandle, ThreadId};
 use std::time::Instant;
 
 /// Owns the shared graph state; dropping it waits for any background checkpoint.
@@ -19,7 +20,14 @@ pub(crate) struct GraphStore(Arc<GraphState>);
 pub(crate) struct GraphState {
     /// Lets a commit hand its background checkpoint an owning handle.
     weak_self: Weak<GraphState>,
-    database: Arc<GrafeoDB>,
+    /// Set once by the lazy initializer (or at construction for a pre-opened graph).
+    database: OnceLock<Arc<IndexedGraph>>,
+    initializer: Option<GraphInitializer>,
+    /// True once every startup step has finished; the fast path never locks.
+    ready: AtomicBool,
+    init_gate: Mutex<()>,
+    /// Lets the initializer's own graph calls re-enter without deadlocking.
+    init_owner: Mutex<Option<ThreadId>>,
     graph_gate: RwLock<()>,
     write_admission: Mutex<()>,
     structure_sync: Mutex<()>,
@@ -47,6 +55,32 @@ pub(crate) struct GraphState {
     /// of the SQL revision; stable reads stay closed until recovery establishes
     /// the original durable outcome.
     semantic_publication_failure: Mutex<Option<String>>,
+}
+
+/// Startup steps that run once, on the first graph access.
+///
+/// `open` loads the graph file (replay, compaction, indexes) while holding the
+/// startup lock. `after_open` runs the remaining startup work (checkpoint,
+/// vector-generation expiry) against the opened store; its own graph calls
+/// re-enter on the initializing thread.
+///
+/// Failure is not sticky: the error goes to the caller that triggered the
+/// initializer, an opened graph is kept, and the next graph access retries
+/// whatever step has not completed. Both steps are idempotent.
+pub(crate) struct GraphInitializer {
+    pub(crate) open: Box<dyn Fn() -> Result<IndexedGraph> + Send + Sync>,
+    pub(crate) after_open: Box<dyn Fn(&GraphStore) -> Result<()> + Send + Sync>,
+}
+
+/// Lets `GraphState::read` surface a failed lazy open through the caller's own `Result`.
+pub(crate) trait GraphReadOutcome {
+    fn graph_unavailable(error: DbError) -> Self;
+}
+
+impl<T> GraphReadOutcome for Result<T> {
+    fn graph_unavailable(error: DbError) -> Self {
+        Err(error)
+    }
 }
 
 const SEMANTIC_ENTITIES_PER_CHECKPOINT: usize = 1_000;
@@ -118,6 +152,8 @@ struct GraphWork {
     checkpoint_probe: Mutex<Option<CheckpointProbe>>,
     #[cfg(test)]
     checkpoints_started: AtomicUsize,
+    #[cfg(test)]
+    graph_opens: AtomicUsize,
 }
 
 #[cfg(test)]
@@ -144,7 +180,7 @@ impl<T> VersionedGraphPlan<T> {
 }
 
 pub(crate) struct GraphTransaction<'graph> {
-    _database: &'graph GrafeoDB,
+    _database: &'graph IndexedGraph,
     session: Session,
     semantic_node_ids: RefCell<BTreeMap<String, NodeId>>,
     semantic_labels: RefCell<HashMap<NodeId, bool>>,
@@ -157,10 +193,28 @@ pub(crate) struct GraphTransaction<'graph> {
 }
 
 impl GraphStore {
-    pub(crate) fn new(database: GrafeoDB) -> Self {
+    /// Wraps an already-open graph; no lazy initialization remains.
+    #[cfg(test)]
+    pub(crate) fn new(database: impl Into<IndexedGraph>) -> Self {
+        Self::build(Some(database.into()), None)
+    }
+
+    /// Defers every startup step to the first graph access.
+    pub(crate) fn lazy(initializer: GraphInitializer) -> Self {
+        Self::build(None, Some(initializer))
+    }
+
+    fn build(database: Option<IndexedGraph>, initializer: Option<GraphInitializer>) -> Self {
+        let ready = database.is_some();
         Self(Arc::new_cyclic(|weak_self| GraphState {
             weak_self: weak_self.clone(),
-            database: Arc::new(database),
+            database: database
+                .map(|database| OnceLock::from(Arc::new(database)))
+                .unwrap_or_default(),
+            initializer,
+            ready: AtomicBool::new(ready),
+            init_gate: Mutex::new(()),
+            init_owner: Mutex::new(None),
             graph_gate: RwLock::new(()),
             write_admission: Mutex::new(()),
             structure_sync: Mutex::new(()),
@@ -239,13 +293,76 @@ impl GraphState {
         }
     }
 
-    pub(crate) fn read<R>(&self, read: impl FnOnce(&GrafeoDB) -> R) -> R {
-        let graph = self.snapshot();
-        read(graph.as_ref())
+    pub(crate) fn read<R: GraphReadOutcome>(&self, read: impl FnOnce(&IndexedGraph) -> R) -> R {
+        match self.snapshot() {
+            Ok(graph) => read(graph.as_ref()),
+            Err(error) => R::graph_unavailable(error),
+        }
     }
 
-    pub(crate) fn snapshot(&self) -> Arc<GrafeoDB> {
-        Arc::clone(&self.database)
+    /// Reads a fixture graph for plain values; an open failure there is a test bug.
+    #[cfg(test)]
+    pub(crate) fn read_open<R>(&self, read: impl FnOnce(&IndexedGraph) -> R) -> R {
+        read(self.snapshot().expect("fixture graph opens").as_ref())
+    }
+
+    /// Returns the open graph, running the startup initializer on first use.
+    pub(crate) fn snapshot(&self) -> Result<Arc<IndexedGraph>> {
+        self.database().map(Arc::clone)
+    }
+
+    fn database(&self) -> Result<&Arc<IndexedGraph>> {
+        if !self.ready.load(Ordering::Acquire) {
+            self.initialize()?;
+        }
+        Ok(self.opened())
+    }
+
+    /// For paths that can only run after a graph access already initialized the store.
+    fn opened(&self) -> &Arc<IndexedGraph> {
+        self.database
+            .get()
+            .expect("graph accessed before its initializer opened it")
+    }
+
+    fn initialize(&self) -> Result<()> {
+        let current = std::thread::current().id();
+        if *lock_ignoring_poison(&self.init_owner) == Some(current) {
+            return Ok(());
+        }
+        let _gate = lock_ignoring_poison(&self.init_gate);
+        if self.ready.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        let initializer = self
+            .initializer
+            .as_ref()
+            .expect("an unready graph store has an initializer");
+        *lock_ignoring_poison(&self.init_owner) = Some(current);
+        let result = self.run_initializer(initializer);
+        *lock_ignoring_poison(&self.init_owner) = None;
+        result?;
+        self.ready.store(true, Ordering::Release);
+        Ok(())
+    }
+
+    fn run_initializer(&self, initializer: &GraphInitializer) -> Result<()> {
+        if self.database.get().is_none() {
+            #[cfg(test)]
+            self.work.graph_opens.fetch_add(1, Ordering::SeqCst);
+            let database = (initializer.open)()?;
+            let _ = self.database.set(Arc::new(database));
+        }
+        let state = self
+            .weak_self
+            .upgrade()
+            .expect("graph state is alive while it initializes");
+        (initializer.after_open)(&GraphStore(state))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn graph_opens(&self) -> usize {
+        self.work.graph_opens.load(Ordering::SeqCst)
     }
 
     pub(super) fn search_element_candidates(
@@ -268,7 +385,7 @@ impl GraphState {
     /// Requires the caller's stable graph lease so count and records share a revision.
     pub(super) fn scope_element_count(
         &self,
-        graph: &GrafeoDB,
+        graph: &IndexedGraph,
         project_root: &str,
         include_inactive: bool,
     ) -> Result<usize> {
@@ -288,7 +405,11 @@ impl GraphState {
     /// The callback must return owned data. The graph gate is released before
     /// the result is handed to callers. A failed cross-store publication also
     /// closes this seam until recovery establishes a coherent graph/SQL snapshot.
-    pub(crate) fn stable_read<R>(&self, read: impl FnOnce(&GrafeoDB) -> Result<R>) -> Result<R> {
+    pub(crate) fn stable_read<R>(
+        &self,
+        read: impl FnOnce(&IndexedGraph) -> Result<R>,
+    ) -> Result<R> {
+        let database = self.database()?;
         let wait_started = Instant::now();
         #[cfg(test)]
         self.work
@@ -301,7 +422,7 @@ impl GraphState {
         metrics::histogram!("lumvise_db_writer_gate_wait_seconds", "gate" => "graph")
             .record(wait_started.elapsed().as_secs_f64());
         self.require_coherent_publication()?;
-        read(self.database.as_ref())
+        read(database.as_ref())
     }
 
     fn require_coherent_publication(&self) -> Result<()> {
@@ -385,9 +506,10 @@ impl GraphState {
     /// induces writes from spinning forever outside the writer gate.
     pub(crate) fn plan<T>(
         &self,
-        plan: impl Fn(&GrafeoDB) -> Result<T>,
+        plan: impl Fn(&IndexedGraph) -> Result<T>,
     ) -> Result<VersionedGraphPlan<T>> {
         const MAX_PLANNING_ATTEMPTS: usize = 2;
+        let database = self.database()?;
         let mut attempts = 0;
 
         loop {
@@ -396,7 +518,7 @@ impl GraphState {
                 std::hint::spin_loop();
                 continue;
             }
-            let value = plan(self.database.as_ref());
+            let value = plan(database.as_ref());
             attempts += 1;
             if self.revision.load(Ordering::Acquire) == revision
                 || attempts == MAX_PLANNING_ATTEMPTS
@@ -408,6 +530,7 @@ impl GraphState {
 
     /// Checkpoints a published graph while allowing stable readers to proceed.
     pub(crate) fn checkpoint(&self) -> Result<()> {
+        self.database()?;
         self.join_automatic_checkpoint();
         self.checkpoint_published_graph(false)
     }
@@ -439,7 +562,7 @@ impl GraphState {
             probe.entered.send(()).unwrap();
             probe.release.recv().unwrap();
         }
-        let result = self.database.wal_checkpoint().map_err(|error| match error {
+        let result = self.opened().wal_checkpoint().map_err(|error| match error {
             // Startup must distinguish storage exhaustion from corruption after replay.
             grafeo::Error::Io(error) => DbError::Io(error),
             grafeo::Error::Storage(error)
@@ -458,7 +581,7 @@ impl GraphState {
         result?;
         self.committed_semantic_entities.store(0, Ordering::Release);
         // GRAFEO06-REVIEW(28): post-checkpoint entity count reads the committed view; 0.5 counted the live store.
-        let counted = self.database.committed_snapshot()?;
+        let counted = self.opened().committed_snapshot()?;
         let view = counted.view();
         self.graph_entities.store(
             counted.node_count(view).db()? + counted.edge_count(view).db()?,
@@ -624,6 +747,7 @@ impl GraphState {
         expected_revision: Option<u64>,
         write: impl FnOnce(&GraphTransaction<'_>) -> Result<R>,
     ) -> Result<ConditionalGraphWrite<R>> {
+        let graph = self.snapshot()?;
         let wait_started = Instant::now();
         let _admission = self
             .write_admission
@@ -642,7 +766,6 @@ impl GraphState {
             return Ok(ConditionalGraphWrite::Stale);
         }
         self.revision.fetch_add(1, Ordering::AcqRel);
-        let graph = self.snapshot();
         let transaction = match GraphTransaction::begin(graph.as_ref(), &self.work) {
             Ok(transaction) => transaction,
             Err(error) => {
@@ -712,7 +835,7 @@ impl GraphState {
 }
 
 impl<'graph> GraphTransaction<'graph> {
-    fn begin(database: &'graph GrafeoDB, _work: &'graph GraphWork) -> Result<Self> {
+    fn begin(database: &'graph IndexedGraph, _work: &'graph GraphWork) -> Result<Self> {
         let mut session = database.session();
         session
             .begin_transaction()
@@ -907,3 +1030,9 @@ mod publication;
 
 #[cfg(test)]
 mod tests;
+
+fn lock_ignoring_poison<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}

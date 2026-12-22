@@ -83,7 +83,7 @@ impl CompactionFixture {
 
 struct FixedDiskSpace(u64);
 
-impl CompactionEnvironment for FixedDiskSpace {
+impl StartupCheckpointEnvironment for FixedDiskSpace {
     fn available_bytes(&self, _directory: &Path) -> Result<u64> {
         Ok(self.0)
     }
@@ -91,7 +91,7 @@ impl CompactionEnvironment for FixedDiskSpace {
 
 struct RejectPackedCopy;
 
-impl CompactionEnvironment for RejectPackedCopy {
+impl StartupCheckpointEnvironment for RejectPackedCopy {
     fn available_bytes(&self, _directory: &Path) -> Result<u64> {
         Ok(u64::MAX)
     }
@@ -104,9 +104,21 @@ impl CompactionEnvironment for RejectPackedCopy {
     }
 }
 
+struct StorageFullCheckpoint;
+
+impl StartupCheckpointEnvironment for StorageFullCheckpoint {
+    fn available_bytes(&self, _directory: &Path) -> Result<u64> {
+        Ok(u64::MAX)
+    }
+
+    fn checkpoint(&self, _checkpoint: impl FnOnce() -> Result<()>) -> Result<()> {
+        Err(std::io::Error::from(std::io::ErrorKind::StorageFull).into())
+    }
+}
+
 struct FailAfterSwap;
 
-impl CompactionEnvironment for FailAfterSwap {
+impl StartupCheckpointEnvironment for FailAfterSwap {
     fn available_bytes(&self, _directory: &Path) -> Result<u64> {
         Ok(u64::MAX)
     }
@@ -125,6 +137,7 @@ fn startup_compaction_shrinks_churned_graph_and_preserves_semantic_reads() {
     fixture.churn();
     let before = fs::metadata(&fixture.graph_path).unwrap().len();
     let persistence = LocalPersistence::open(&fixture.database_path).unwrap();
+    persistence.core.maintenance().unwrap(); // first graph access runs startup compaction
     let after = fs::metadata(&fixture.graph_path).unwrap().len();
     assert!(
         after * 10 < before * 8,
@@ -169,7 +182,8 @@ fn below_threshold_preserves_graph_bytes_and_mtime() {
     let graph = GrafeoDB::with_config(config.clone()).unwrap();
     let before = fs::read(&path).unwrap();
     let modified = fs::metadata(&path).unwrap().modified().unwrap();
-    let graph = compact_graph_on_startup(graph, &config).unwrap();
+    let graph =
+        compact_graph_on_startup(graph, &config, &SystemStartupCheckpointEnvironment).unwrap();
     assert!(
         fs::read(&path).unwrap() == before,
         "below threshold must preserve graph bytes"
@@ -186,7 +200,7 @@ fn failed_verification_preserves_original_and_allows_normal_open() {
     let graph = GrafeoDB::with_config(config.clone()).unwrap();
     let original_id = graph.file_manager().unwrap().database_id();
     let original_nodes = graph.node_count().unwrap();
-    let graph = compact_with_environment(graph, &config, &RejectPackedCopy).unwrap();
+    let graph = compact_graph_on_startup(graph, &config, &RejectPackedCopy).unwrap();
     assert_eq!(
         graph.file_manager().unwrap().database_id(),
         original_id,
@@ -209,7 +223,7 @@ fn insufficient_disk_skips_without_rewriting_original() {
         .unwrap()
         .modified()
         .unwrap();
-    let graph = compact_with_environment(graph, &config, &FixedDiskSpace(0)).unwrap();
+    let graph = compact_graph_on_startup(graph, &config, &FixedDiskSpace(0)).unwrap();
     assert!(
         fs::read(&fixture.graph_path).unwrap() == before,
         "insufficient disk must preserve graph bytes"
@@ -226,6 +240,24 @@ fn insufficient_disk_skips_without_rewriting_original() {
 }
 
 #[test]
+fn startup_checkpoint_storage_full_skips_without_rewriting_original() {
+    let fixture = CompactionFixture::new();
+    fixture.churn();
+    let config = fixture.graph_config();
+    let graph = GrafeoDB::with_config(config.clone()).unwrap();
+    let original_id = graph.file_manager().unwrap().database_id();
+    let before = fs::read(&fixture.graph_path).unwrap();
+    let graph = compact_graph_on_startup(graph, &config, &StorageFullCheckpoint).unwrap();
+    assert_eq!(graph.file_manager().unwrap().database_id(), original_id);
+    assert!(
+        fs::read(&fixture.graph_path).unwrap() == before,
+        "a deferred startup checkpoint must preserve graph bytes"
+    );
+    assert!(graph.node_count().unwrap() >= 2);
+    fixture.assert_no_staging_files();
+}
+
+#[test]
 fn post_rename_failure_restores_original_before_returning() {
     let fixture = CompactionFixture::new();
     fixture.churn();
@@ -233,7 +265,7 @@ fn post_rename_failure_restores_original_before_returning() {
     let graph = GrafeoDB::with_config(config.clone()).unwrap();
     let original_id = graph.file_manager().unwrap().database_id();
     let original_nodes = graph.node_count().unwrap();
-    let graph = compact_with_environment(graph, &config, &FailAfterSwap).unwrap();
+    let graph = compact_graph_on_startup(graph, &config, &FailAfterSwap).unwrap();
     assert_eq!(graph.file_manager().unwrap().database_id(), original_id);
     assert_eq!(graph.node_count().unwrap(), original_nodes);
     drop(graph);

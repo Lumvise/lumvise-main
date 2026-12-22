@@ -1,15 +1,16 @@
 //! Revision content preparation stays side-effect free; publication stages it in the graph/SQL fence.
 use crate::local::grafeo::graph_reads::GrafeoResult;
+use crate::local::grafeo::indexed_graph::IndexedGraph;
 use crate::local::sql::artifact_blobs::ArtifactBlobRepository;
 use crate::local::sql::artifact_blobs::{put_archived_blob, require_stored_blob_references};
 use crate::*;
-use grafeo::{GrafeoDB, Value};
+use grafeo::Value;
 use std::collections::BTreeMap;
 
 impl super::super::semantic_storage::SemanticStorage<'_> {
     pub(super) fn released_attachment_contents(
         &self,
-        graph: &GrafeoDB,
+        graph: &IndexedGraph,
         before: &SemanticRevisionState,
         after: &SemanticRevisionState,
     ) -> Result<Vec<String>> {
@@ -37,7 +38,7 @@ impl super::super::semantic_storage::SemanticStorage<'_> {
 }
 
 pub(super) fn released_revision_contents(
-    graph: &GrafeoDB,
+    graph: &IndexedGraph,
     before: &SemanticRevisionState,
     plan: &SemanticRevisionPublicationPlan,
 ) -> Result<Vec<String>> {
@@ -73,7 +74,7 @@ fn artifact_content_refs(records: &[SemanticStoredRevision]) -> BTreeMap<&str, O
 }
 
 fn has_retained_content_reference(
-    graph: &GrafeoDB,
+    graph: &IndexedGraph,
     reference: &str,
     replaced: &BTreeMap<&str, Option<&str>>,
 ) -> Result<bool> {

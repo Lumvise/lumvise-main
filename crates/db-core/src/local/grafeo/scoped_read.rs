@@ -8,16 +8,17 @@ use super::{
 };
 use crate::domain::graph_views::{GraphViewSource, scoped_from_source};
 use crate::local::grafeo::graph_reads::GrafeoResult;
+use crate::local::grafeo::indexed_graph::IndexedGraph;
 use crate::{
     DbError, Result, ScopedSemanticRead, SemanticDependencyDirection, SemanticElement,
     SemanticRelationship, SemanticScopedGraph,
 };
-use grafeo::{GrafeoDB, Value};
+use grafeo::Value;
 use grafeo_core::graph::Direction;
 use std::cell::RefCell;
 use std::collections::HashSet;
 struct GrafeoViewSource<'a> {
-    graph: &'a GrafeoDB,
+    graph: &'a IndexedGraph,
     store: &'a GraphStore,
     /// The domain view contract is infallible; the first failed read is kept
     /// here and returned once the traversal ends.

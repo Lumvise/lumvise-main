@@ -35,7 +35,7 @@ fn rollback_columns() -> (LocalGraphStore, [NodeId; 2], EdgeId) {
 #[test]
 fn node_columns_keep_positions_and_hide_rolled_back_properties() {
     let (graph, nodes, _) = rollback_columns();
-    graph.read(|database| {
+    graph.read_open(|database| {
         let snapshot = database.committed_snapshot().unwrap();
         let rows = snapshot
             .node_properties_selective_batch(&nodes, &["name".into()], snapshot.view())
@@ -50,7 +50,7 @@ fn node_columns_keep_positions_and_hide_rolled_back_properties() {
 #[test]
 fn node_values_keep_positions_and_hide_rolled_back_properties() {
     let (graph, nodes, _) = rollback_columns();
-    graph.read(|database| {
+    graph.read_open(|database| {
         let snapshot = database.committed_snapshot().unwrap();
         let values = snapshot
             .node_property_batch(&nodes, &"name".into(), snapshot.view())
@@ -64,7 +64,7 @@ fn node_values_keep_positions_and_hide_rolled_back_properties() {
 #[test]
 fn edge_columns_hide_rolled_back_relationship_properties() {
     let (graph, _, edge) = rollback_columns();
-    graph.read(|database| {
+    graph.read_open(|database| {
         let snapshot = database.committed_snapshot().unwrap();
         let rows = snapshot
             .edge_properties_selective_batch(&[edge], &["name".into()], snapshot.view())

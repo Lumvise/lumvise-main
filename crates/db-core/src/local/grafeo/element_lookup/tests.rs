@@ -3,14 +3,9 @@ use super::*;
 fn indexed_names(names: &[(&str, &str, &str)]) -> SemanticElementIndex {
     let mut index = SemanticElementIndex::default();
     for (ordinal, (root, id, name)) in names.iter().enumerate() {
-        index.insert(IndexedSemanticElement {
-            node_id: NodeId::new(ordinal as u64),
-            project_root: (*root).into(),
-            semantic_id: (*id).into(),
-            normalized_id: id.to_ascii_lowercase(),
-            normalized_name: name.to_ascii_lowercase(),
-            lifecycle: "active".into(),
-        });
+        let node_id = NodeId::new(ordinal as u64);
+        let entry = IndexedSemanticElement::new(node_id, (*root).into(), (*id).into(), name);
+        index.insert(entry).unwrap();
     }
     index
 }
@@ -21,7 +16,7 @@ fn candidate_index_preserves_exact_substring_token_and_identifier_ranking() {
         ("/a", "z", "Run_Task"),
         ("/a", "a", "before_run_task"),
         ("/a", "b", "run"),
-        ("/a", "run_task:id", "unrelated"),
+        ("/a", "Run_Task:ID", "unrelated"),
         ("/a", "c", "task"),
     ]);
     assert_eq!(
@@ -83,17 +78,53 @@ fn substring_index_verifies_false_positive_grams_and_deduplicates_repeated_grams
 fn selective_queries_do_not_score_every_indexed_name() {
     let mut index = indexed_names(&[("/a", "needle", "unique_needlexyz")]);
     for ordinal in 1..10_000 {
-        index.insert(IndexedSemanticElement {
-            node_id: NodeId::new(ordinal),
-            project_root: "/a".into(),
-            semantic_id: format!("ordinary-{ordinal}"),
-            normalized_id: format!("ordinary-{ordinal}"),
-            normalized_name: format!("ordinary-{ordinal}"),
-            lifecycle: "active".into(),
-        });
+        let id = format!("ordinary-{ordinal}");
+        let entry = IndexedSemanticElement::new(NodeId::new(ordinal), "/a".into(), id.clone(), &id);
+        index.insert(entry).unwrap();
     }
     assert_eq!(
         index.candidate_indices(&SemanticElementNameQuery::new("needlexyz")),
         HashSet::from([0])
     );
+}
+
+#[test]
+fn rebuild_keeps_inactive_elements_out_and_a_failed_build_is_never_current() {
+    let graph = GrafeoDB::new_in_memory();
+    let element = |id: &str, name: &str, lifecycle: &str| {
+        graph
+            .create_node_with_props(
+                &["SemanticElement"],
+                [
+                    ("project_root", Value::from("/a")),
+                    ("semantic_element_id", Value::from(id)),
+                    ("name", Value::from(name)),
+                    ("lifecycle", Value::from(lifecycle)),
+                    ("semantic_source_id", Value::from("source")),
+                    ("path", Value::from("a.rs")),
+                    ("element_kind", Value::from("function")),
+                ],
+            )
+            .unwrap()
+    };
+    let active = element("1", "parse", "active");
+    element("2", "parse_retired", "inactive");
+    for ordinal in 0..BUILD_CHUNK {
+        element(&format!("filler-{ordinal}"), "filler", "active");
+    }
+    let search = |lookup: &mut SemanticElementLookup, revision| {
+        lookup.select(&graph, revision, Some("/a"), "parse", 10)
+    };
+    let mut lookup = SemanticElementLookup::default();
+    assert_eq!(search(&mut lookup, 1).unwrap(), [active]);
+
+    // Created after the first chunk's worth of nodes, so only a second chunk read finds it.
+    let late = element("3", "parse_late", "active");
+    assert_eq!(search(&mut lookup, 2).unwrap(), [active, late]);
+
+    graph.close().unwrap();
+    assert!(search(&mut lookup, 3).is_err());
+    assert!(lookup.index.entries.is_empty());
+    // The dropped index's revision must not count as current: revision 2 has to rebuild too.
+    assert!(search(&mut lookup, 2).is_err());
 }

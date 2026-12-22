@@ -4,9 +4,10 @@ use super::{
     semantic_storage::SemanticStorage,
 };
 use crate::local::grafeo::graph_reads::GrafeoResult;
+use crate::local::grafeo::indexed_graph::IndexedGraph;
 use crate::local::sql::commits::latest_published_commit_version;
 use crate::*;
-use grafeo::{GrafeoDB, Value};
+use grafeo::Value;
 use std::collections::BTreeSet;
 
 impl SemanticStorage<'_> {
@@ -38,7 +39,7 @@ impl SemanticStorage<'_> {
 }
 
 fn load_family_basis(
-    graph: &GrafeoDB,
+    graph: &IndexedGraph,
     query: &SemanticRevisionFamilyQuery,
     commit_version: i64,
 ) -> Result<SemanticRevisionFamilyBasis> {
@@ -61,7 +62,7 @@ fn load_family_basis(
 }
 
 fn selection_metadata(
-    graph: &GrafeoDB,
+    graph: &IndexedGraph,
     query: &SemanticRevisionFamilyQuery,
 ) -> Result<Option<SemanticRevisionSelection>> {
     let nodes = revision_rows::revision_row_nodes(
@@ -87,7 +88,7 @@ fn selection_metadata(
 }
 
 fn include_family_record(
-    graph: &GrafeoDB,
+    graph: &IndexedGraph,
     query: &SemanticRevisionFamilyQuery,
     record: &SemanticRecordRef,
     basis: &mut SemanticRevisionFamilyBasis,
@@ -111,7 +112,7 @@ fn include_family_record(
 }
 
 fn selected_record(
-    graph: &GrafeoDB,
+    graph: &IndexedGraph,
     query: &SemanticRevisionFamilyQuery,
     record: &SemanticRecordRef,
 ) -> Result<bool> {
@@ -138,7 +139,7 @@ fn selected_record(
 }
 
 fn successor_links(
-    graph: &GrafeoDB,
+    graph: &IndexedGraph,
     root: &str,
     context: &str,
     record: &SemanticRecordRef,

@@ -1,7 +1,7 @@
 use crate::ChangeDisposition;
 use crate::local::grafeo::change_hooks::DirtyElement;
 use crate::local::grafeo::committed_columns::CommittedPropertyRows;
-use crate::local::grafeo::graph_reads::{CommittedGraph, GrafeoResult};
+use crate::local::grafeo::graph_reads::{CommittedGraph, GrafeoResult, read_in_chunks};
 #[cfg(test)]
 use crate::local::grafeo::graph_row_projection::bool_property;
 pub(crate) use crate::local::grafeo::graph_row_projection::{
@@ -108,6 +108,7 @@ const IDENTITY_BACKFILL_VERSION: i64 = 1;
 /// backfilling derived identity properties onto `SemanticElement` nodes
 /// written before they existed so recall is identical immediately after
 /// upgrade - never a temporary gap for already-indexed elements.
+/// `IndexedGraph` answers the near-unique properties itself, so they are not declared here.
 pub(crate) fn configure_semantic_indexes(database: &GrafeoDB) -> Result<()> {
     database
         .create_property_index(IDENTITY_BACKFILL_VERSION_PROPERTY)
@@ -116,16 +117,10 @@ pub(crate) fn configure_semantic_indexes(database: &GrafeoDB) -> Result<()> {
     database
         .create_property_index("revision_project_root")
         .db()?;
-    database.create_property_index("revision_row_key").db()?;
     database
         .create_property_index("revision_selection_key")
         .db()?;
-    database
-        .create_property_index("revision_membership_identity")
-        .db()?;
     for property in [
-        "revision_link_older",
-        "revision_link_identity",
         "revision_history_selection_key",
         "revision_source_anchor",
         "revision_record_provider",
@@ -133,30 +128,15 @@ pub(crate) fn configure_semantic_indexes(database: &GrafeoDB) -> Result<()> {
         "revision_follow_context",
         "revision_association_element",
         "revision_association_artifact",
-        "revision_connection_source",
-        "revision_containment_target",
-        "revision_membership_connection",
     ] {
         database.create_property_index(property).db()?;
     }
-    database
-        .create_property_index("revision_record_identity")
-        .db()?;
     database.create_property_index(PROJECT_ROOT_PROPERTY).db()?;
-    database
-        .create_property_index(SEMANTIC_ELEMENT_ID_PROPERTY)
-        .db()?;
     database.create_property_index(ARTIFACT_ID_PROPERTY).db()?;
     database.create_property_index("content_ref").db()?;
     database.create_property_index(PATH_PROPERTY).db()?;
     database.create_property_index(ACTIVE_PROPERTY).db()?;
     database.create_property_index(ELEMENT_KIND_PROPERTY).db()?;
-    database
-        .create_property_index(PARENT_ELEMENT_ID_PROPERTY)
-        .db()?;
-    database
-        .create_property_index(CONTENT_FINGERPRINT_PROPERTY)
-        .db()?;
     database
         .create_property_index(IDENTITY_KIND_NAME_PROPERTY)
         .db()?;
@@ -366,10 +346,11 @@ pub(super) fn project_member_ids(
         "name",
     ]
     .map(Into::into);
-    let rows = snapshot
-        .node_properties_selective_batch(&ids, &keys, snapshot.view())
-        .db()?
-        .committed_nodes(&snapshot, &ids)?;
+    let rows = read_in_chunks(&ids, |chunk| {
+        snapshot.node_properties_selective_batch(chunk, &keys, snapshot.view())
+    })
+    .db()?
+    .committed_nodes(&snapshot, &ids)?;
     Ok(rows
         .iter()
         .filter(|row| row.get("revision_selected") != Some(&GrafeoValue::from(false)))

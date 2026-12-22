@@ -1,4 +1,5 @@
 use super::*;
+use crate::local::grafeo::indexed_graph::IndexedGraph;
 
 impl<'db> SemanticStorage<'db> {
     #[cfg(test)]
@@ -297,7 +298,7 @@ pub(super) fn semantic_partition_plan(
 }
 
 pub(super) fn prepare_snapshot_write(
-    database: &grafeo::GrafeoDB,
+    database: &IndexedGraph,
     project_root: &str,
     active_elements: &[SemanticElement],
     inactive_elements: &[SemanticElement],
@@ -342,7 +343,7 @@ pub(super) fn apply_prepared_snapshot(
 }
 
 pub(super) fn prepare_full_structure_sync(
-    database: &grafeo::GrafeoDB,
+    database: &IndexedGraph,
     project_root: &str,
     elements: &[SemanticElement],
     input_relationships: &[SemanticRelationship],
@@ -434,7 +435,7 @@ pub(super) fn prepare_full_structure_sync(
 }
 
 pub(super) fn prepare_partition_structure_sync(
-    database: &grafeo::GrafeoDB,
+    database: &IndexedGraph,
     partition: &SemanticPartition,
     elements: &[SemanticElement],
     input_relationships: &[SemanticRelationship],
@@ -569,7 +570,7 @@ pub(super) fn record_relationship_endpoints(
 }
 
 pub(super) fn prepare_delta_write(
-    database: &grafeo::GrafeoDB,
+    database: &IndexedGraph,
     elements: &[SemanticElement],
     changed_relationship_sources: &BTreeSet<String>,
     relationships: &[SemanticRelationship],
@@ -771,7 +772,7 @@ mod snapshot_rollback_tests {
     fn native_attachment_state(
         storage: &SemanticStorage<'_>,
     ) -> (NodeId, Vec<(NodeId, NodeId, String)>) {
-        storage.graph.read(|database| {
+        storage.graph.read_open(|database| {
             let owner = database
                 .find_nodes_by_property("semantic_element_id", &grafeo::Value::from("owner"))
                 .unwrap()

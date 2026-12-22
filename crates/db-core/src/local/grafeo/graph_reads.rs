@@ -17,6 +17,32 @@ impl<T> GrafeoResult<T> for grafeo::Result<T> {
     }
 }
 
+/// Most ids one Grafeo batch property read covers.
+const READ_BATCH_CHUNK: usize = 128;
+
+/// Runs a per-id Grafeo batch read (`node_properties_selective_batch`,
+/// `node_property_batch`, `edge_properties_selective_batch`) in id-ordered
+/// chunks; the caller's closure keeps every chunk on its one snapshot view.
+pub(super) fn read_in_chunks<I, T>(
+    ids: &[I],
+    read: impl FnMut(&[I]) -> grafeo::Result<Vec<T>>,
+) -> grafeo::Result<Vec<T>> {
+    read_in_chunks_of(READ_BATCH_CHUNK, ids, read)
+}
+
+fn read_in_chunks_of<I, T>(
+    chunk: usize,
+    ids: &[I],
+    mut read: impl FnMut(&[I]) -> grafeo::Result<Vec<T>>,
+) -> grafeo::Result<Vec<T>> {
+    // A cold part load restarts the whole Grafeo batch from its first id; chunks bound the restart.
+    let mut rows = Vec::with_capacity(ids.len());
+    for part in ids.chunks(chunk) {
+        rows.extend(read(part)?);
+    }
+    Ok(rows)
+}
+
 // GRAFEO06-REVIEW(34): every `GrafeoDB::find_nodes_by_property/get_node/get_edge/get_node_edges`
 // call in the prepare_*/read paths is the 0.6 direct API, a committed reader at the current epoch.
 // See GRAFEO06-READS.md "Direct API reads".
@@ -56,3 +82,6 @@ impl CommittedGraph for GrafeoDB {
         Ok(edges)
     }
 }
+
+#[cfg(test)]
+mod tests;

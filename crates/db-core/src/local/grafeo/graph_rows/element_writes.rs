@@ -1,7 +1,8 @@
 use super::*;
+use crate::local::grafeo::indexed_graph::IndexedGraph;
 
 pub(crate) fn prepare_element_upsert(
-    database: &GrafeoDB,
+    database: &IndexedGraph,
     element: &SemanticElement,
 ) -> Result<ElementUpsertPlan> {
     Ok(ElementUpsertPlan {
@@ -48,7 +49,7 @@ pub(crate) fn apply_element_upsert(
 }
 
 pub(crate) fn prepare_element_name_vector_replace(
-    database: &GrafeoDB,
+    database: &IndexedGraph,
     element: &SemanticElement,
     source_text: &str,
     vector: &ArtifactTextVector,
@@ -71,7 +72,7 @@ pub(crate) struct TextVectorChunksPlan {
 }
 
 pub(crate) fn prepare_element_text_vector_replace(
-    database: &GrafeoDB,
+    database: &IndexedGraph,
     semantic_element_id: &str,
     chunks: &[&StoredSemanticElementTextVector],
 ) -> Result<TextVectorChunksPlan> {
@@ -103,7 +104,7 @@ pub(crate) fn apply_element_text_vector_replace(
 }
 
 pub(crate) fn prepare_artifact_vector_replace(
-    database: &GrafeoDB,
+    database: &IndexedGraph,
     artifact: &SemanticArtifact,
     source_text: &str,
     vector: &ArtifactTextVector,
@@ -146,7 +147,7 @@ pub(super) fn apply_vector_replace(
 }
 
 pub(super) fn dependency_target_node(
-    database: &GrafeoDB,
+    database: &IndexedGraph,
     dependency: &ArtifactDependency,
 ) -> Result<Option<(String, NodeId)>> {
     Ok(match &dependency.target {
@@ -368,7 +369,7 @@ pub(super) fn stable_node_hash(value: &str) -> u64 {
 }
 
 pub(crate) fn prepare_project_relationship_reset(
-    database: &GrafeoDB,
+    database: &IndexedGraph,
     project_root: &str,
 ) -> Result<ProjectRelationshipResetPlan> {
     let element_node_ids = node_ids_by_label_and_property(
@@ -407,7 +408,7 @@ pub(crate) fn apply_project_relationship_reset(
 }
 
 pub(crate) fn prepare_artifact_deletion(
-    database: &GrafeoDB,
+    database: &IndexedGraph,
     artifact_id: &str,
 ) -> Result<ArtifactDeletionPlan> {
     let artifact_node_ids = node_ids_by_label_and_property(
@@ -489,7 +490,7 @@ pub(crate) fn apply_artifact_deletion(
 }
 
 pub(crate) fn prepare_element_deactivation(
-    database: &GrafeoDB,
+    database: &IndexedGraph,
     semantic_element_id: &str,
 ) -> Result<ElementDeactivationPlan> {
     let element_node_ids = node_ids_by_label_and_property(
@@ -625,7 +626,7 @@ pub(crate) fn apply_element_deactivation(
     Ok(deactivated)
 }
 
-fn text_generation_node_ids(database: &GrafeoDB, element: &str) -> Result<Vec<NodeId>> {
+fn text_generation_node_ids(database: &IndexedGraph, element: &str) -> Result<Vec<NodeId>> {
     let mut ids = Vec::new();
     for label in ["ElementTextVectorGeneration", "ElementTextVectorStage"] {
         ids.extend(node_ids_by_label_and_property(

@@ -188,7 +188,7 @@ fn revision_row_ids(
         .storage_manager()
         .semantic_storage()
         .graph
-        .read(|graph| {
+        .read_open(|graph| {
             graph
                 .find_nodes_by_property("revision_project_root", &GrafeoValue::from(ROOT))
                 .unwrap()
@@ -243,7 +243,7 @@ fn revision_row_property(
         .storage_manager()
         .semantic_storage()
         .graph
-        .read(|graph| {
+        .read_open(|graph| {
             graph
                 .get_node(id)
                 .unwrap()
@@ -264,7 +264,7 @@ fn revision_row_string_properties(
         .storage_manager()
         .semantic_storage()
         .graph
-        .read(|graph| {
+        .read_open(|graph| {
             graph
                 .get_node(id)
                 .unwrap()
@@ -286,7 +286,7 @@ fn revision_rows_with_key(persistence: &LocalPersistence, key: &str) -> Vec<graf
         .storage_manager()
         .semantic_storage()
         .graph
-        .read(|graph| {
+        .read_open(|graph| {
             graph
                 .find_nodes_by_property("revision_row_key", &GrafeoValue::from(key))
                 .unwrap()

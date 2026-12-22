@@ -1,7 +1,8 @@
 use super::*;
+use crate::local::grafeo::indexed_graph::IndexedGraph;
 
 pub(crate) fn prepare_artifact_upsert(
-    database: &GrafeoDB,
+    database: &IndexedGraph,
     artifact: &SemanticArtifact,
     vector: Option<(&str, &ArtifactTextVector)>,
 ) -> Result<ArtifactUpsertPlan> {
@@ -344,7 +345,7 @@ pub(super) fn link_artifact_to_semantic_element(
     Ok(())
 }
 pub(crate) fn artifact_dependents(
-    database: &GrafeoDB,
+    database: &IndexedGraph,
     target_kind: &str,
     target_id: &str,
 ) -> Result<Vec<SemanticArtifact>> {

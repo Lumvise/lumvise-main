@@ -1,13 +1,13 @@
 //! Consistent, owned project graph snapshots for cross-process projection work.
 
-use grafeo::GrafeoDB;
+use crate::local::grafeo::indexed_graph::IndexedGraph;
 
 use crate::interface::ProjectSnapshotScope;
 use crate::local::grafeo::graph_rows::{complete_project_rows, semantic_element_by_id_selective};
 use crate::{DbError, Result, SemanticProjectSnapshot};
 
 pub(crate) fn project_snapshot(
-    graph: &GrafeoDB,
+    graph: &IndexedGraph,
     scope: &ProjectSnapshotScope,
     artifact_namespace: Option<&str>,
     commit_version: i64,

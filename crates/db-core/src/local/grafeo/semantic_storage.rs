@@ -210,7 +210,7 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec!["retained"]
         );
-        let mut all_ids = db.graph.read(|graph| {
+        let mut all_ids = db.graph.read_open(|graph| {
             semantic_elements_for_project_including_inactive(graph, "/repo")
                 .unwrap()
                 .into_iter()
@@ -321,7 +321,7 @@ mod tests {
     }
 
     fn tracking_state(db: &DbCore, element_id: &str) -> (i64, bool, i64, String) {
-        db.graph.read(|graph| {
+        db.graph.read_open(|graph| {
             let node = graph
                 .find_nodes_by_property("semantic_element_id", &GrafeoValue::from(element_id))
                 .unwrap()

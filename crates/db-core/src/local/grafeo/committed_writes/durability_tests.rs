@@ -134,6 +134,8 @@ fn returned_wal_errors_never_acknowledge_a_durable_publication() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("uncertain.db");
         let local = LocalPersistence::open(&path).unwrap();
+        // Startup is lazy; finish it so the injected failure lands in the publication.
+        local.core.maintenance().unwrap();
         let Err(error) = with_failure_at(call, || publish_probe(&local)) else {
             assert!(SemanticPersistence::readiness(&local).unwrap().ready);
             break;
@@ -195,7 +197,7 @@ fn assert_publication_probe_count(local: &LocalPersistence, expected: usize) {
         .storage_manager()
         .semantic_storage()
         .graph
-        .read(|database| {
+        .read_open(|database| {
             let snapshot = database.committed_snapshot().unwrap();
             snapshot
                 .nodes_by_label("NeverAccepted", snapshot.view())
@@ -302,19 +304,18 @@ fn crashes_during_a_publication_never_leave_a_partial_publication() {
         match LocalPersistence::open(&path) {
             Err(error) => assert!(error.to_string().contains("unresolved"), "{point}: {error}"),
             Ok(local) => {
-                let nodes =
-                    local
-                        .core
-                        .storage_manager()
-                        .semantic_storage()
-                        .graph
-                        .read(|database| {
-                            let snapshot = database.committed_snapshot().unwrap();
-                            snapshot
-                                .nodes_by_label("NeverAccepted", snapshot.view())
-                                .unwrap()
-                                .len()
-                        });
+                let nodes = local
+                    .core
+                    .storage_manager()
+                    .semantic_storage()
+                    .graph
+                    .read_open(|database| {
+                        let snapshot = database.committed_snapshot().unwrap();
+                        snapshot
+                            .nodes_by_label("NeverAccepted", snapshot.view())
+                            .unwrap()
+                            .len()
+                    });
                 assert_eq!(
                     nodes, 1,
                     "{point}: healthy reopen must hold the whole publication"
@@ -354,6 +355,7 @@ fn crash_during_publication() {
         .parse()
         .unwrap();
     let local = LocalPersistence::open(&path).unwrap();
+    local.core.maintenance().unwrap();
     std::panic::set_hook(Box::new(|info| {
         eprintln!("{info}");
         std::process::exit(42);

@@ -1,5 +1,6 @@
 //! Header-only integrity operations reuse the ordinary revision row codec and atomic writer.
 use super::*;
+use crate::local::grafeo::indexed_graph::IndexedGraph;
 use std::collections::{BTreeSet, HashSet};
 
 #[derive(Default)]
@@ -9,7 +10,7 @@ struct InspectedRevisionCatalog {
 }
 
 pub(in super::super) fn inspect_revision_integrity(
-    graph: &GrafeoDB,
+    graph: &IndexedGraph,
     root: &str,
     project_id: &str,
     commit_version: i64,
@@ -109,7 +110,7 @@ fn validate_present_body(
     Ok(())
 }
 
-fn require_revision_project(graph: &GrafeoDB, root: &str, project_id: &str) -> Result<()> {
+fn require_revision_project(graph: &IndexedGraph, root: &str, project_id: &str) -> Result<()> {
     let nodes = revision_row_nodes(graph, root, "project", "")?;
     let [node] = nodes.as_slice() else {
         return Err(DbError::invalid_value(
@@ -126,7 +127,7 @@ fn require_revision_project(graph: &GrafeoDB, root: &str, project_id: &str) -> R
     }
 }
 
-fn project_integrity_catalog(graph: &GrafeoDB, root: &str) -> Result<InspectedRevisionCatalog> {
+fn project_integrity_catalog(graph: &IndexedGraph, root: &str) -> Result<InspectedRevisionCatalog> {
     let mut catalog = InspectedRevisionCatalog::default();
     let mut operation_ids = BTreeSet::new();
     // GRAFEO06-REVIEW(26): integrity inspection reads one committed snapshot; 0.5 filtered by epoch visibility.
@@ -211,7 +212,7 @@ fn require_unique_integrity_operation(
 }
 
 pub(in super::super) fn unavailable_selection_headers(
-    graph: &GrafeoDB,
+    graph: &IndexedGraph,
     root: &str,
     selection_id: &str,
 ) -> Result<Vec<SemanticRevisionRecordHeader>> {
@@ -252,7 +253,7 @@ pub(in super::super) fn unavailable_selection_headers(
 }
 
 pub(in super::super) fn prepare_recovery_rows(
-    graph: &GrafeoDB,
+    graph: &IndexedGraph,
     root: &str,
     plan: &SemanticRevisionRecoveryPlan,
 ) -> Result<PreparedRevisionRows> {

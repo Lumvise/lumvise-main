@@ -14,6 +14,7 @@ mod graph_reads;
 mod graph_row_projection;
 pub(crate) mod graph_rows;
 pub(crate) mod graph_store;
+pub(crate) mod indexed_graph;
 mod lifecycle;
 mod live_search;
 mod media;

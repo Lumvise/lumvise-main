@@ -2,9 +2,9 @@
 use super::graph_rows::{self, RevisionProjection, VectorReplacePlan};
 use super::revision_rows::PreparedRevisionRows;
 use super::semantic_storage::SemanticStorage;
+use crate::local::grafeo::indexed_graph::IndexedGraph;
 use crate::local::sql::{artifact_blobs::put_archived_blob, commits::begin_semantic_commit_after};
 use crate::*;
-use grafeo::GrafeoDB;
 use std::collections::{BTreeMap, BTreeSet};
 
 struct PreparedArchiveRestore {
@@ -35,7 +35,7 @@ impl SemanticStorage<'_> {
         }
         let now = self.clock.now().timestamp_millis();
         let prepare =
-            |graph: &GrafeoDB| self.prepare_archive_restore(graph, archive, incoming, now);
+            |graph: &IndexedGraph| self.prepare_archive_restore(graph, archive, incoming, now);
         let initial = self.graph.plan(&prepare)?;
         self.commit_prepared_graph_write_with_sql_start(
             initial,
@@ -70,7 +70,7 @@ impl SemanticStorage<'_> {
 
     fn prepare_archive_restore(
         &self,
-        graph: &GrafeoDB,
+        graph: &IndexedGraph,
         archive: &SemanticArchive,
         incoming: &SemanticRevisionState,
         now: i64,
@@ -95,7 +95,7 @@ impl SemanticStorage<'_> {
 }
 
 fn prepare_archive_vectors(
-    graph: &GrafeoDB,
+    graph: &IndexedGraph,
     archive: &SemanticArchive,
     state: &SemanticRevisionState,
 ) -> Result<(Vec<VectorReplacePlan>, Vec<VectorReplacePlan>)> {

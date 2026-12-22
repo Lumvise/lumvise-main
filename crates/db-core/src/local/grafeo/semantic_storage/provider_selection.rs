@@ -2,9 +2,10 @@
 use super::*;
 use crate::local::grafeo::graph_reads::GrafeoResult;
 use crate::local::grafeo::graph_rows::selective_elements;
+use crate::local::grafeo::indexed_graph::IndexedGraph;
 
 pub(super) fn select_owned_partition(
-    database: &grafeo::GrafeoDB,
+    database: &IndexedGraph,
     partition: &SemanticPartition,
     incoming: &[SemanticElement],
 ) -> Result<Vec<SemanticElement>> {
@@ -21,7 +22,7 @@ pub(super) fn select_owned_partition(
 }
 
 fn existing_provider_identities(
-    database: &grafeo::GrafeoDB,
+    database: &IndexedGraph,
     incoming: &[SemanticElement],
 ) -> Result<Vec<SemanticElement>> {
     // IDs are global: checking only this project would permit stealing another project's row.
@@ -40,7 +41,7 @@ fn existing_provider_identities(
 }
 
 fn partition_rows(
-    database: &grafeo::GrafeoDB,
+    database: &IndexedGraph,
     partition: &SemanticPartition,
     incoming: &[SemanticElement],
 ) -> Result<Vec<SemanticElement>> {

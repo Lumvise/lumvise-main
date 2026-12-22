@@ -1,4 +1,5 @@
 use super::*;
+use crate::local::grafeo::indexed_graph::IndexedGraph;
 
 pub(crate) struct PzSnapshotData {
     pub(crate) revision_state: Option<crate::SemanticRevisionState>,
@@ -295,7 +296,7 @@ impl<'db> SemanticStorage<'db> {
 
     fn renderer_projection(
         &self,
-        graph: &grafeo::GrafeoDB,
+        graph: &IndexedGraph,
         request: &crate::SemanticGraphProjectionRequest,
         commit_version: i64,
         published_at: String,
@@ -314,7 +315,7 @@ impl<'db> SemanticStorage<'db> {
     /// released, keeping the SQL write mutex out of the graph gate.
     fn file_projection(
         &self,
-        graph: &grafeo::GrafeoDB,
+        graph: &IndexedGraph,
         request: &crate::SemanticGraphProjectionRequest,
         commit_version: i64,
         published_at: String,
@@ -340,7 +341,7 @@ impl<'db> SemanticStorage<'db> {
 
     fn canonical_file_projection(
         &self,
-        graph: &grafeo::GrafeoDB,
+        graph: &IndexedGraph,
         request: &crate::SemanticGraphProjectionRequest,
         commit_version: i64,
         published_at: String,
@@ -553,7 +554,7 @@ impl<'db> SemanticStorage<'db> {
 
     fn read_artifact_projection(
         &self,
-        read: impl FnOnce(&grafeo::GrafeoDB) -> Result<Vec<SemanticArtifact>>,
+        read: impl FnOnce(&IndexedGraph) -> Result<Vec<SemanticArtifact>>,
     ) -> Result<Vec<SemanticArtifact>> {
         self.graph.stable_read(|graph| {
             let mut artifacts = read(graph)?;
@@ -825,7 +826,7 @@ pub(super) fn canonical_file_projection_request(
 }
 
 pub(super) fn collect_semantic_subtree(
-    graph: &grafeo::GrafeoDB,
+    graph: &IndexedGraph,
     root: SemanticElement,
     maximum_depth: usize,
 ) -> Result<Vec<SemanticElement>> {

@@ -11,7 +11,7 @@ fn element_projection_preserves_exact_requirements_and_rejects_corrupt_dependenc
     store
         .write(|graph| insert_element_node(graph, &expected, 1))
         .unwrap();
-    store.read(|graph| {
+    store.read_open(|graph| {
         assert_eq!(
             semantic_element_by_id_selective(graph, "document").unwrap(),
             Some(expected.clone())
@@ -42,7 +42,7 @@ fn element_projection_preserves_exact_requirements_and_rejects_corrupt_dependenc
             )
         })
         .unwrap();
-    store.read(|graph| {
+    store.read_open(|graph| {
         let node = graph
             .get_node(
                 node_ids_by_label_and_property(
@@ -75,7 +75,7 @@ fn semantic_relationships_are_stored_as_native_edges() {
         })
         .unwrap();
 
-    store.read(|database| {
+    store.read_open(|database| {
         assert_eq!(database.all_edges().unwrap().len(), 1);
         assert_eq!(
             database
@@ -113,7 +113,7 @@ fn source_relationship_lookup_includes_duplicate_nodes_and_excludes_other_source
             insert_relationship_node(graph, &relationship("other", "target"))
         })
         .unwrap();
-    store.read(|graph| {
+    store.read_open(|graph| {
         let requested = BTreeSet::from(["source".into()]);
         assert_eq!(
             semantic_relationships_for_sources(graph, "/repo", &requested).unwrap(),
@@ -142,7 +142,7 @@ fn semantic_element_replacement_keeps_one_resolvable_node() {
         .write(|graph| upsert_element_node(graph, &element("stable"), 2))
         .unwrap();
 
-    store.read(|database| {
+    store.read_open(|database| {
         assert!(
             semantic_element_node_id(database, "stable")
                 .unwrap()
@@ -171,7 +171,7 @@ fn touching_relationships_use_one_edge_property_batch() {
             Ok(())
         })
         .unwrap();
-    store.read(|graph| {
+    store.read_open(|graph| {
         let ids = (0..32)
             .map(|index| format!("child-{index}"))
             .chain(std::iter::once("root".into()))
@@ -204,7 +204,7 @@ fn semantic_element_by_id_ignores_label_conflict_on_same_property() {
         })
         .unwrap();
 
-    store.read(|database| {
+    store.read_open(|database| {
         let element = semantic_element_by_id(database, "shared").unwrap().unwrap();
         assert_eq!(element.semantic_element_id, "shared");
         assert_eq!(element.path, "src/shared.rs");
@@ -218,7 +218,7 @@ fn semantic_artifact_alias_mapping_is_graph_properties() {
         .write(|graph| upsert_artifact_node(graph, &alias_artifact()))
         .unwrap();
 
-    store.read(|database| {
+    store.read_open(|database| {
         let artifact = database
             .all_nodes()
             .unwrap()
@@ -243,7 +243,7 @@ fn semantic_artifacts_are_read_from_native_element_edges() {
         })
         .unwrap();
 
-    store.read(|database| {
+    store.read_open(|database| {
         let artifacts = semantic_artifacts_for_element(database, "file:doc.csv").unwrap();
 
         assert_eq!(artifacts.len(), 1);
@@ -265,7 +265,7 @@ fn semantic_artifact_upsert_replaces_native_element_edge() {
         .write(|graph| upsert_artifact_node(graph, &alias_artifact()))
         .unwrap();
 
-    store.read(|database| {
+    store.read_open(|database| {
         let artifacts = semantic_artifacts_for_element(database, "file:doc.csv").unwrap();
 
         assert_eq!(artifacts.len(), 1);
@@ -280,7 +280,7 @@ fn semantic_element_alias_mapping_is_graph_properties() {
         .write(|graph| insert_element_node(graph, &alias_element(), 1))
         .unwrap();
 
-    store.read(|database| {
+    store.read_open(|database| {
         let element = database
             .all_nodes()
             .unwrap()
@@ -313,7 +313,7 @@ fn complete_project_rows_use_fixed_selective_column_batches() {
         })
         .unwrap();
     reset_selective_batch_counters();
-    store.read(|database| {
+    store.read_open(|database| {
         let rows = complete_project_rows(database, "/repo").unwrap();
         assert_eq!(rows.elements.len(), 3);
         assert_eq!(rows.relationships.len(), 1);
@@ -431,7 +431,7 @@ fn identity_backfill_makes_pre_upgrade_elements_candidate_visible_immediately_an
     // Before any backfill/index registration runs, neither derived-key bucket
     // can see these pre-upgrade nodes (their identity_kind_name/
     // identity_kind_file_name properties were never written).
-    store.read(|database| {
+    store.read_open(|database| {
         assert!(
             candidate_elements_by_identity_keys(
                 database,
@@ -444,10 +444,10 @@ fn identity_backfill_makes_pre_upgrade_elements_candidate_visible_immediately_an
         );
     });
 
-    let snapshot = store.snapshot();
+    let snapshot = store.snapshot().unwrap();
     configure_semantic_indexes(&snapshot).expect("first-open backfill");
 
-    let (revision_after_first, active_after_first) = store.read(|database| {
+    let (revision_after_first, active_after_first) = store.read_open(|database| {
         let kind_name = candidate_elements_by_identity_keys(
             database,
             &HashSet::new(),
@@ -518,6 +518,7 @@ fn identity_backfill_makes_pre_upgrade_elements_candidate_visible_immediately_an
     assert_eq!(
         store
             .snapshot()
+            .unwrap()
             .all_nodes()
             .unwrap()
             .into_iter()
@@ -529,8 +530,9 @@ fn identity_backfill_makes_pre_upgrade_elements_candidate_visible_immediately_an
     // A second open/second configure_semantic_indexes call is idempotent: the
     // marker already exists, so it must not touch element properties again
     // (verified by an unchanged revision) or duplicate the marker node.
-    configure_semantic_indexes(&store.snapshot()).expect("idempotent second-open backfill");
-    store.read(|database| {
+    configure_semantic_indexes(&store.snapshot().unwrap())
+        .expect("idempotent second-open backfill");
+    store.read_open(|database| {
         let kind_name = candidate_elements_by_identity_keys(
             database,
             &HashSet::new(),
@@ -557,6 +559,7 @@ fn identity_backfill_makes_pre_upgrade_elements_candidate_visible_immediately_an
     assert_eq!(
         store
             .snapshot()
+            .unwrap()
             .all_nodes()
             .unwrap()
             .into_iter()

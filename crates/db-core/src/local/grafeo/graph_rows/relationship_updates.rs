@@ -2,8 +2,9 @@ use super::{semantic_element_node_id, semantic_relationship_from_edge};
 use crate::SemanticRevisionConnection;
 use crate::local::grafeo::graph_reads::GrafeoResult;
 use crate::local::grafeo::graph_store::GraphTransaction;
+use crate::local::grafeo::indexed_graph::IndexedGraph;
 use crate::{Result, SemanticRelationship};
-use grafeo::{EdgeId, GrafeoDB, NodeId, Value as GrafeoValue};
+use grafeo::{EdgeId, NodeId, Value as GrafeoValue};
 use grafeo_core::graph::Direction;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -30,7 +31,7 @@ struct RelationshipEdgeInsert {
 }
 /// plan only mutates the prepared edge and node IDs.
 pub(crate) fn prepare_relationship_sync(
-    database: &GrafeoDB,
+    database: &IndexedGraph,
     source_element_ids: &BTreeSet<String>,
     relationships: &[SemanticRelationship],
     known_node_ids: &BTreeMap<String, NodeId>,
@@ -114,7 +115,7 @@ pub(crate) fn prepare_relationship_sync(
 /// Plans independent relationship upserts without removing unrelated outgoing
 /// relationships. This preserves append/link semantics.
 pub(crate) fn prepare_relationship_upserts(
-    database: &GrafeoDB,
+    database: &IndexedGraph,
     relationships: &[SemanticRelationship],
     known_node_ids: &BTreeMap<String, NodeId>,
 ) -> Result<RelationshipWritePlan> {
@@ -180,7 +181,7 @@ impl RelationshipWritePlan {
 
 /// Projects exact selected connection identities, preserving distinct duplicate occurrences.
 pub(crate) fn prepare_revision_connections(
-    database: &GrafeoDB,
+    database: &IndexedGraph,
     project_root: &str,
     before: &[SemanticRevisionConnection],
     after: &[SemanticRevisionConnection],
@@ -251,7 +252,7 @@ pub(crate) fn prepare_revision_connections(
 }
 
 fn removed_revision_edge_ids(
-    database: &GrafeoDB,
+    database: &IndexedGraph,
     removed: &[&SemanticRevisionConnection],
     nodes: &BTreeMap<String, NodeId>,
 ) -> Result<Vec<EdgeId>> {
@@ -310,7 +311,7 @@ pub(crate) fn apply_relationship_write(
 }
 
 fn relationship_node_ids<'a>(
-    database: &GrafeoDB,
+    database: &IndexedGraph,
     element_ids: impl Iterator<Item = &'a str>,
     known_node_ids: &BTreeMap<String, NodeId>,
 ) -> Result<BTreeMap<String, NodeId>> {
@@ -327,7 +328,7 @@ fn relationship_node_ids<'a>(
 }
 
 fn existing_relationship_edges(
-    database: &GrafeoDB,
+    database: &IndexedGraph,
     source_element_ids: &BTreeSet<String>,
     node_ids: &BTreeMap<String, NodeId>,
 ) -> Result<(

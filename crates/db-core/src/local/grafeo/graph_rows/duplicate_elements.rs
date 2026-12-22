@@ -2,6 +2,7 @@
 //! The sync owner prepares this plan and applies it after relationship changes.
 
 use super::*;
+use crate::local::grafeo::indexed_graph::IndexedGraph;
 
 pub(crate) struct DuplicateElementRepair {
     canonical_nodes: BTreeMap<NodeId, NodeId>,
@@ -9,7 +10,7 @@ pub(crate) struct DuplicateElementRepair {
 }
 
 impl DuplicateElementRepair {
-    pub(crate) fn prepare(database: &GrafeoDB, plans: &[ElementUpsertPlan]) -> Result<Self> {
+    pub(crate) fn prepare(database: &IndexedGraph, plans: &[ElementUpsertPlan]) -> Result<Self> {
         let canonical_nodes = plans
             .iter()
             .flat_map(|plan| {

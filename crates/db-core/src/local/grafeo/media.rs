@@ -9,8 +9,8 @@ use crate::local::grafeo::graph_rows::{
     nodes_by_label_and_property, semantic_artifacts_for_element, semantic_element_by_id,
     semantic_element_from_node,
 };
+use crate::local::grafeo::indexed_graph::IndexedGraph;
 use crate::{DbError as MediaReadError, Result, SemanticArtifact, SemanticElement};
-use grafeo::GrafeoDB;
 #[cfg(test)]
 use grafeo::Value as GrafeoValue;
 #[cfg(test)]
@@ -23,7 +23,7 @@ const PROJECT_ROOT_PROPERTY: &str = "project_root";
 
 #[cfg(test)]
 pub(crate) fn active_media_element(
-    graph: &GrafeoDB,
+    graph: &IndexedGraph,
     project_root: &str,
     target_path: &str,
 ) -> Result<SemanticElement> {
@@ -75,11 +75,11 @@ pub(crate) fn annotation_for_media_element(
 /// The domain source contract is infallible; the first failed read is kept
 /// and returned once the traversal ends.
 struct GrafeoMediaSource<'graph> {
-    graph: &'graph GrafeoDB,
+    graph: &'graph IndexedGraph,
     failure: RefCell<Option<MediaReadError>>,
 }
 pub(crate) fn artifacts_for_element_with_inheritance(
-    graph: &GrafeoDB,
+    graph: &IndexedGraph,
     id: &str,
 ) -> Result<Vec<SemanticArtifact>> {
     let source = GrafeoMediaSource {

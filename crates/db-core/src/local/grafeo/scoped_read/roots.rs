@@ -1,16 +1,17 @@
 //! Project-root selection reads adjacency columns, never relationship metadata.
 use crate::Result;
 use crate::local::grafeo::committed_columns::CommittedPropertyRows;
-use crate::local::grafeo::graph_reads::{CommittedGraph, GrafeoResult};
+use crate::local::grafeo::graph_reads::{CommittedGraph, GrafeoResult, read_in_chunks};
 use std::collections::HashSet;
 
-use grafeo::{EdgeId, GrafeoDB, Value};
+use crate::local::grafeo::indexed_graph::IndexedGraph;
+use grafeo::{EdgeId, Value};
 use grafeo_core::graph::Direction;
 
 use super::super::graph_rows::{node_ids_by_label_and_property, project_member_ids, value_string};
 
 pub(super) fn project_roots(
-    graph: &GrafeoDB,
+    graph: &IndexedGraph,
     project_root: &str,
     include_inactive: bool,
 ) -> Result<Vec<String>> {
@@ -20,7 +21,7 @@ pub(super) fn project_roots(
 }
 
 fn parented_members(
-    graph: &GrafeoDB,
+    graph: &IndexedGraph,
     project_root: &str,
     members: &HashSet<String>,
 ) -> Result<HashSet<String>> {
@@ -35,10 +36,11 @@ fn parented_members(
     ]
     .map(Into::into);
     let snapshot = graph.committed_snapshot()?;
-    let properties = snapshot
-        .edge_properties_selective_batch(&edges, &keys, snapshot.view())
-        .db()?
-        .committed_edges(&snapshot, &edges)?;
+    let properties = read_in_chunks(&edges, |chunk| {
+        snapshot.edge_properties_selective_batch(chunk, &keys, snapshot.view())
+    })
+    .db()?
+    .committed_edges(&snapshot, &edges)?;
     Ok(incoming
         .into_iter()
         .zip(properties)
@@ -49,17 +51,18 @@ fn parented_members(
 }
 
 fn incoming_member_edges(
-    graph: &GrafeoDB,
+    graph: &IndexedGraph,
     project_root: &str,
     members: &HashSet<String>,
 ) -> Result<Vec<(String, EdgeId)>> {
     let snapshot = graph.committed_snapshot()?;
     let nodes =
         node_ids_by_label_and_property(graph, "SemanticElement", "project_root", project_root)?;
-    let identities = snapshot
-        .node_property_batch(&nodes, &"semantic_element_id".into(), snapshot.view())
-        .db()?
-        .committed_nodes(&snapshot, &nodes)?;
+    let identities = read_in_chunks(&nodes, |chunk| {
+        snapshot.node_property_batch(chunk, &"semantic_element_id".into(), snapshot.view())
+    })
+    .db()?
+    .committed_nodes(&snapshot, &nodes)?;
     let mut incoming = Vec::new();
     for (node, identity) in nodes.into_iter().zip(identities) {
         let Some(id) = identity

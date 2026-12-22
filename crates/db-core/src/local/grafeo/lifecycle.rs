@@ -2,6 +2,7 @@ use crate::local::grafeo::graph_rows::{
     apply_artifact_deletion, apply_element_deactivation, prepare_artifact_deletion,
     prepare_element_deactivation,
 };
+use crate::local::grafeo::indexed_graph::IndexedGraph;
 use crate::local::grafeo::semantic_storage::SemanticStorage;
 use crate::local::sql::artifact_blobs::ArtifactBlobRepository;
 use crate::local::sql::validation::require_non_empty;
@@ -38,7 +39,7 @@ impl<'db> SemanticStorage<'db> {
     pub fn remove_element(&self, semantic_element_id: &str) -> Result<bool> {
         require_non_empty(semantic_element_id, "non-empty semantic element id")?;
         self.check_active()?;
-        let prepare = |database: &grafeo::GrafeoDB| {
+        let prepare = |database: &IndexedGraph| {
             super::revision_rows::require_unmanaged_element(database, semantic_element_id)?;
             prepare_element_deactivation(database, semantic_element_id)
         };

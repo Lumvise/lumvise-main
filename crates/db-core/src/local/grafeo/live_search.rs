@@ -3,8 +3,9 @@
 use super::graph_reads::GrafeoResult;
 use super::graph_rows::{selective_current_elements, semantic_relationships_for_project_edges};
 use super::semantic_storage::SemanticStorage;
+use crate::local::grafeo::indexed_graph::IndexedGraph;
 use crate::{Result, SemanticElement, SemanticProjectSnapshot, SemanticRelationship};
-use grafeo::{GrafeoDB, Value};
+use grafeo::Value;
 use std::collections::HashSet;
 
 impl SemanticStorage<'_> {
@@ -29,7 +30,7 @@ impl SemanticStorage<'_> {
 }
 
 fn live_search_records(
-    graph: &GrafeoDB,
+    graph: &IndexedGraph,
     project_root: &str,
 ) -> Result<(Vec<SemanticElement>, Vec<SemanticRelationship>)> {
     let ids = graph
@@ -41,7 +42,7 @@ fn live_search_records(
 }
 
 fn live_search_edges(
-    graph: &GrafeoDB,
+    graph: &IndexedGraph,
     project_root: &str,
     elements: &[SemanticElement],
 ) -> Result<Vec<SemanticRelationship>> {

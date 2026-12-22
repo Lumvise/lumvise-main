@@ -1,12 +1,13 @@
 //! Stable path reads and post-commit index maintenance share the graph publication lease.
 use super::*;
+use crate::local::grafeo::indexed_graph::IndexedGraph;
 
 impl GraphState {
     /// Requires the caller's stable graph lease; selected IDs and hydration
     /// must observe the same revision as the surrounding scoped result.
     pub(in crate::local::grafeo) fn location_elements(
         &self,
-        graph: &GrafeoDB,
+        graph: &IndexedGraph,
         project_root: &str,
         path: Option<&str>,
         line: i64,
@@ -47,13 +48,17 @@ impl GraphState {
     ) -> GraphTransactionCompletion<R> {
         let touched = transaction.path_mutations.take();
         let deleted = transaction.path_deletions.take();
-        let result = transaction.finish(write_result);
+        let result = self.opened().commit_indexed(&touched, || {
+            let result = transaction.finish(write_result);
+            let known = !matches!(&result, GraphTransactionCompletion::Uncertain(_));
+            (result, known)
+        });
         if matches!(&result, GraphTransactionCompletion::Committed(_)) {
             for index in [&self.path_index, &self.revision_path_index] {
                 index
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner())
-                    .apply(&self.database, &touched, &deleted);
+                    .apply(self.opened(), &touched, &deleted);
             }
         }
         result
@@ -63,7 +68,7 @@ impl GraphState {
     /// index while this selects, so the ids and their hydration share one revision.
     pub(in crate::local::grafeo) fn path_prefix_elements(
         &self,
-        graph: &GrafeoDB,
+        graph: &IndexedGraph,
         project_root: &str,
         prefix: &str,
         include_inactive: bool,
@@ -87,7 +92,7 @@ impl GraphState {
 
     pub(in crate::local::grafeo) fn path_prefix_revision_headers(
         &self,
-        graph: &GrafeoDB,
+        graph: &IndexedGraph,
         root: &str,
         prefix: &str,
     ) -> Result<Vec<NodeId>> {

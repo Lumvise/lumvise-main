@@ -29,7 +29,7 @@ fn rolled_back_metadata_node(store: &GraphStore) -> NodeId {
 
 #[test]
 fn batched_revision_payloads_reject_uncommitted_rows_without_losing_id_alignment() {
-    let store = GraphStore::new(GrafeoDB::new_in_memory());
+    let store = GraphStore::new(grafeo::GrafeoDB::new_in_memory());
     let committed = store.write(revision_metadata_node).unwrap();
     let rolled_back = rolled_back_metadata_node(&store);
     store

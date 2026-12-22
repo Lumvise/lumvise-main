@@ -2,14 +2,15 @@
 use super::records::{active_properties, semantic_element_node_id, value_string};
 use super::{PARENT_ELEMENT_ID_PROPERTY, SEMANTIC_ELEMENT_ID_PROPERTY, selective_current_elements};
 use crate::local::grafeo::committed_columns::CommittedPropertyRows;
-use crate::local::grafeo::graph_reads::{CommittedGraph, GrafeoResult};
+use crate::local::grafeo::graph_reads::{CommittedGraph, GrafeoResult, read_in_chunks};
+use crate::local::grafeo::indexed_graph::IndexedGraph;
 use crate::{Result, SemanticElement};
-use grafeo::{GrafeoDB, NodeId, Snapshot, Value};
+use grafeo::{NodeId, Snapshot, Value};
 use grafeo_core::graph::Direction;
 use std::collections::{BTreeMap, HashSet};
 
 pub(crate) fn subtree_elements(
-    graph: &GrafeoDB,
+    graph: &IndexedGraph,
     root: SemanticElement,
     maximum_depth: usize,
 ) -> Result<Vec<SemanticElement>> {
@@ -47,7 +48,7 @@ pub(crate) fn subtree_elements(
 }
 
 struct SubtreeSelection<'graph> {
-    graph: &'graph GrafeoDB,
+    graph: &'graph IndexedGraph,
     snapshot: Snapshot,
     element_nodes: HashSet<NodeId>,
     visited: HashSet<String>,
@@ -92,15 +93,15 @@ impl SubtreeSelection<'_> {
             .edges(parent, Direction::Outgoing, &[], view)
             .db()?;
         let edges = adjacency.iter().map(|(_, edge)| *edge).collect::<Vec<_>>();
-        let properties = self
-            .snapshot
-            .edge_properties_selective_batch(
-                &edges,
+        let properties = read_in_chunks(&edges, |chunk| {
+            self.snapshot.edge_properties_selective_batch(
+                chunk,
                 &["relationship_kind".into(), "label".into()],
                 view,
             )
-            .db()?
-            .committed_edges(&self.snapshot, &edges)?;
+        })
+        .db()?
+        .committed_edges(&self.snapshot, &edges)?;
         Ok(adjacency
             .into_iter()
             .zip(properties)
@@ -119,11 +120,12 @@ impl SubtreeSelection<'_> {
             "active".into(),
             "lifecycle".into(),
         ];
-        let rows = self
-            .snapshot
-            .node_properties_selective_batch(&nodes, &keys, self.snapshot.view())
-            .db()?
-            .committed_nodes(&self.snapshot, &nodes)?;
+        let rows = read_in_chunks(&nodes, |chunk| {
+            self.snapshot
+                .node_properties_selective_batch(chunk, &keys, self.snapshot.view())
+        })
+        .db()?
+        .committed_nodes(&self.snapshot, &nodes)?;
         let mut identities = BTreeMap::new();
         for (node, row) in nodes.into_iter().zip(rows) {
             if let Some(id) = active_identity(|key| row.get(key)) {

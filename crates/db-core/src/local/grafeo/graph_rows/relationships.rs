@@ -1,5 +1,6 @@
 use super::*;
 use crate::local::grafeo::committed_columns::CommittedPropertyRows;
+use crate::local::grafeo::indexed_graph::IndexedGraph;
 
 #[cfg(test)]
 pub(crate) fn insert_relationship_node(
@@ -106,7 +107,7 @@ impl ChangeCollector {
 }
 
 pub(crate) fn semantic_relationships_from_native_edges(
-    database: &GrafeoDB,
+    database: &IndexedGraph,
     semantic_element_id: &str,
 ) -> Result<Vec<SemanticRelationship>> {
     let Some(source_id) = semantic_element_node_id(database, semantic_element_id)? else {
@@ -128,7 +129,7 @@ pub(crate) fn semantic_relationships_from_native_edges(
 }
 
 pub(crate) fn semantic_relationships_for_sources(
-    database: &GrafeoDB,
+    database: &IndexedGraph,
     project_root: &str,
     semantic_element_ids: &std::collections::BTreeSet<String>,
 ) -> Result<Vec<SemanticRelationship>> {
@@ -156,7 +157,7 @@ pub(crate) fn semantic_relationships_for_sources(
 }
 
 pub(crate) fn semantic_relationships_touching_elements(
-    database: &GrafeoDB,
+    database: &IndexedGraph,
     semantic_element_ids: &HashSet<String>,
 ) -> Result<Vec<SemanticRelationship>> {
     let nodes = selected_relationship_nodes(database, semantic_element_ids)?;
@@ -174,17 +175,17 @@ pub(crate) fn semantic_relationships_touching_elements(
     Ok(relationships.into_values().collect())
 }
 
-fn selected_relationship_nodes(database: &GrafeoDB, ids: &HashSet<String>) -> Result<Vec<NodeId>> {
+fn selected_relationship_nodes(
+    database: &IndexedGraph,
+    ids: &HashSet<String>,
+) -> Result<Vec<NodeId>> {
     let nodes = active_element_nodes(database, ids)?;
     let snapshot = database.committed_snapshot()?;
-    let identities = snapshot
-        .node_property_batch(
-            &nodes,
-            &SEMANTIC_ELEMENT_ID_PROPERTY.into(),
-            snapshot.view(),
-        )
-        .db()?
-        .committed_nodes(&snapshot, &nodes)?;
+    let identities = read_in_chunks(&nodes, |chunk| {
+        snapshot.node_property_batch(chunk, &SEMANTIC_ELEMENT_ID_PROPERTY.into(), snapshot.view())
+    })
+    .db()?
+    .committed_nodes(&snapshot, &nodes)?;
     let mut selected = BTreeMap::new();
     for (node, identity) in nodes.into_iter().zip(identities) {
         let Some(id) = identity.as_ref().and_then(value_string) else {
@@ -200,7 +201,7 @@ fn selected_relationship_nodes(database: &GrafeoDB, ids: &HashSet<String>) -> Re
 }
 
 pub(super) fn insert_native_relationships(
-    database: &GrafeoDB,
+    database: &IndexedGraph,
     semantic_element_id: &str,
     relationships: &mut BTreeMap<(String, String, String, String), SemanticRelationship>,
 ) -> Result<()> {
@@ -238,7 +239,7 @@ pub(super) fn insert_relationship(
 }
 
 pub(crate) fn semantic_relationships_for_project_edges(
-    database: &GrafeoDB,
+    database: &IndexedGraph,
     project_root: &str,
 ) -> Result<Vec<SemanticRelationship>> {
     let nodes = node_ids_by_label_and_property(

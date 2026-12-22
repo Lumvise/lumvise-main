@@ -1,12 +1,13 @@
 //! Indexed fact loading for small publications; the shared Rust policy owns every revision decision.
 use super::revision_rows::{self, LoadedRevisionState, RevisionRow};
 use crate::local::grafeo::graph_reads::GrafeoResult;
+use crate::local::grafeo::indexed_graph::IndexedGraph;
 use crate::*;
-use grafeo::{GrafeoDB, NodeId, Value};
+use grafeo::{NodeId, Value};
 use std::collections::{BTreeMap, BTreeSet};
 
 struct RevisionBasisRows<'a> {
-    graph: &'a GrafeoDB,
+    graph: &'a IndexedGraph,
     root: &'a str,
     context: &'a str,
     nodes: BTreeSet<NodeId>,
@@ -16,7 +17,7 @@ struct RevisionBasisRows<'a> {
 }
 
 pub(super) fn load_connection_revision_state(
-    graph: &GrafeoDB,
+    graph: &IndexedGraph,
     query: &SemanticRevisionConnectionQuery,
 ) -> Result<SemanticRevisionState> {
     let mut nodes = revision_rows::revision_row_nodes(graph, &query.project_root, "project", "")?;
@@ -41,7 +42,7 @@ pub(super) fn load_connection_revision_state(
 }
 
 pub(super) fn load_publication_basis(
-    graph: &GrafeoDB,
+    graph: &IndexedGraph,
     store: &super::graph_store::GraphStore,
     request: &SemanticRevisionPublication,
     commit_version: i64,
@@ -110,7 +111,7 @@ pub(super) fn load_publication_basis(
 }
 
 pub(super) fn load_selected_revision_state(
-    graph: &GrafeoDB,
+    graph: &IndexedGraph,
     root: &str,
     selection_id: &str,
     commit_version: i64,
@@ -150,7 +151,7 @@ pub(super) fn load_selected_revision_state(
 }
 
 pub(super) fn load_revision_membership_state(
-    graph: &GrafeoDB,
+    graph: &IndexedGraph,
     store: &super::graph_store::GraphStore,
     query: &SemanticRevisionSelectionQuery,
     commit_version: i64,
@@ -208,7 +209,7 @@ pub(super) fn load_revision_membership_state(
 }
 
 pub(super) fn load_selection_history_state(
-    graph: &GrafeoDB,
+    graph: &IndexedGraph,
     root: &str,
     selection_id: &str,
     commit_version: i64,
@@ -233,7 +234,7 @@ pub(super) fn load_selection_history_state(
 }
 
 impl<'a> RevisionBasisRows<'a> {
-    fn new(graph: &'a GrafeoDB, root: &'a str, context: &'a str) -> Self {
+    fn new(graph: &'a IndexedGraph, root: &'a str, context: &'a str) -> Self {
         Self {
             graph,
             root,

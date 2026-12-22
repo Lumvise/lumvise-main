@@ -246,7 +246,7 @@ fn duplicate_fixture() -> LocalPersistence {
 }
 
 fn assert_native_attachments(persistence: &LocalPersistence) {
-    persistence.core.graph.read(|graph| {
+    persistence.core.graph.read_open(|graph| {
         let nodes = graph.all_nodes().unwrap();
         assert_eq!(
             nodes

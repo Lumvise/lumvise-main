@@ -1,5 +1,6 @@
 //! Metadata-only recovery stays inside the existing graph/SQL publication owner.
 use super::*;
+use crate::local::grafeo::indexed_graph::IndexedGraph;
 use crate::local::grafeo::revision_rows::{
     RevisionRow, inspect_revision_integrity, prepare_recovery_rows, revision_row_from_node,
     revision_row_nodes, unavailable_selection_headers,
@@ -42,7 +43,7 @@ impl SemanticStorage<'_> {
         &self,
         request: &SemanticRevisionRecoveryRequest,
     ) -> Result<SemanticRevisionRecoveryReceipt> {
-        let prepare = |graph: &GrafeoDB| self.prepare_integrity_recovery(graph, request);
+        let prepare = |graph: &IndexedGraph| self.prepare_integrity_recovery(graph, request);
         let initial = self.graph.plan(&prepare)?;
         if initial.value().rows.is_none() {
             return Ok(initial.into_parts().1.receipt);
@@ -70,7 +71,7 @@ impl SemanticStorage<'_> {
 
     fn inspect_integrity_at(
         &self,
-        graph: &GrafeoDB,
+        graph: &IndexedGraph,
         root: &str,
     ) -> Result<SemanticRevisionIntegrityReport> {
         let identity = ProjectLineageRepository::new(self.conn).get_existing(root)?;
@@ -80,7 +81,7 @@ impl SemanticStorage<'_> {
 
     fn prepare_integrity_recovery(
         &self,
-        graph: &GrafeoDB,
+        graph: &IndexedGraph,
         request: &SemanticRevisionRecoveryRequest,
     ) -> Result<PreparedIntegrityRecovery> {
         let identity =
@@ -117,7 +118,7 @@ impl SemanticStorage<'_> {
 }
 
 fn inspect_publication_operation(
-    graph: &GrafeoDB,
+    graph: &IndexedGraph,
     root: &str,
     operation_id: &str,
 ) -> Result<SemanticRevisionPublicationInspection> {
@@ -143,7 +144,7 @@ fn inspect_publication_operation(
 }
 
 fn inspected_accepted_operation(
-    graph: &GrafeoDB,
+    graph: &IndexedGraph,
     node: grafeo::NodeId,
     operation_id: &str,
 ) -> Result<SemanticRevisionAcceptedOperation> {
@@ -159,7 +160,7 @@ fn inspected_accepted_operation(
 }
 
 fn replay_integrity_recovery(
-    graph: &GrafeoDB,
+    graph: &IndexedGraph,
     request: &SemanticRevisionRecoveryRequest,
 ) -> Result<Option<SemanticRevisionRecoveryReceipt>> {
     for kind in ["operation", "retention"] {

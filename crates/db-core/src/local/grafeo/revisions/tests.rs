@@ -310,7 +310,7 @@ fn collection_removes_physical_bodies_and_bytes_but_a_lost_ack_retry_cannot_dele
             .unwrap()
             == 0
     );
-    db.graph.read(|graph| {
+    db.graph.read_open(|graph| {
         assert!(
             super::super::graph_rows::node_ids_by_label_and_property(
                 graph,
@@ -495,7 +495,7 @@ fn explicit_required_evidence_keeps_its_older_physical_body_after_inherited_atta
     assert!(!plan.records.contains(&SemanticRecordRef::element("source")));
     storage.collect_revision_retention(&plan, &policy).unwrap();
     assert_eq!(storage.element("source").unwrap(), Some(element(1)));
-    db.graph.read(|graph| {
+    db.graph.read_open(|graph| {
         assert_eq!(
             super::super::graph_rows::node_ids_by_label_and_property(
                 graph,
@@ -681,7 +681,7 @@ fn assert_scoped_source_basis(
         unix_ms: 123,
         rfc3339: "1970-01-01T00:00:00.123Z".into(),
     };
-    db.graph.read(|graph| {
+    db.graph.read_open(|graph| {
         let loaded = super::super::revision_basis::load_publication_basis(
             graph,
             storage.graph,
@@ -770,7 +770,7 @@ fn scoped_membership_still_loads_the_exact_older_revision_of_a_pin() {
         })
         .unwrap();
     let query = source_membership_query("old-source");
-    db.graph.read(|graph| {
+    db.graph.read_open(|graph| {
         let state = super::super::revision_basis::load_revision_membership_state(
             graph,
             storage.graph,
@@ -843,7 +843,7 @@ fn scoped_membership_keeps_older_endpoints_of_a_selected_connection() {
         })
         .unwrap();
     let query = source_membership_query("working");
-    db.graph.read(|graph| {
+    db.graph.read_open(|graph| {
         let state = super::super::revision_basis::load_revision_membership_state(
             graph,
             storage.graph,
@@ -910,7 +910,7 @@ fn artifact_basis_size(unrelated: usize) -> (usize, usize) {
     storage.publish_revisions(&initial).unwrap();
     let mut update = request(&storage, "artifact-only", 1, note("note", "Body 2"));
     update.structure = None;
-    db.graph.read(|graph| {
+    db.graph.read_open(|graph| {
         let loaded = super::super::revision_basis::load_publication_basis(
             graph,
             storage.graph,

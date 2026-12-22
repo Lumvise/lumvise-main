@@ -1,6 +1,7 @@
 //! Owns current-owner notifications derived from accepted artifact projection changes.
 //! The parent prepares these nodes and persists the same marker used by cold hook reads.
 use super::*;
+use crate::local::grafeo::indexed_graph::IndexedGraph;
 
 pub(super) fn artifact_notification_owners(
     state: &SemanticRevisionState,
@@ -40,7 +41,7 @@ fn head_attaches_association(
 }
 
 pub(super) fn include_notification_nodes(
-    database: &GrafeoDB,
+    database: &IndexedGraph,
     root: &str,
     nodes: &mut RevisionNodeIndex,
     dirty: &[(SemanticElement, ChangeDisposition)],

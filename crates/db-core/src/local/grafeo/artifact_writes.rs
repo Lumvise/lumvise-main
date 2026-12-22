@@ -18,7 +18,7 @@ impl<'db> SemanticStorage<'db> {
     ///
     /// let persistence = LocalPersistence::in_memory().unwrap();
     /// let control = InvocationControl::sixty_seconds();
-    /// let element = SemanticElement { project_root: "/repo".into(), semantic_element_id: "e".into(), semantic_source_id: "s".into(), path: "p".into(), element_kind: "file".into(), name: "p".into(), parent_element_id: None, content_fingerprint: None, start_line: None, end_line: None, lifecycle: "active".into(), match_evidence: None, metadata: serde_json::json!({}) };
+    /// let element = SemanticElement { revision_dependencies: Default::default(), project_root: "/repo".into(), semantic_element_id: "e".into(), semantic_source_id: "s".into(), path: "p".into(), element_kind: "file".into(), name: "p".into(), parent_element_id: None, content_fingerprint: None, start_line: None, end_line: None, lifecycle: "active".into(), match_evidence: None, metadata: serde_json::json!({}) };
     /// let synced = SemanticPersistence::execute(
     ///     &persistence,
     ///     SemanticOperation::SyncStructure {
@@ -51,7 +51,7 @@ impl<'db> SemanticStorage<'db> {
     ///
     /// let persistence = LocalPersistence::in_memory().unwrap();
     /// let control = InvocationControl::sixty_seconds();
-    /// let element = SemanticElement { project_root: "/repo".into(), semantic_element_id: "e".into(), semantic_source_id: "s".into(), path: "p".into(), element_kind: "file".into(), name: "p".into(), parent_element_id: None, content_fingerprint: None, start_line: None, end_line: None, lifecycle: "active".into(), match_evidence: None, metadata: serde_json::json!({}) };
+    /// let element = SemanticElement { revision_dependencies: Default::default(), project_root: "/repo".into(), semantic_element_id: "e".into(), semantic_source_id: "s".into(), path: "p".into(), element_kind: "file".into(), name: "p".into(), parent_element_id: None, content_fingerprint: None, start_line: None, end_line: None, lifecycle: "active".into(), match_evidence: None, metadata: serde_json::json!({}) };
     /// let synced = SemanticPersistence::execute(
     ///     &persistence,
     ///     SemanticOperation::SyncStructure {

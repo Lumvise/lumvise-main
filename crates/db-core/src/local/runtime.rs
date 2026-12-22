@@ -5,10 +5,12 @@ use crate::SemanticRecoveryStatus;
 use crate::local::clock::{Clock, SystemClock};
 use crate::local::grafeo::change_hooks::{ChangeBuffer, ChangeHooks};
 use crate::local::grafeo::compaction::{
-    GRAPH_COPY_MARGIN_BYTES, available_disk_bytes, parent_directory,
+    GRAPH_COPY_MARGIN_BYTES, StartupCheckpointEnvironment, SystemStartupCheckpointEnvironment,
+    parent_directory,
 };
 use crate::local::grafeo::graph_rows::configure_semantic_indexes;
-use crate::local::grafeo::graph_store::GraphStore;
+use crate::local::grafeo::graph_store::{GraphInitializer, GraphStore};
+use crate::local::grafeo::indexed_graph::{IndexedGraph, ScannedEntries};
 use crate::local::grafeo::storage_manager::StorageManager;
 use crate::local::sql::artifact_blobs::ArtifactBlobRepository;
 use crate::local::sql::commits::{
@@ -98,14 +100,17 @@ impl DbCore {
 
     /// Opens DB Core with an injected clock for deterministic lease behavior.
     pub fn open_with_clock(path: impl AsRef<Path>, clock: Arc<dyn Clock>) -> Result<Self> {
-        Self::open_composed(path, clock, &SystemStartupCheckpointEnvironment)
+        Self::open_composed(path, clock, Arc::new(SystemStartupCheckpointEnvironment))
     }
 
-    fn open_composed(
+    fn open_composed<E>(
         path: impl AsRef<Path>,
         clock: Arc<dyn Clock>,
-        checkpoint_environment: &impl StartupCheckpointEnvironment,
-    ) -> Result<Self> {
+        checkpoint_environment: Arc<E>,
+    ) -> Result<Self>
+    where
+        E: StartupCheckpointEnvironment + Send + Sync + 'static,
+    {
         let path = path.as_ref().to_path_buf();
         let graph_path = graph_path_for_database(&path);
         create_database_parent(&path)?;
@@ -113,29 +118,75 @@ impl DbCore {
             SqlConnections::open(&path, graph_path.try_exists()?)
         })?);
         reject_unresolved_commit(&conn.read_conn())?;
-        let graph = open_graph_database(&graph_path)?;
-        let graph_store = GraphStore::new(graph);
-        timed_startup_phase("graph_checkpoint", || {
-            checkpoint_graph_on_startup(&graph_store, checkpoint_environment)
-        })?;
-        let latest_published_revision = initialize_published_graph_watermark(&conn, &graph_store)?;
-        let db = Self {
-            conn,
-            graph: graph_store,
-            storage_change_generation: Arc::new(AtomicU64::new(0)),
-            storage_change_signal: Arc::new((Mutex::new(0), Condvar::new())),
-            storage_change_sender: Arc::new(
-                tokio::sync::broadcast::channel(STORAGE_CHANGE_BROADCAST_CAPACITY).0,
-            ),
-            clock,
-            change_buffer: Arc::new(Mutex::new(ChangeBuffer::new(latest_published_revision))),
-            change_hook_operations: Mutex::new(()),
-            _temporary_graph: None,
+        Self::compose(conn, graph_path, clock, checkpoint_environment, None)
+    }
+
+    /// Wires SQL to a lazily opened graph. The graph file is not touched here: the
+    /// published watermark comes from SQL and every graph startup step runs on the
+    /// first graph access (see `GraphInitializer`).
+    fn compose<E>(
+        conn: Arc<SqlConnections>,
+        graph_path: PathBuf,
+        clock: Arc<dyn Clock>,
+        checkpoint_environment: Arc<E>,
+        temporary_graph: Option<TemporaryGraphFiles>,
+    ) -> Result<Self>
+    where
+        E: StartupCheckpointEnvironment + Send + Sync + 'static,
+    {
+        let storage_change_generation = Arc::new(AtomicU64::new(0));
+        let storage_change_signal = Arc::new((Mutex::new(0), Condvar::new()));
+        let storage_change_sender =
+            Arc::new(tokio::sync::broadcast::channel(STORAGE_CHANGE_BROADCAST_CAPACITY).0);
+        let latest_published_revision = {
+            let conn = conn.read_conn();
+            let version = latest_published_commit_version(&conn)?;
+            (version, published_commit_timestamp(&conn, version)?)
         };
-        db.storage_manager()
-            .semantic_storage()
-            .expire_text_vector_generations()?;
-        Ok(db)
+        let change_buffer = Arc::new(Mutex::new(ChangeBuffer::new(latest_published_revision.0)));
+        let graph = GraphStore::lazy(GraphInitializer {
+            open: Box::new({
+                let graph_path = graph_path.clone();
+                let environment = Arc::clone(&checkpoint_environment);
+                move || open_graph_database(&graph_path, environment.as_ref())
+            }),
+            after_open: Box::new({
+                let conn = Arc::clone(&conn);
+                let generation = Arc::clone(&storage_change_generation);
+                let signal = Arc::clone(&storage_change_signal);
+                let sender = Arc::clone(&storage_change_sender);
+                let change_buffer = Arc::clone(&change_buffer);
+                let clock = Arc::clone(&clock);
+                move |graph| {
+                    timed_startup_phase("graph_checkpoint", || {
+                        checkpoint_graph_on_startup(graph, checkpoint_environment.as_ref())
+                    })?;
+                    StorageManager::new(
+                        &conn,
+                        graph,
+                        &generation,
+                        &signal,
+                        &sender,
+                        &change_buffer,
+                        &clock,
+                    )
+                    .semantic_storage()
+                    .expire_text_vector_generations()
+                }
+            }),
+        });
+        graph.remember_published_commit(latest_published_revision.0, latest_published_revision.1);
+        Ok(Self {
+            conn,
+            graph,
+            storage_change_generation,
+            storage_change_signal,
+            storage_change_sender,
+            clock,
+            change_buffer,
+            change_hook_operations: Mutex::new(()),
+            _temporary_graph: temporary_graph,
+        })
     }
 
     /// Opens an in-memory DB Core database for deterministic tests.
@@ -158,24 +209,13 @@ impl DbCore {
         let conn = Arc::new(SqlConnections::in_memory()?);
         let graph_path = in_memory_graph_path();
         let temporary_graph = TemporaryGraphFiles(graph_path.clone());
-        let graph = open_graph_database(&graph_path)?;
-        let graph_store = GraphStore::new(graph);
-        graph_store.checkpoint()?;
-        let latest_published_revision = initialize_published_graph_watermark(&conn, &graph_store)?;
-        let db = Self {
+        Self::compose(
             conn,
-            graph: graph_store,
-            storage_change_generation: Arc::new(AtomicU64::new(0)),
-            storage_change_signal: Arc::new((Mutex::new(0), Condvar::new())),
-            storage_change_sender: Arc::new(
-                tokio::sync::broadcast::channel(STORAGE_CHANGE_BROADCAST_CAPACITY).0,
-            ),
+            graph_path,
             clock,
-            change_buffer: Arc::new(Mutex::new(ChangeBuffer::new(latest_published_revision))),
-            change_hook_operations: Mutex::new(()),
-            _temporary_graph: Some(temporary_graph),
-        };
-        Ok(db)
+            Arc::new(SystemStartupCheckpointEnvironment),
+            Some(temporary_graph),
+        )
     }
 
     #[cfg(all(test, debug_assertions))]
@@ -460,39 +500,16 @@ fn in_memory_graph_path() -> PathBuf {
     ))
 }
 
-fn initialize_published_graph_watermark(conn: &SqlConnections, graph: &GraphStore) -> Result<i64> {
-    let conn = conn.read_conn();
-    let version = latest_published_commit_version(&conn)?;
-    graph.remember_published_commit(version, published_commit_timestamp(&conn, version)?);
-    Ok(version)
-}
-
-trait StartupCheckpointEnvironment {
-    fn available_bytes(&self, directory: &Path) -> Result<u64>;
-
-    fn checkpoint(&self, graph: &GraphStore) -> Result<()> {
-        graph.checkpoint()
-    }
-}
-
-struct SystemStartupCheckpointEnvironment;
-
-impl StartupCheckpointEnvironment for SystemStartupCheckpointEnvironment {
-    fn available_bytes(&self, directory: &Path) -> Result<u64> {
-        available_disk_bytes(directory)
-    }
-}
-
 fn checkpoint_graph_on_startup(
     graph: &GraphStore,
     environment: &impl StartupCheckpointEnvironment,
 ) -> Result<()> {
-    if let Some(file) = graph.read(|database| database.file_manager().cloned())
+    if let Some(file) = graph.snapshot()?.file_manager()
         && !startup_checkpoint_fits_disk(file.path(), &file.sidecar_wal_path(), environment)?
     {
         return Ok(());
     }
-    finish_startup_checkpoint(graph, environment.checkpoint(graph))
+    finish_startup_checkpoint(graph, environment.checkpoint(|| graph.checkpoint()))
 }
 
 fn startup_checkpoint_fits_disk(
@@ -553,30 +570,42 @@ fn finish_startup_checkpoint(graph: &GraphStore, result: Result<()>) -> Result<(
 }
 
 fn verify_recovered_graph_readable(graph: &GraphStore) -> Result<()> {
-    graph
-        .read(|database| {
-            let snapshot = database.snapshot()?;
-            snapshot.node_count(snapshot.view())?;
-            snapshot.edge_count(snapshot.view())?;
-            Ok::<(), grafeo::Error>(())
-        })
+    let database = graph.snapshot()?;
+    let snapshot = database
+        .snapshot()
+        .map_err(|error| DbError::Grafeo(error.to_string()))?;
+    snapshot
+        .node_count(snapshot.view())
+        .and_then(|_| snapshot.edge_count(snapshot.view()))
+        .map(drop)
         .map_err(|error| DbError::Grafeo(error.to_string()))
 }
 
-fn open_graph_database(path: &Path) -> Result<GrafeoDB> {
+fn open_graph_database(
+    path: &Path,
+    environment: &impl StartupCheckpointEnvironment,
+) -> Result<IndexedGraph> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
     let _startup_lock = super::grafeo::compaction::lock_graph_startup(path)?;
+    let scanned = if path.try_exists()? {
+        // A failed scan only costs memory: the first lookup then builds from the open graph.
+        timed_startup_phase("lookup_index_scan", || ScannedEntries::read(path))
+            .inspect_err(|error| tracing::warn!(target: "db-core::startup", event = "lookup_index_scan_failed", %error))
+            .ok()
+    } else {
+        None
+    };
     let graph = timed_startup_phase("graph_open_and_replay", || {
         GrafeoDB::with_config(graph_config(path))
             .map_err(|error| crate::DbError::Grafeo(error.to_string()))
     })?;
     let graph = timed_startup_phase("graph_compaction", || {
-        super::grafeo::compaction::compact_graph_on_startup(graph, &graph_config(path))
+        super::grafeo::compaction::compact_graph_on_startup(graph, &graph_config(path), environment)
     })?;
     timed_startup_phase("semantic_indexes", || configure_semantic_indexes(&graph))?;
-    Ok(graph)
+    Ok(IndexedGraph::with_scanned(graph, scanned))
 }
 
 /// Every committed transaction is durable on return: the WAL fsyncs once per
@@ -587,7 +616,14 @@ fn graph_config(path: &Path) -> grafeo::Config {
     grafeo::Config::persistent(path)
         .with_wal_durability(grafeo::DurabilityMode::Sync)
         .without_max_property_size()
+        .with_memory_fraction(GRAPH_MEMORY_FRACTION)
 }
+
+/// Grafeo store memory budget as a share of system RAM. Grafeo 0.6.4 never
+/// unloads read data and refuses writes past the limit (`GRAFEO-S001`), so a
+/// low limit breaks writes instead of bounding memory; lazy open keeps RSS to
+/// what queries actually read.
+const GRAPH_MEMORY_FRACTION: f64 = 0.75;
 
 fn timed_startup_phase<T>(phase: &'static str, operation: impl FnOnce() -> Result<T>) -> Result<T> {
     let started = std::time::Instant::now();

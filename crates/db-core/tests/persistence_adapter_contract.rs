@@ -200,7 +200,10 @@ fn local_persistence_shares_fresh_composition_and_executes_both_contracts() {
     assert!(
         matches!(deleted, RelationalResult::PluginDataMutations(result) if result.rows_deleted == 1)
     );
-    assert!(graph_sibling_path(&relational_path).exists());
+    assert!(
+        !graph_sibling_path(&relational_path).exists(),
+        "relational operations never open or create the graph"
+    );
 
     let semantic_path = temp.path().join("semantic.sqlite");
     let semantic = LocalPersistence::open(&semantic_path).unwrap();

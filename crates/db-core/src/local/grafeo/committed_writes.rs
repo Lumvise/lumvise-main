@@ -3,13 +3,13 @@ use crate::local::grafeo::graph_rows::ChangeCollector;
 use crate::local::grafeo::graph_store::{
     ConditionalGraphWrite, GraphPostCommit, GraphTransaction, VersionedGraphPlan,
 };
+use crate::local::grafeo::indexed_graph::IndexedGraph;
 use crate::local::grafeo::semantic_storage::SemanticStorage;
 use crate::local::sql::commits::{
     begin_semantic_commit, fail_semantic_commit, publish_semantic_commit,
     published_commit_timestamp, resolve_rolled_back_commit,
 };
 use crate::{DbError, Result};
-use grafeo::GrafeoDB;
 use rusqlite::{Connection, Transaction};
 use std::cell::{Cell, RefCell};
 use std::sync::atomic::Ordering;
@@ -116,7 +116,7 @@ impl<'db> SemanticStorage<'db> {
     /// write retries preparation before opening SQL.
     pub(crate) fn commit_preplanned_graph_write<P, R>(
         &self,
-        prepare: impl Fn(&GrafeoDB) -> Result<P>,
+        prepare: impl Fn(&IndexedGraph) -> Result<P>,
         apply: impl Fn(&GraphTransaction<'_>, i64, &mut ChangeCollector, P) -> Result<R>,
     ) -> Result<R> {
         self.check_active()?;
@@ -129,7 +129,7 @@ impl<'db> SemanticStorage<'db> {
     pub(crate) fn commit_prepared_graph_write<P, R>(
         &self,
         initial: VersionedGraphPlan<P>,
-        prepare: impl Fn(&GrafeoDB) -> Result<P>,
+        prepare: impl Fn(&IndexedGraph) -> Result<P>,
         apply: impl Fn(&GraphTransaction<'_>, i64, &mut ChangeCollector, P) -> Result<R>,
     ) -> Result<R> {
         self.commit_prepared_graph_write_with_sql(initial, prepare, apply, |_, _| Ok(()))
@@ -139,7 +139,7 @@ impl<'db> SemanticStorage<'db> {
     pub(crate) fn commit_prepared_graph_write_with_sql<P, R>(
         &self,
         initial: VersionedGraphPlan<P>,
-        prepare: impl Fn(&GrafeoDB) -> Result<P>,
+        prepare: impl Fn(&IndexedGraph) -> Result<P>,
         apply: impl Fn(&GraphTransaction<'_>, i64, &mut ChangeCollector, P) -> Result<R>,
         sql_finish: impl Fn(&Transaction<'_>, &R) -> Result<()>,
     ) -> Result<R> {
@@ -157,7 +157,7 @@ impl<'db> SemanticStorage<'db> {
     pub(crate) fn commit_prepared_graph_write_with_sql_start<P, R>(
         &self,
         initial: VersionedGraphPlan<P>,
-        prepare: impl Fn(&GrafeoDB) -> Result<P>,
+        prepare: impl Fn(&IndexedGraph) -> Result<P>,
         reserve: impl Fn(&Connection, &P) -> Result<i64>,
         stage: impl Fn(&Transaction<'_>, &P) -> Result<()>,
         apply: impl Fn(&GraphTransaction<'_>, i64, &mut ChangeCollector, P) -> Result<R>,
@@ -421,8 +421,9 @@ mod tests {
             let db = DbCore::in_memory().unwrap();
             let storage = db.storage_manager().semantic_storage();
             let preparations = AtomicUsize::new(0);
-            let prepare =
-                |_database: &grafeo::GrafeoDB| Ok(preparations.fetch_add(1, Ordering::SeqCst));
+            let prepare = |_database: &crate::local::grafeo::indexed_graph::IndexedGraph| {
+                Ok(preparations.fetch_add(1, Ordering::SeqCst))
+            };
             let initial = storage.graph.plan(prepare).unwrap();
             if invalidate {
                 storage
@@ -627,7 +628,7 @@ mod tests {
             )
             .unwrap_err();
         assert!(failure.to_string().contains("cancelled invocation"));
-        assert!(storage.graph.read(|graph| {
+        assert!(storage.graph.read_open(|graph| {
             let snapshot = graph.snapshot().unwrap();
             snapshot
                 .nodes_by_label("CancelledWrite", snapshot.view())
@@ -653,7 +654,7 @@ mod tests {
 
     fn assert_cancelled_projection_absent(db: &DbCore) {
         let reader = db.storage_manager().semantic_storage();
-        reader.graph.read(|graph| {
+        reader.graph.read_open(|graph| {
             let rows = super::super::graph_rows::complete_project_rows(graph, "/repo").unwrap();
             assert!(rows.elements.is_empty());
             assert!(

@@ -1,13 +1,14 @@
 //! Exact, selected and historical reads use indexed revision facts rather than loading every retained body.
 use super::semantic_storage::SemanticStorage;
 use crate::local::grafeo::graph_reads::GrafeoResult;
+use crate::local::grafeo::indexed_graph::IndexedGraph;
 use crate::local::sql::commits::{latest_published_commit_version, published_commit_timestamp};
 use crate::local::sql::validation::require_non_empty;
 use crate::*;
 use std::collections::HashSet;
 
 pub(super) fn exact_element_body(
-    graph: &grafeo::GrafeoDB,
+    graph: &IndexedGraph,
     id: &str,
 ) -> Result<Option<SemanticElement>> {
     let Some((_, stored)) =
@@ -22,7 +23,7 @@ pub(super) fn exact_element_body(
 }
 
 pub(super) fn exact_project_elements(
-    graph: &grafeo::GrafeoDB,
+    graph: &IndexedGraph,
     root: &str,
     ids: &HashSet<String>,
 ) -> Result<Vec<SemanticElement>> {

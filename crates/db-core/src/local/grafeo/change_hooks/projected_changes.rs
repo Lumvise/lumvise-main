@@ -2,8 +2,9 @@
 
 use crate::Result;
 use crate::local::grafeo::committed_columns::CommittedPropertyRows;
-use crate::local::grafeo::graph_reads::{CommittedGraph, GrafeoResult};
-use grafeo::{GrafeoDB, Value};
+use crate::local::grafeo::graph_reads::{CommittedGraph, GrafeoResult, read_in_chunks};
+use crate::local::grafeo::indexed_graph::IndexedGraph;
+use grafeo::Value;
 use grafeo_core::graph::lpg::Node;
 use std::collections::HashSet;
 
@@ -18,17 +19,18 @@ const CHANGE_PROPERTIES: &[&str] = &[
     "active",
 ];
 
-pub(super) fn project_change_nodes(graph: &GrafeoDB, project_root: &str) -> Result<Vec<Node>> {
+pub(super) fn project_change_nodes(graph: &IndexedGraph, project_root: &str) -> Result<Vec<Node>> {
     let ids = project_element_node_ids(graph, project_root)?;
     let snapshot = graph.committed_snapshot()?;
     let keys = CHANGE_PROPERTIES
         .iter()
         .map(|key| (*key).into())
         .collect::<Vec<_>>();
-    let rows = snapshot
-        .node_properties_selective_batch(&ids, &keys, snapshot.view())
-        .db()?
-        .committed_nodes(&snapshot, &ids)?;
+    let rows = read_in_chunks(&ids, |chunk| {
+        snapshot.node_properties_selective_batch(chunk, &keys, snapshot.view())
+    })
+    .db()?
+    .committed_nodes(&snapshot, &ids)?;
     Ok(ids
         .into_iter()
         .zip(rows)
@@ -41,7 +43,10 @@ pub(super) fn project_change_nodes(graph: &GrafeoDB, project_root: &str) -> Resu
         .collect())
 }
 
-fn project_element_node_ids(graph: &GrafeoDB, project_root: &str) -> Result<Vec<grafeo::NodeId>> {
+fn project_element_node_ids(
+    graph: &IndexedGraph,
+    project_root: &str,
+) -> Result<Vec<grafeo::NodeId>> {
     let snapshot = graph.committed_snapshot()?;
     let semantic_ids = snapshot
         .nodes_by_label("SemanticElement", snapshot.view())
@@ -62,7 +67,7 @@ mod tests {
 
     #[test]
     fn change_projection_excludes_other_projects_vectors_and_bulk_properties() {
-        let graph = GrafeoDB::new_in_memory();
+        let graph = IndexedGraph::from(grafeo::GrafeoDB::new_in_memory());
         let element = graph.create_node(&["SemanticElement"]).unwrap();
         graph
             .set_node_property(element, "project_root", "/one".into())

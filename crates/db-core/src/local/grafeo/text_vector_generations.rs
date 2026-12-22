@@ -5,12 +5,13 @@ use super::graph_rows::{
 };
 use super::graph_store::GraphTransaction;
 use super::semantic_storage::SemanticStorage;
+use crate::local::grafeo::indexed_graph::IndexedGraph;
 use crate::{
     ArtifactTextVector, DbError, ElementTextVectorGenerationKey as Key,
     ElementTextVectorGenerationSpec as Spec, ElementTextVectorGenerationState as State,
     ElementTextVectorGenerationStatus as Status, Result, StoredSemanticElementTextVector,
 };
-use grafeo::{GrafeoDB, NodeId, Value};
+use grafeo::{NodeId, Value};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -123,7 +124,7 @@ impl SemanticStorage<'_> {
     }
 
     pub(crate) fn commit_text_vector_generation(&self, key: &Key) -> Result<Status> {
-        let prepare = |graph: &GrafeoDB| prepare_commit(graph, key);
+        let prepare = |graph: &IndexedGraph| prepare_commit(graph, key);
         let initial = self.graph.plan(&prepare)?;
         if !initial.value().0.terminal_transition {
             return Ok(initial.value().0.receipt.status());
@@ -150,7 +151,7 @@ impl SemanticStorage<'_> {
 
     fn publish_generation_receipt(
         &self,
-        prepare: impl Fn(&GrafeoDB) -> Result<ReceiptWrite>,
+        prepare: impl Fn(&IndexedGraph) -> Result<ReceiptWrite>,
     ) -> Result<Status> {
         let initial = self.graph.plan(&prepare)?;
         if initial.value().receipt.state != State::Open && !initial.value().terminal_transition {
@@ -163,7 +164,7 @@ impl SemanticStorage<'_> {
 
     pub(crate) fn expire_text_vector_generations(&self) -> Result<()> {
         let now = self.clock.now().timestamp_millis();
-        let inspect = |graph: &GrafeoDB| expired_receipts(graph, now);
+        let inspect = |graph: &IndexedGraph| expired_receipts(graph, now);
         let initial = self.graph.plan(&inspect)?;
         if initial.value().is_empty() {
             return Ok(());
@@ -225,7 +226,7 @@ fn identity(key: &Key) -> Result<String> {
     Ok(serde_json::to_string(key)?)
 }
 
-fn matching_element(graph: &GrafeoDB, spec: &Spec) -> Result<bool> {
+fn matching_element(graph: &IndexedGraph, spec: &Spec) -> Result<bool> {
     Ok(
         semantic_element_by_id_selective(graph, &spec.key.semantic_element_id)?.is_some_and(
             |element| {
@@ -238,7 +239,7 @@ fn matching_element(graph: &GrafeoDB, spec: &Spec) -> Result<bool> {
     )
 }
 
-fn read_receipt(graph: &GrafeoDB, key: &Key) -> Result<Option<(NodeId, GenerationReceipt)>> {
+fn read_receipt(graph: &IndexedGraph, key: &Key) -> Result<Option<(NodeId, GenerationReceipt)>> {
     let nodes =
         nodes_by_label_and_property(graph, RECEIPT, "generation_identity", &identity(key)?)?;
     if nodes.len() > 1 {
@@ -262,13 +263,13 @@ fn decode_receipt(node: &grafeo::store::Node, key: &Key) -> Result<(NodeId, Gene
     Ok((node.id, receipt))
 }
 
-fn existing_receipt(graph: &GrafeoDB, key: &Key) -> Result<ReceiptWrite> {
+fn existing_receipt(graph: &IndexedGraph, key: &Key) -> Result<ReceiptWrite> {
     let (node, receipt) = read_receipt(graph, key)?
         .ok_or_else(|| DbError::invalid_value(&key.generation_id, "existing generation key"))?;
     Ok(ReceiptWrite::new(Some(node), receipt, false))
 }
 
-fn prepare_abort(graph: &GrafeoDB, key: &Key) -> Result<ReceiptWrite> {
+fn prepare_abort(graph: &IndexedGraph, key: &Key) -> Result<ReceiptWrite> {
     if let Some((node, receipt)) = read_receipt(graph, key)? {
         return Ok(ReceiptWrite::new(Some(node), receipt, false));
     }
@@ -284,7 +285,7 @@ fn prepare_abort(graph: &GrafeoDB, key: &Key) -> Result<ReceiptWrite> {
     Ok(ReceiptWrite::new(None, receipt, true))
 }
 
-fn prepare_begin(graph: &GrafeoDB, spec: &Spec, now: i64) -> Result<ReceiptWrite> {
+fn prepare_begin(graph: &IndexedGraph, spec: &Spec, now: i64) -> Result<ReceiptWrite> {
     if let Some((node, receipt)) = read_receipt(graph, &spec.key)? {
         return replay_begin(node, receipt, spec);
     }
@@ -313,7 +314,7 @@ fn replay_begin(node: NodeId, receipt: GenerationReceipt, spec: &Spec) -> Result
     Ok(ReceiptWrite::new(Some(node), receipt, false))
 }
 
-fn open_receipt(graph: &GrafeoDB, spec: &Spec, now: i64) -> Result<GenerationReceipt> {
+fn open_receipt(graph: &IndexedGraph, spec: &Spec, now: i64) -> Result<GenerationReceipt> {
     Ok(GenerationReceipt {
         key: spec.key.clone(),
         spec: Some(spec.clone()),
@@ -324,7 +325,7 @@ fn open_receipt(graph: &GrafeoDB, spec: &Spec, now: i64) -> Result<GenerationRec
     })
 }
 
-fn ensure_no_open_attempt(graph: &GrafeoDB, spec: &Spec) -> Result<()> {
+fn ensure_no_open_attempt(graph: &IndexedGraph, spec: &Spec) -> Result<()> {
     let element_id = &spec.key.semantic_element_id;
     let nodes = nodes_by_label_and_property(graph, RECEIPT, "semantic_element_id", element_id)?;
     for node in nodes {
@@ -343,7 +344,7 @@ fn ensure_no_open_attempt(graph: &GrafeoDB, spec: &Spec) -> Result<()> {
 }
 
 fn prepare_stage(
-    graph: &GrafeoDB,
+    graph: &IndexedGraph,
     key: &Key,
     chunk: u32,
     vector: &[f32],
@@ -416,7 +417,7 @@ fn vector_digest(vector: &[f32]) -> String {
     format!("{:x}", digest.finalize())
 }
 
-fn published_digest(graph: &GrafeoDB, key: &Key) -> Result<String> {
+fn published_digest(graph: &IndexedGraph, key: &Key) -> Result<String> {
     let nodes = nodes_by_label_and_property(
         graph,
         "SemanticElementTextVector",
@@ -445,11 +446,11 @@ fn published_node_digest_record(
     (node.id.to_string(), properties)
 }
 
-fn staged_nodes(graph: &GrafeoDB, key: &Key) -> Result<Vec<grafeo::store::Node>> {
+fn staged_nodes(graph: &IndexedGraph, key: &Key) -> Result<Vec<grafeo::store::Node>> {
     nodes_by_label_and_property(graph, STAGED, "generation_identity", &identity(key)?)
 }
 
-fn staged_node_ids(graph: &GrafeoDB, key: &Key) -> Result<Vec<NodeId>> {
+fn staged_node_ids(graph: &IndexedGraph, key: &Key) -> Result<Vec<NodeId>> {
     Ok(staged_nodes(graph, key)?
         .into_iter()
         .map(|node| node.id)
@@ -461,7 +462,7 @@ type CommitPlan = (
     Option<super::graph_rows::TextVectorChunksPlan>,
 );
 
-fn prepare_commit(graph: &GrafeoDB, key: &Key) -> Result<CommitPlan> {
+fn prepare_commit(graph: &IndexedGraph, key: &Key) -> Result<CommitPlan> {
     let mut plan = existing_receipt(graph, key)?;
     if plan.receipt.state != State::Open {
         return Ok((plan, None));
@@ -490,7 +491,7 @@ fn require_complete_prefix(receipt: &GenerationReceipt) -> Result<()> {
 }
 
 fn prepare_replacement(
-    graph: &GrafeoDB,
+    graph: &IndexedGraph,
     receipt: &GenerationReceipt,
     nodes: &[grafeo::store::Node],
 ) -> Result<Option<super::graph_rows::TextVectorChunksPlan>> {
@@ -647,7 +648,7 @@ fn receipt_properties(
     ])
 }
 
-fn expired_receipts(graph: &GrafeoDB, now: i64) -> Result<Vec<ReceiptWrite>> {
+fn expired_receipts(graph: &IndexedGraph, now: i64) -> Result<Vec<ReceiptWrite>> {
     let mut expired = Vec::new();
     for node in nodes_by_label_and_property(graph, RECEIPT, "generation_state", "open")? {
         if let Some(plan) = expired_receipt(graph, &node, now)? {
@@ -658,7 +659,7 @@ fn expired_receipts(graph: &GrafeoDB, now: i64) -> Result<Vec<ReceiptWrite>> {
 }
 
 fn expired_receipt(
-    graph: &GrafeoDB,
+    graph: &IndexedGraph,
     node: &grafeo::store::Node,
     now: i64,
 ) -> Result<Option<ReceiptWrite>> {

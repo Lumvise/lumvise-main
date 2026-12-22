@@ -1,6 +1,7 @@
 use super::*;
 use crate::local::grafeo::committed_columns::CommittedPropertyRows;
-use crate::local::grafeo::graph_reads::{CommittedGraph, GrafeoResult};
+use crate::local::grafeo::graph_reads::{CommittedGraph, GrafeoResult, read_in_chunks};
+use crate::local::grafeo::indexed_graph::IndexedGraph;
 struct NodePropertyColumns {
     rows: Vec<HashMap<String, GrafeoValue>>,
 }
@@ -43,17 +44,18 @@ impl NodePropertyColumns {
 
     fn selected(snapshot: &Snapshot, ids: &[NodeId], keys: &[&str]) -> Result<Self> {
         let keys = keys.iter().map(|key| (*key).into()).collect::<Vec<_>>();
-        let rows = snapshot
-            .node_properties_selective_batch(ids, &keys, snapshot.view())
-            .db()?
-            .committed_nodes(snapshot, ids)?
-            .into_iter()
-            .map(|row| {
-                row.into_iter()
-                    .map(|(key, value)| (key.to_string(), value))
-                    .collect()
-            })
-            .collect();
+        let rows = read_in_chunks(ids, |chunk| {
+            snapshot.node_properties_selective_batch(chunk, &keys, snapshot.view())
+        })
+        .db()?
+        .committed_nodes(snapshot, ids)?
+        .into_iter()
+        .map(|row| {
+            row.into_iter()
+                .map(|(key, value)| (key.to_string(), value))
+                .collect()
+        })
+        .collect();
         Ok(Self { rows })
     }
 
@@ -65,7 +67,10 @@ impl NodePropertyColumns {
         self.rows.get(row)?.get(key)
     }
 }
-pub(super) fn read_batched_rows(graph: &GrafeoDB, project_root: &str) -> Result<BatchedGraphRows> {
+pub(super) fn read_batched_rows(
+    graph: &IndexedGraph,
+    project_root: &str,
+) -> Result<BatchedGraphRows> {
     let snapshot = graph.committed_snapshot()?;
     let view = snapshot.view();
     let semantic_label_ids = snapshot.nodes_by_label("SemanticElement", view).db()?;
@@ -75,10 +80,11 @@ pub(super) fn read_batched_rows(graph: &GrafeoDB, project_root: &str) -> Result<
         .iter()
         .copied()
         .zip(
-            snapshot
-                .node_property_batch(&semantic_label_ids, &semantic_id_key, view)
-                .db()?
-                .committed_nodes(&snapshot, &semantic_label_ids)?,
+            read_in_chunks(&semantic_label_ids, |chunk| {
+                snapshot.node_property_batch(chunk, &semantic_id_key, view)
+            })
+            .db()?
+            .committed_nodes(&snapshot, &semantic_label_ids)?,
         )
         .filter_map(|(node_id, value)| {
             value
@@ -140,10 +146,11 @@ pub(super) fn read_batched_rows(graph: &GrafeoDB, project_root: &str) -> Result<
         .iter()
         .map(|key| (*key).into())
         .collect::<Vec<_>>();
-    let edge_properties = snapshot
-        .edge_properties_selective_batch(&edge_ids, &edge_keys, view)
-        .db()?
-        .committed_edges(&snapshot, &edge_ids)?;
+    let edge_properties = read_in_chunks(&edge_ids, |chunk| {
+        snapshot.edge_properties_selective_batch(chunk, &edge_keys, view)
+    })
+    .db()?
+    .committed_edges(&snapshot, &edge_ids)?;
     let mut relationships = Vec::new();
     let mut artifact_nodes = HashMap::<NodeId, String>::new();
     for ((source_node, target_node, _), properties) in adjacency.into_iter().zip(edge_properties) {

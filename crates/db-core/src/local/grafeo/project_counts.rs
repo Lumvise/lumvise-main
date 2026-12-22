@@ -1,9 +1,10 @@
 //! Owns project aggregation inside Grafeo; no runtime element tree is materialized.
 use super::semantic_storage::SemanticStorage;
 use crate::local::grafeo::committed_columns::CommittedPropertyRows;
-use crate::local::grafeo::graph_reads::{CommittedGraph, GrafeoResult};
+use crate::local::grafeo::graph_reads::{CommittedGraph, GrafeoResult, read_in_chunks};
+use crate::local::grafeo::indexed_graph::IndexedGraph;
 use crate::{DbError, Result, SemanticResult};
-use grafeo::{GrafeoDB, Value};
+use grafeo::Value;
 use std::collections::BTreeMap;
 
 impl SemanticStorage<'_> {
@@ -24,7 +25,10 @@ impl SemanticStorage<'_> {
     }
 }
 
-fn count_project_kinds(graph: &GrafeoDB, project_root: &str) -> Result<BTreeMap<String, usize>> {
+fn count_project_kinds(
+    graph: &IndexedGraph,
+    project_root: &str,
+) -> Result<BTreeMap<String, usize>> {
     // Grafeo 0.5.42's GQL equality planner hydrates whole nodes for visibility checks.
     // The publication lease permits its indexed, selective column API without that cost.
     let ids = super::graph_rows::node_ids_by_label_and_property(
@@ -34,14 +38,15 @@ fn count_project_kinds(graph: &GrafeoDB, project_root: &str) -> Result<BTreeMap<
         project_root,
     )?;
     let snapshot = graph.committed_snapshot()?;
-    let properties = snapshot
-        .node_properties_selective_batch(
-            &ids,
+    let properties = read_in_chunks(&ids, |chunk| {
+        snapshot.node_properties_selective_batch(
+            chunk,
             &["element_kind".into(), "revision_selected".into()],
             snapshot.view(),
         )
-        .db()?
-        .committed_nodes(&snapshot, &ids)?;
+    })
+    .db()?
+    .committed_nodes(&snapshot, &ids)?;
     let kinds = properties
         .iter()
         .filter(|row| row.get("revision_selected") != Some(&Value::from(false)))

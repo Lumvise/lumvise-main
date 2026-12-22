@@ -1,14 +1,14 @@
 use super::*;
 use crate::SemanticElement;
 use serde_json::json;
-use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::process::Command;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 const RECOVERY_CHILD_DATABASE: &str = "LUMVISE_RECOVERY_CHECKPOINT_CHILD_DATABASE";
 const DEFERRED_CHILD_DATABASE: &str = "LUMVISE_DEFERRED_CHECKPOINT_CHILD_DATABASE";
 
-struct FixedStartupDisk(u64, Cell<usize>);
+struct FixedStartupDisk(u64, AtomicUsize);
 
 impl StartupCheckpointEnvironment for FixedStartupDisk {
     fn available_bytes(&self, directory: &Path) -> Result<u64> {
@@ -16,9 +16,9 @@ impl StartupCheckpointEnvironment for FixedStartupDisk {
         Ok(self.0)
     }
 
-    fn checkpoint(&self, graph: &GraphStore) -> Result<()> {
-        self.1.set(self.1.get() + 1);
-        graph.checkpoint()
+    fn checkpoint(&self, checkpoint: impl FnOnce() -> Result<()>) -> Result<()> {
+        self.1.fetch_add(1, Ordering::SeqCst);
+        checkpoint()
     }
 }
 
@@ -32,8 +32,8 @@ impl StartupCheckpointEnvironment for FailedStartupCheckpoint {
         Ok(u64::MAX)
     }
 
-    fn checkpoint(&self, graph: &GraphStore) -> Result<()> {
-        let error = grafeo_common::testing::crash::with_failure_at(1, || graph.checkpoint())
+    fn checkpoint(&self, checkpoint: impl FnOnce() -> Result<()>) -> Result<()> {
+        let error = grafeo_common::testing::crash::with_failure_at(1, checkpoint)
             .expect_err("fixture must reach a real Grafeo checkpoint failure");
         assert!(matches!(&error, DbError::Io(_)), "{error}");
         if matches!(self, Self::Io) {
@@ -140,7 +140,7 @@ fn assert_recovered_element(db: &DbCore) {
 
 fn assert_startup_deferral_survives_exit(
     test_name: &str,
-    environment: &impl StartupCheckpointEnvironment,
+    environment: Arc<impl StartupCheckpointEnvironment + Send + Sync + 'static>,
 ) {
     if let Ok(database_path) = std::env::var(DEFERRED_CHILD_DATABASE) {
         let recovered =
@@ -157,7 +157,7 @@ fn assert_startup_deferral_survives_exit(
     let recovered = DbCore::open_composed(
         &fixture.database_path,
         Arc::new(SystemClock),
-        &FixedStartupDisk(u64::MAX, Cell::new(0)),
+        Arc::new(FixedStartupDisk(u64::MAX, AtomicUsize::new(0))),
     )
     .unwrap();
     assert_recovered_element(&recovered);
@@ -168,7 +168,7 @@ fn assert_startup_deferral_survives_exit(
 fn startup_low_disk_keeps_recovered_wal_for_a_later_checkpoint() {
     assert_startup_deferral_survives_exit(
         "local::runtime::tests::startup_low_disk_keeps_recovered_wal_for_a_later_checkpoint",
-        &FixedStartupDisk(64 * 1024 * 1024, Cell::new(0)),
+        Arc::new(FixedStartupDisk(64 * 1024 * 1024, AtomicUsize::new(0))),
     );
 }
 
@@ -176,31 +176,86 @@ fn startup_low_disk_keeps_recovered_wal_for_a_later_checkpoint() {
 fn startup_storage_full_after_probe_keeps_recovered_wal_for_a_later_checkpoint() {
     assert_startup_deferral_survives_exit(
         "local::runtime::tests::startup_storage_full_after_probe_keeps_recovered_wal_for_a_later_checkpoint",
-        &FailedStartupCheckpoint::StorageFull,
+        Arc::new(FailedStartupCheckpoint::StorageFull),
     );
 }
 
 #[test]
-fn startup_non_storage_full_checkpoint_failure_is_fatal() {
+fn startup_non_storage_full_checkpoint_failure_surfaces_on_first_graph_access_and_retries() {
     let fixture = RecoveryCheckpointFixture::new();
-    let error = DbCore::open_composed(
+    let db = DbCore::open_composed(
         &fixture.database_path,
         Arc::new(SystemClock),
-        &FailedStartupCheckpoint::Io,
+        Arc::new(FailedStartupCheckpoint::Io),
     )
-    .err()
-    .expect("startup must fail");
-    assert!(
-        error.to_string().contains("injected failure at:"),
-        "{error}"
+    .expect("graph startup is deferred past open");
+    for _ in 0..2 {
+        let error = db.graph.checkpoint().expect_err("startup step must fail");
+        assert!(
+            error.to_string().contains("injected failure at:"),
+            "{error}"
+        );
+    }
+    assert_eq!(
+        db.graph.graph_opens(),
+        1,
+        "an opened graph is kept across retries"
     );
+}
+
+#[test]
+fn open_and_relational_operations_never_touch_the_graph_file() {
+    let fixture = RecoveryCheckpointFixture::new();
+    let graph_path = graph_path_for_database(&fixture.database_path);
+    let wal_before = recovery_wal_contents(&fixture.database_path);
+    // A directory cannot be opened as a graph, so any graph access fails loudly.
+    let backup = graph_path.with_extension("moved");
+    std::fs::rename(&graph_path, &backup).unwrap();
+    std::fs::create_dir(&graph_path).unwrap();
+    let db = DbCore::open(&fixture.database_path).expect("open must not load the graph");
+    db.persistent_settings()
+        .set_json("app", "theme", &json!("dark"))
+        .unwrap();
+    db.latest_published_commit_version().unwrap();
+    assert!(db.semantic_recovery_status().unwrap().is_none());
+    assert_eq!(db.graph.graph_opens(), 0);
+    assert!(
+        db.graph.checkpoint().is_err(),
+        "first graph access opens it"
+    );
+    assert_eq!(db.graph.graph_opens(), 1);
+    drop(db);
+    std::fs::remove_dir_all(&graph_path).unwrap();
+    std::fs::rename(&backup, &graph_path).unwrap();
+    assert_eq!(recovery_wal_contents(&fixture.database_path), wal_before);
+}
+
+#[test]
+fn concurrent_first_graph_access_opens_the_graph_once() {
+    let fixture = RecoveryCheckpointFixture::new();
+    let db = Arc::new(DbCore::open(&fixture.database_path).unwrap());
+    assert_eq!(db.graph.graph_opens(), 0);
+    let barrier = Arc::new(std::sync::Barrier::new(8));
+    let threads: Vec<_> = (0..8)
+        .map(|_| {
+            let (db, barrier) = (Arc::clone(&db), Arc::clone(&barrier));
+            std::thread::spawn(move || {
+                barrier.wait();
+                assert_recovered_element(&db);
+            })
+        })
+        .collect();
+    for thread in threads {
+        thread.join().unwrap();
+    }
+    assert_eq!(db.graph.graph_opens(), 1);
 }
 
 #[test]
 #[allow(deprecated)] // Raw store removal is intentional corruption for this regression.
 fn storage_full_deferral_requires_a_readable_graph() {
     let graph = GraphStore::new(GrafeoDB::new_in_memory());
-    graph.read(|database| {
+    graph.read_open(|database| {
         database.create_graph("unreadable").unwrap();
         database.set_current_graph(Some("unreadable")).unwrap();
         // Remove the selected store without resetting its context to simulate a bad read.
@@ -225,7 +280,7 @@ fn wal_measurement_counts_segments_and_treats_absence_as_zero() {
     let graph = directory.path().join("graph.grafeo");
     std::fs::write(&graph, []).unwrap();
     let wal = directory.path().join("graph.grafeo.wal");
-    let disk = FixedStartupDisk(256 * 1024 * 1024, Cell::new(0));
+    let disk = FixedStartupDisk(256 * 1024 * 1024, AtomicUsize::new(0));
     assert_eq!(startup_wal_bytes(&wal).unwrap(), 0);
     assert!(startup_checkpoint_fits_disk(&graph, &wal, &disk).unwrap());
     std::fs::write(&wal, []).unwrap();
@@ -244,16 +299,18 @@ fn wal_measurement_counts_segments_and_treats_absence_as_zero() {
 fn startup_checkpoint_admits_exact_threshold_and_two_gib_free() {
     let fixture = RecoveryCheckpointFixture::new();
     let graph_path = graph_path_for_database(&fixture.database_path);
-    let graph = GraphStore::new(open_graph_database(&graph_path).unwrap());
+    let graph = GraphStore::new(
+        open_graph_database(&graph_path, &SystemStartupCheckpointEnvironment).unwrap(),
+    );
     let graph_bytes = std::fs::metadata(&graph_path).unwrap().len();
     for (available, expected_checkpoints) in [
         (graph_bytes + 256 * 1024 * 1024 - 1, 0),
         (graph_bytes + 256 * 1024 * 1024, 1),
         (2 * 1024 * 1024 * 1024, 1),
     ] {
-        let disk = FixedStartupDisk(available, Cell::new(0));
+        let disk = FixedStartupDisk(available, AtomicUsize::new(0));
         checkpoint_graph_on_startup(&graph, &disk).unwrap();
-        assert_eq!(disk.1.get(), expected_checkpoints);
+        assert_eq!(disk.1.load(Ordering::SeqCst), expected_checkpoints);
     }
     fixture.assert_main_only_count(1);
 }
@@ -262,16 +319,20 @@ fn startup_checkpoint_admits_exact_threshold_and_two_gib_free() {
 fn startup_checkpoint_skips_space_that_only_covers_wal() {
     let fixture = RecoveryCheckpointFixture::new();
     let graph_path = graph_path_for_database(&fixture.database_path);
-    let graph = GraphStore::new(open_graph_database(&graph_path).unwrap());
     let wal_bytes: u64 = recovery_wal_contents(&fixture.database_path)
         .values()
         .map(|bytes| bytes.len() as u64)
         .sum();
     let available = wal_bytes + 64 * 1024 * 1024;
-    assert!(available < std::fs::metadata(graph_path).unwrap().len() + 256 * 1024 * 1024);
-    let disk = FixedStartupDisk(available, Cell::new(0));
+    assert!(available < std::fs::metadata(&graph_path).unwrap().len() + 256 * 1024 * 1024);
+    let disk = FixedStartupDisk(available, AtomicUsize::new(0));
+    let graph = GraphStore::new(open_graph_database(&graph_path, &disk).unwrap());
     checkpoint_graph_on_startup(&graph, &disk).unwrap();
-    assert_eq!(disk.1.get(), 0, "WAL-only space must defer");
+    assert_eq!(
+        disk.1.load(Ordering::SeqCst),
+        0,
+        "WAL-only space must defer"
+    );
     fixture.assert_wal_retained();
     fixture.assert_main_only_count(0);
 }
@@ -282,15 +343,15 @@ fn unavailable_disk_probe_and_in_memory_checkpoint_keep_normal_behavior() {
     let recovered = DbCore::open_composed(
         &fixture.database_path,
         Arc::new(SystemClock),
-        &UnavailableStartupDisk,
+        Arc::new(UnavailableStartupDisk),
     )
     .unwrap();
     assert_recovered_element(&recovered);
     fixture.assert_main_only_count(1);
     let memory = GraphStore::new(GrafeoDB::new_in_memory());
-    let disk = FixedStartupDisk(0, Cell::new(0));
+    let disk = FixedStartupDisk(0, AtomicUsize::new(0));
     checkpoint_graph_on_startup(&memory, &disk).unwrap();
-    assert_eq!(disk.1.get(), 1);
+    assert_eq!(disk.1.load(Ordering::SeqCst), 1);
     assert!(DbCore::in_memory().is_ok());
 }
 
@@ -306,6 +367,7 @@ fn dropping_an_in_memory_database_removes_its_temporary_graph_files() {
             .filter(|entry| entry.file_name().to_string_lossy().starts_with(&name))
             .count()
     };
+    db.maintenance().unwrap(); // first graph access creates the graph file
     assert!(siblings() > 0, "the graph lives on disk while open");
     drop(db);
     assert_eq!(siblings(), 0, "graph file, WAL and locks are removed");

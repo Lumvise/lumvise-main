@@ -1,5 +1,6 @@
 //! Replaces native working-artifact properties and dependency edges from an accepted policy plan.
 use super::*;
+use crate::local::grafeo::indexed_graph::IndexedGraph;
 
 pub(super) struct WorkingArtifactProjection {
     record: SemanticRecordRef,
@@ -10,7 +11,7 @@ pub(super) struct WorkingArtifactProjection {
 }
 
 pub(super) fn prepare(
-    database: &GrafeoDB,
+    database: &IndexedGraph,
     state: &SemanticRevisionState,
     changes: &RevisionProjectionChanges<'_>,
 ) -> Result<Vec<WorkingArtifactProjection>> {
@@ -37,7 +38,7 @@ pub(super) fn prepare(
 }
 
 fn prepare_artifact(
-    database: &GrafeoDB,
+    database: &IndexedGraph,
     root: &str,
     artifact: &SemanticArtifact,
 ) -> Result<WorkingArtifactProjection> {

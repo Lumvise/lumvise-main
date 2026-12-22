@@ -4,7 +4,7 @@
 use super::GraphState;
 use crate::Result;
 use crate::local::grafeo::committed_columns::CommittedPropertyRows;
-use crate::local::grafeo::graph_reads::{CommittedGraph, GrafeoResult};
+use crate::local::grafeo::graph_reads::{CommittedGraph, GrafeoResult, read_in_chunks};
 use grafeo::Value as GrafeoValue;
 use std::collections::BTreeSet;
 use std::sync::atomic::Ordering;
@@ -13,6 +13,7 @@ impl GraphState {
     /// Reuses active roots until the graph changes, including rolled-back writes.
     /// For example, repeated ProjectRoots operations scan only on the first read.
     pub(crate) fn project_roots(&self) -> Result<Vec<String>> {
+        self.snapshot()?;
         // Keep revision and snapshot aligned without changing roots' visibility after SQL failure.
         let _reader = self.graph_gate.read().unwrap_or_else(|p| p.into_inner());
         let revision = self.revision.load(Ordering::Acquire);
@@ -31,21 +32,23 @@ impl GraphState {
     }
 
     fn scan_project_roots(&self) -> Result<Vec<String>> {
-        let snapshot = self.database.committed_snapshot()?;
+        let snapshot = self.opened().committed_snapshot()?;
         let view = snapshot.view();
         let element_ids = snapshot.nodes_by_label("SemanticElement", view).db()?;
         #[cfg(test)]
         self.work
             .project_root_nodes_scanned
             .fetch_add(element_ids.len(), Ordering::Relaxed);
-        let project_roots = snapshot
-            .node_property_batch(&element_ids, &"project_root".into(), view)
-            .db()?
-            .committed_nodes(&snapshot, &element_ids)?;
-        let active = snapshot
-            .node_property_batch(&element_ids, &"active".into(), view)
-            .db()?
-            .committed_nodes(&snapshot, &element_ids)?;
+        let project_roots = read_in_chunks(&element_ids, |chunk| {
+            snapshot.node_property_batch(chunk, &"project_root".into(), view)
+        })
+        .db()?
+        .committed_nodes(&snapshot, &element_ids)?;
+        let active = read_in_chunks(&element_ids, |chunk| {
+            snapshot.node_property_batch(chunk, &"active".into(), view)
+        })
+        .db()?
+        .committed_nodes(&snapshot, &element_ids)?;
         Ok(collect_active_project_roots(project_roots, active))
     }
 }

@@ -2,10 +2,10 @@
 use super::graph_rows::RevisionProjection;
 use super::revision_rows::{LoadedRevisionState, PreparedRevisionRows, load_revision_state};
 use super::semantic_storage::SemanticStorage;
+use crate::local::grafeo::indexed_graph::IndexedGraph;
 use crate::local::sql::commits::{begin_semantic_commit, latest_published_commit_version};
 use crate::local::sql::validation::require_non_empty;
 use crate::*;
-use grafeo::GrafeoDB;
 
 mod citations;
 mod contents;
@@ -35,7 +35,7 @@ impl<'db> SemanticStorage<'db> {
         if let Some(replay) = self.replay_revision_publication(request, &timestamp)? {
             return Ok(replay);
         }
-        let prepare = |graph: &GrafeoDB| {
+        let prepare = |graph: &IndexedGraph| {
             let commit_version = latest_published_commit_version(&self.conn.read_conn())?;
             let scoped = super::revision_basis::load_publication_basis(
                 graph,
@@ -88,7 +88,7 @@ impl<'db> SemanticStorage<'db> {
         >,
     ) -> Result<SemanticRevisionPublicationOutcome> {
         let timestamp = self.revision_clock();
-        let prepare = |graph: &GrafeoDB| {
+        let prepare = |graph: &IndexedGraph| {
             let loaded = self.load_revisions(graph, root)?;
             let plan = plan(&loaded.state, &timestamp, loaded.state.commit_version + 1)?;
             self.prepare_revision_publication(graph, loaded, plan, vec![])
@@ -98,7 +98,7 @@ impl<'db> SemanticStorage<'db> {
 
     fn prepare_revision_publication(
         &self,
-        graph: &GrafeoDB,
+        graph: &IndexedGraph,
         loaded: LoadedRevisionState,
         plan: SemanticRevisionPublicationPlan,
         contents: Vec<ArtifactBlob>,
@@ -117,7 +117,7 @@ impl<'db> SemanticStorage<'db> {
 
     fn commit_revision_publication(
         &self,
-        prepare: impl Fn(&GrafeoDB) -> Result<PreparedRevisionPublication>,
+        prepare: impl Fn(&IndexedGraph) -> Result<PreparedRevisionPublication>,
     ) -> Result<SemanticRevisionPublicationOutcome> {
         let initial = self.graph.plan(&prepare)?;
         if initial.value().plan.accepted_operation.is_none() {
@@ -166,7 +166,7 @@ impl<'db> SemanticStorage<'db> {
     ) -> Result<SemanticRevisionRetentionReceipt> {
         let now_ms = self.clock.now().timestamp_millis();
         let prepare =
-            |graph: &GrafeoDB| self.prepare_revision_collection(graph, plan, policy, now_ms);
+            |graph: &IndexedGraph| self.prepare_revision_collection(graph, plan, policy, now_ms);
         let initial = self.graph.plan(&prepare)?;
         if initial.value().rows.is_none() {
             return Ok(initial.into_parts().1.receipt);
@@ -197,7 +197,7 @@ impl<'db> SemanticStorage<'db> {
 
     fn prepare_revision_collection(
         &self,
-        graph: &GrafeoDB,
+        graph: &IndexedGraph,
         plan: &SemanticRevisionRetentionPlan,
         policy: &SemanticRevisionRetentionPolicy,
         now_ms: i64,
@@ -238,7 +238,7 @@ impl<'db> SemanticStorage<'db> {
 
     pub(super) fn load_revisions(
         &self,
-        graph: &GrafeoDB,
+        graph: &IndexedGraph,
         project_root: &str,
     ) -> Result<LoadedRevisionState> {
         require_non_empty(project_root, "non-empty revision project root")?;

@@ -1,11 +1,12 @@
 //! Grafeo row mapping for the shared revision policy. No publication or retention rules live here.
 use super::committed_columns::CommittedPropertyRows;
-use super::graph_reads::{CommittedGraph, GrafeoResult};
+use super::graph_reads::{CommittedGraph, GrafeoResult, read_in_chunks};
 use super::graph_row_projection::string_property;
 use super::graph_rows::complete_project_rows;
 use super::graph_store::GraphTransaction;
+use crate::local::grafeo::indexed_graph::IndexedGraph;
 use crate::*;
-use grafeo::{GrafeoDB, NodeId, Value};
+use grafeo::{NodeId, Value};
 use std::collections::BTreeMap;
 
 mod integrity;
@@ -47,13 +48,13 @@ trait GrafeoRevisionRows {
 }
 
 trait GrafeoRevisionHeader {
-    fn into_record(self, graph: &GrafeoDB) -> Result<SemanticStoredRevision>;
-    fn read_body(&self, graph: &GrafeoDB) -> Result<SemanticRevisionBody>;
-    fn read_present_body(&self, graph: &GrafeoDB) -> Result<Option<SemanticRevisionBody>>;
+    fn into_record(self, graph: &IndexedGraph) -> Result<SemanticStoredRevision>;
+    fn read_body(&self, graph: &IndexedGraph) -> Result<SemanticRevisionBody>;
+    fn read_present_body(&self, graph: &IndexedGraph) -> Result<Option<SemanticRevisionBody>>;
 }
 
 impl GrafeoRevisionHeader for SemanticRevisionRecordHeader {
-    fn into_record(self, graph: &GrafeoDB) -> Result<SemanticStoredRevision> {
+    fn into_record(self, graph: &IndexedGraph) -> Result<SemanticStoredRevision> {
         let body = match self.payload_absence() {
             Some(absence) => absence,
             None => self.read_body(graph)?,
@@ -61,7 +62,7 @@ impl GrafeoRevisionHeader for SemanticRevisionRecordHeader {
         Ok(self.restore(body)?)
     }
 
-    fn read_body(&self, graph: &GrafeoDB) -> Result<SemanticRevisionBody> {
+    fn read_body(&self, graph: &IndexedGraph) -> Result<SemanticRevisionBody> {
         self.read_present_body(graph)?.ok_or_else(|| {
             DbError::invalid_value(
                 &self.record.record_id,
@@ -70,7 +71,7 @@ impl GrafeoRevisionHeader for SemanticRevisionRecordHeader {
         })
     }
 
-    fn read_present_body(&self, graph: &GrafeoDB) -> Result<Option<SemanticRevisionBody>> {
+    fn read_present_body(&self, graph: &IndexedGraph) -> Result<Option<SemanticRevisionBody>> {
         #[cfg(test)]
         REVISION_BODY_READS.with(|reads| reads.set(reads.get() + 1));
         let (label, property) = match self.record.kind {
@@ -141,7 +142,7 @@ struct PreparedRevisionRow {
 }
 
 pub(super) fn load_revision_state(
-    graph: &GrafeoDB,
+    graph: &IndexedGraph,
     root: &str,
     commit_version: i64,
     now_ms: i64,
@@ -163,7 +164,7 @@ pub(super) fn load_revision_state(
 
 /// Reused bodies must belong to this same stable read lease; optimistic planners pass an empty map.
 pub(super) fn load_revision_nodes(
-    graph: &GrafeoDB,
+    graph: &IndexedGraph,
     root: &str,
     commit_version: i64,
     now_ms: i64,
@@ -242,7 +243,7 @@ pub(super) fn load_revision_nodes(
 }
 
 fn append_row(
-    graph: &GrafeoDB,
+    graph: &IndexedGraph,
     state: &mut SemanticRevisionState,
     memberships: &mut BTreeMap<String, Vec<RevisionMember>>,
     row: RevisionRow,
@@ -717,12 +718,12 @@ impl PreparedRevisionRows {
     }
 }
 
-pub(super) fn revision_project_managed(graph: &GrafeoDB, root: &str) -> Result<bool> {
+pub(super) fn revision_project_managed(graph: &IndexedGraph, root: &str) -> Result<bool> {
     Ok(!revision_row_nodes(graph, root, "project", "")?.is_empty())
 }
 
 pub(super) fn revision_row_nodes(
-    graph: &GrafeoDB,
+    graph: &IndexedGraph,
     root: &str,
     kind: &str,
     identity: &str,
@@ -744,7 +745,7 @@ pub(super) fn revision_row_nodes(
     Ok(rows)
 }
 
-pub(super) fn revision_row_from_node(graph: &GrafeoDB, id: NodeId) -> Result<RevisionRow> {
+pub(super) fn revision_row_from_node(graph: &IndexedGraph, id: NodeId) -> Result<RevisionRow> {
     // GRAFEO06-REVIEW(25): committed single-row payload read; 0.5 checked visibility at the current epoch.
     let snapshot = graph.committed_snapshot()?;
     let payload = snapshot
@@ -754,14 +755,15 @@ pub(super) fn revision_row_from_node(graph: &GrafeoDB, id: NodeId) -> Result<Rev
 }
 
 pub(super) fn revision_rows_from_nodes(
-    graph: &GrafeoDB,
+    graph: &IndexedGraph,
     ids: &[NodeId],
 ) -> Result<Vec<RevisionRow>> {
     let snapshot = graph.committed_snapshot()?;
-    let payloads = snapshot
-        .node_property_batch(ids, &ROW_PAYLOAD.into(), snapshot.view())
-        .db()?
-        .committed_nodes(&snapshot, ids)?;
+    let payloads = read_in_chunks(ids, |chunk| {
+        snapshot.node_property_batch(chunk, &ROW_PAYLOAD.into(), snapshot.view())
+    })
+    .db()?
+    .committed_nodes(&snapshot, ids)?;
     ids.iter()
         .zip(payloads)
         .map(|(id, payload)| decode_revision_payload(*id, payload))
@@ -779,7 +781,7 @@ fn decode_revision_payload(id: NodeId, payload: Option<Value>) -> Result<Revisio
 }
 
 pub(super) fn stored_revision_by_id(
-    graph: &GrafeoDB,
+    graph: &IndexedGraph,
     record: &SemanticRecordRef,
 ) -> Result<Option<(String, SemanticStoredRevision)>> {
     let identity = serde_json::to_string(record)?;
@@ -818,7 +820,7 @@ pub(super) fn stored_revision_by_id(
 }
 
 pub(super) fn selected_project_snapshot(
-    graph: &GrafeoDB,
+    graph: &IndexedGraph,
     root: &str,
     commit_version: i64,
     published_at: &str,
@@ -855,7 +857,7 @@ pub(super) fn selected_project_snapshot(
 }
 
 /// Unconditional producers must be ported before they may touch immutable revision-managed records.
-pub(super) fn require_unmanaged_project(graph: &GrafeoDB, project_root: &str) -> Result<()> {
+pub(super) fn require_unmanaged_project(graph: &IndexedGraph, project_root: &str) -> Result<()> {
     if !revision_project_managed(graph, project_root)? {
         return Ok(());
     }
@@ -865,7 +867,7 @@ pub(super) fn require_unmanaged_project(graph: &GrafeoDB, project_root: &str) ->
     ))
 }
 
-pub(super) fn require_unmanaged_element(graph: &GrafeoDB, element_id: &str) -> Result<()> {
+pub(super) fn require_unmanaged_element(graph: &IndexedGraph, element_id: &str) -> Result<()> {
     if let Some((root, _)) = stored_revision_by_id(graph, &SemanticRecordRef::element(element_id))?
     {
         return require_unmanaged_project(graph, &root);
@@ -876,7 +878,7 @@ pub(super) fn require_unmanaged_element(graph: &GrafeoDB, element_id: &str) -> R
     Ok(())
 }
 
-pub(super) fn require_unmanaged_artifact(graph: &GrafeoDB, artifact_id: &str) -> Result<()> {
+pub(super) fn require_unmanaged_artifact(graph: &IndexedGraph, artifact_id: &str) -> Result<()> {
     if let Some((root, _)) =
         stored_revision_by_id(graph, &SemanticRecordRef::artifact(artifact_id))?
     {
