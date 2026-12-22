@@ -50,6 +50,7 @@ impl ProjectFolderImportService {
         frontend: Arc<Mutex<FrontendCore>>,
         converter: Arc<Mutex<Arc<lumvise_project_indexer::DocumentConverter>>>,
     ) -> Self {
+        revisions::app_build();
         Self {
             semantic,
             relational,
@@ -114,7 +115,7 @@ impl ProjectFolderImportService {
         )
     }
 
-    fn schedule(
+    pub(super) fn schedule(
         self: &Arc<Self>,
         mut input: FolderImportInput,
         owner: &str,
@@ -313,6 +314,7 @@ pub(super) fn import_session(
             .map_err(scan_failure)?,
         source_checkout: None,
         refresh_retry: None,
+        settled_scan: None,
     })
 }
 

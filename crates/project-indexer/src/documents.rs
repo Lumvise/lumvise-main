@@ -12,6 +12,7 @@ pub use types::*;
 /// Example: `DocumentConverter::default().convert("report.docx", bytes)?`.
 pub struct DocumentConverter {
     options: DocumentConversionOptions,
+    environment: String,
     runtime: conversion::ConversionRuntime,
 }
 
@@ -27,6 +28,8 @@ impl DocumentConverter {
     pub fn new(options: DocumentConversionOptions) -> Self {
         Self {
             options,
+            // Read before any conversion: models installed later are used only after a restart.
+            environment: format!("{options:?} {:?}", conversion::installed_models()),
             runtime: conversion::ConversionRuntime::default(),
         }
     }
@@ -35,6 +38,13 @@ impl DocumentConverter {
     /// Example: rebuild an import session when `converter.options()` changes.
     pub fn options(&self) -> DocumentConversionOptions {
         self.options
+    }
+
+    /// Everything besides the file that decides a conversion: the options and the PDF
+    /// models. `None` while the models are there but failed to start, which a restart may
+    /// fix. Example: convert again when this text changed.
+    pub fn environment(&self) -> Option<&str> {
+        (!self.runtime.failed_to_start()).then_some(&self.environment)
     }
 
     /// Converts supplied bytes without writing assets or fetching external images.

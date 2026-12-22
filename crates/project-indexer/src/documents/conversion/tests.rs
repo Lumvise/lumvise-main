@@ -124,6 +124,31 @@ fn missing_optional_assets_report_degradation_without_blocking_layout() {
 }
 
 #[cfg(feature = "document-ml")]
+#[test]
+fn a_replaced_model_and_a_failed_start_ask_for_another_conversion() {
+    let file = tempfile::NamedTempFile::new().unwrap();
+    let models = |found| {
+        vec![docling::ModelEntry {
+            stage: "layout",
+            path: file.path().display().to_string(),
+            found,
+            bytes: 0,
+        }]
+    };
+    let before = super::model_identities(models(true));
+    file.as_file().set_modified(std::time::UNIX_EPOCH).unwrap();
+    assert_ne!(before, super::model_identities(models(true)));
+
+    let failed = ConversionRuntime {
+        pipeline: std::sync::Mutex::new(Some(Err("fake start failure".into()))),
+    };
+    assert!(failed.failed_with(|| models(true)));
+    assert!(!failed.failed_with(|| models(false)), "no model to start");
+    let unused = ConversionRuntime::default();
+    assert!(!unused.failed_with(|| models(true)));
+}
+
+#[cfg(feature = "document-ml")]
 struct FakePdfPipeline {
     outcome: Result<DoclingDocument, String>,
 }

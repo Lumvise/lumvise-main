@@ -76,6 +76,7 @@ pub(crate) struct ProjectImportSession {
     source_checkout: Option<crate::index_publication::IndexSourceCheckout>,
     document_converter: Arc<lumvise_project_indexer::DocumentConverter>,
     refresh_retry: Option<RefreshRetry>,
+    settled_scan: Option<String>,
 }
 
 /// First wait before a failed project is refreshed again; doubles per

@@ -6,6 +6,7 @@ use crate::{
 };
 mod reads;
 mod recovery;
+use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
@@ -53,6 +54,7 @@ pub struct PreparedProjectScan {
     failures: Vec<ScanError>,
     // Lossy inventory diagnostics have no source identity and cannot become cached deletions.
     inventory_failure_count: usize,
+    inventory_digest: Option<[u8; 32]>,
 }
 
 impl PreparedProjectScan {
@@ -69,6 +71,7 @@ impl PreparedProjectScan {
             full_snapshot,
             failures: Vec::new(),
             inventory_failure_count: 0,
+            inventory_digest: None,
             removed,
             replacements: BTreeMap::new(),
             reference_updates: BTreeMap::new(),
@@ -119,6 +122,11 @@ impl PreparedProjectScan {
     pub fn failures(&self) -> &[ScanError] {
         &self.failures
     }
+    /// Identity of the complete file listing this scan started from; see
+    /// [`ProjectIndexer::inventory_digest`]. `None` after a partial scan or a read error.
+    pub fn inventory_digest(&self) -> Option<[u8; 32]> {
+        self.inventory_digest
+    }
     /// Indicates whether semantic publication is necessary; metadata-only changes
     /// may still be acknowledged to avoid rereading unchanged content next time.
     pub fn needs_publication(&self) -> bool {
@@ -164,6 +172,14 @@ impl<S: ProjectSource, P: ProjectFileParser> ProjectIndexer<S, P> {
     /// Example: use a full scan until `indexer.has_inventory_baseline()` is true.
     pub fn has_inventory_baseline(&self) -> bool {
         self.snapshot_acknowledged
+    }
+
+    /// Lists the project without reading any file. An equal digest means that no accepted
+    /// path, file stamp or listing failure changed; `None` means the source has no stamps.
+    /// Example: skip a cold scan when it equals the last settled scan's digest.
+    pub fn inventory_digest(&self) -> Result<Option<[u8; 32]>, ScanError> {
+        let (entries, failures) = self.source.inventory_with_failures(&ScanScope::Full)?;
+        Ok(digest_inventory(&entries, &failures))
     }
 
     /// Prepares healthy files while retaining failed files' acknowledged content.
@@ -216,6 +232,9 @@ impl<S: ProjectSource, P: ProjectFileParser> ProjectIndexer<S, P> {
         let (entries, failures) = self.source.inventory_with_failures(&scope)?;
         let mut scan = self.new_prepared_scan(&entries, &scope)?;
         scan.inventory_failure_count = failures.len();
+        if matches!(scope, ScanScope::Full) {
+            scan.inventory_digest = digest_inventory(&entries, &failures);
+        }
         scan.failures = failures;
         self.prepare_entries(&entries, &mut scan, invalidated_paths, resilient, progress)?;
         self.prepare_references(&mut scan);
@@ -357,6 +376,29 @@ impl<S: ProjectSource, P: ProjectFileParser> ProjectIndexer<S, P> {
                     .map(|(key, _)| key),
             )
     }
+}
+
+/// Directory stamps are left out: ignored files change them too.
+/// shortcut: trusts file stamps, so a same-size edit within one clock tick of the scan is
+/// missed; skip very recent stamps if volumes with whole-second times matter.
+fn digest_inventory(entries: &[SourceEntry], failures: &[ScanError]) -> Option<[u8; 32]> {
+    let mut digest = Sha256::new();
+    let mut add = |bytes: &[u8]| {
+        digest.update((bytes.len() as u64).to_le_bytes());
+        digest.update(bytes);
+    };
+    for entry in entries {
+        add(entry.path.as_bytes());
+        match entry.kind {
+            SourceKind::Directory => add(b""),
+            SourceKind::File => add(&entry.stamp.as_ref()?.0),
+        }
+    }
+    for failure in failures {
+        add(failure.path.as_bytes());
+        add(failure.reason.as_bytes());
+    }
+    Some(digest.finalize().into())
 }
 
 fn freshness_matches(old: &ScannedFile, entry: &SourceEntry) -> bool {

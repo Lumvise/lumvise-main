@@ -129,7 +129,50 @@ opt-level = 2
 [profile.dev.package.image]
 opt-level = 2
 
+[profile.dev.package.zune-core]
+opt-level = 2
+
+[profile.dev.package.zune-jpeg]
+opt-level = 2
+
 [profile.dev.package."png:0.18.1"]
+opt-level = 2
+
+# Parsing every source file otherwise dominates the first scan of a project.
+[profile.dev.package.tree-sitter]
+opt-level = 2
+
+[profile.dev.package.tree-sitter-c]
+opt-level = 2
+
+[profile.dev.package.tree-sitter-c-sharp]
+opt-level = 2
+
+[profile.dev.package.tree-sitter-cpp]
+opt-level = 2
+
+[profile.dev.package.tree-sitter-go]
+opt-level = 2
+
+[profile.dev.package.tree-sitter-html]
+opt-level = 2
+
+[profile.dev.package.tree-sitter-javascript]
+opt-level = 2
+
+[profile.dev.package.tree-sitter-json]
+opt-level = 2
+
+[profile.dev.package.tree-sitter-md]
+opt-level = 2
+
+[profile.dev.package.tree-sitter-python]
+opt-level = 2
+
+[profile.dev.package.tree-sitter-rust]
+opt-level = 2
+
+[profile.dev.package.tree-sitter-typescript]
 opt-level = 2
 
 # Hashing and basic PDF decoding otherwise dominate large development imports.

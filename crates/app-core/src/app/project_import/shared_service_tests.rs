@@ -919,6 +919,123 @@ fn idle_refresh_rounds_write_no_index_log_rows_and_keep_a_bounded_job_registry()
 }
 
 #[test]
+fn an_explicit_import_that_joins_a_refresh_still_reads_every_file() {
+    let root = checkout();
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("shared.sqlite");
+    let start =
+        || SharedImportHost::new(Arc::new(LocalPersistence::open(&path).unwrap()), "client");
+    start().import(root.path()).unwrap();
+    let host = start();
+    let service = host.app.plugin_host_services.project_import_service();
+    // Started but not advanced, so the refresh is still active when the import arrives.
+    let refresh = service
+        .schedule(
+            service::FolderImportInput {
+                folder_path: root.path().display().to_string(),
+                project_root: Some(PROJECT.into()),
+                replace_paths: None,
+                import_id: None,
+                cancel: false,
+                status_only: false,
+                existing_only: true,
+            },
+            "native-human",
+            host.publisher.clone(),
+            &InvocationControl::sixty_seconds(),
+        )
+        .ok()
+        .expect("a started refresh");
+    assert_eq!(refresh["phase"], "preparing");
+    let imported = service
+        .import_native_via(
+            host.publisher.clone(),
+            refresh_input(root.path(), PROJECT),
+            false,
+        )
+        .ok()
+        .expect("the joined import");
+    assert_eq!(imported["filesScanned"], 2);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_restarted_refresh_reads_files_only_after_something_changed() {
+    use std::os::unix::fs::PermissionsExt;
+    let root = checkout();
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("shared.sqlite");
+    let start =
+        || SharedImportHost::new(Arc::new(LocalPersistence::open(&path).unwrap()), "client");
+    let refresh = |host: &SharedImportHost| {
+        let result = host
+            .app
+            .plugin_host_services
+            .project_import_service()
+            .import_native_via(
+                host.publisher.clone(),
+                refresh_input(root.path(), PROJECT),
+                true,
+            )
+            .ok()
+            .expect("a refresh");
+        result["filesScanned"].as_u64().unwrap()
+    };
+    let file = |name: &str| root.path().join(name);
+    std::fs::create_dir(file("src")).unwrap();
+    start().import(root.path()).unwrap();
+    assert_eq!(refresh(&start()), 0, "nothing changed");
+    assert_eq!(
+        start().import(root.path()).unwrap()["filesScanned"],
+        2,
+        "an explicit import reads everything"
+    );
+
+    std::fs::write(file("a.rs"), "fn edited() {}\n").unwrap();
+    std::fs::remove_file(file("b.rs")).unwrap();
+    let host = start();
+    assert_eq!(refresh(&host), 1, "edited and removed while closed");
+    let names: BTreeSet<_> = host
+        .selected()
+        .elements
+        .into_iter()
+        .map(|element| element.name)
+        .collect();
+    assert!(
+        names.contains("edited") && !names.contains("b.rs"),
+        "{names:?}"
+    );
+    drop(host);
+    std::fs::create_dir(file("src/target")).unwrap();
+    assert_eq!(refresh(&start()), 0, "an ignored folder is no change");
+
+    let host = start();
+    host.app
+        .frontend()
+        .apply_app_settings_patch(&AppSettingsPatch::DocumentEnhancementEnabled(false))
+        .unwrap();
+    assert_eq!(refresh(&host), 1, "another PDF setting");
+    drop(host);
+
+    std::fs::set_permissions(file("a.rs"), PermissionsExt::from_mode(0)).unwrap();
+    let service_has_baseline = |host: &SharedImportHost| {
+        refresh(host);
+        host.app
+            .project_import_sessions
+            .lock()
+            .unwrap()
+            .values()
+            .all(|session| session.indexer.has_inventory_baseline())
+    };
+    for _ in 0..2 {
+        assert!(
+            service_has_baseline(&start()),
+            "an unreadable file is tried at every start"
+        );
+    }
+}
+
+#[test]
 fn a_refresh_reports_that_a_running_import_kept_it_from_scanning() {
     let host = SharedImportHost::new(Arc::new(LocalPersistence::in_memory().unwrap()), "client");
     let root = checkout();

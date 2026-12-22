@@ -11,6 +11,8 @@ use std::{
     path::Path,
 };
 
+const SETTLED_SCAN_KEY: &str = "settled-scan";
+
 pub(crate) struct IndexSourceCheckout {
     journal: IndexPublicationJournal,
     source: SemanticSourceUpsert,
@@ -21,7 +23,7 @@ pub(crate) struct IndexSourceBase {
     invalidated_records: BTreeMap<SemanticRecordRef, String>,
     recovery_observation: Option<super::recovery_observation::RecoveredSourceObservation>,
     pub(crate) invalidated_paths: BTreeSet<String>,
-    pub(super) token: String,
+    pub(crate) token: String,
     pub(crate) requires_full_scan: bool,
 }
 
@@ -110,6 +112,22 @@ impl IndexSourceCheckout {
             invalidated_paths,
             recovery_observation,
         })
+    }
+
+    /// Identity of the last scan that left nothing to publish; see `remember_settled_scan`.
+    pub(crate) fn settled_scan(&self, control: &InvocationControl) -> Result<Option<String>> {
+        self.journal.rows.get(SETTLED_SCAN_KEY, control)
+    }
+
+    /// Lets a later app start skip reading this checkout while `scan` stays the same.
+    /// Example: derive `scan` from `before_scan(control)?.token` and the file listing.
+    pub(crate) fn remember_settled_scan(
+        &self,
+        scan: &str,
+        control: &InvocationControl,
+    ) -> Result<()> {
+        let row = self.journal.rows.put(SETTLED_SCAN_KEY, &scan)?;
+        self.journal.rows.apply(vec![row], control)
     }
 
     /// Returns original pending producer input before any new filesystem scan.

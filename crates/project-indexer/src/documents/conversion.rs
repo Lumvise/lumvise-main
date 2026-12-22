@@ -33,6 +33,27 @@ impl PdfPipeline for DoclingPdfPipeline {
 }
 
 impl ConversionRuntime {
+    #[cfg(not(feature = "document-ml"))]
+    pub(super) fn failed_to_start(&self) -> bool {
+        false
+    }
+
+    #[cfg(feature = "document-ml")]
+    pub(super) fn failed_to_start(&self) -> bool {
+        self.failed_with(docling::model_inventory)
+    }
+
+    /// Without a layout model the failure is expected and stays until one is installed.
+    #[cfg(feature = "document-ml")]
+    fn failed_with(&self, models: impl FnOnce() -> Vec<docling::ModelEntry>) -> bool {
+        self.pipeline
+            .lock()
+            .map_or(true, |pipeline| matches!(*pipeline, Some(Err(_))))
+            && models()
+                .iter()
+                .any(|entry| entry.found && entry.stage == "layout")
+    }
+
     pub(super) fn convert(
         &self,
         path: &str,
@@ -135,6 +156,34 @@ impl ConversionRuntime {
             .extend(missing_optional_models());
         require_content(path, converted).map_err(|error| error.to_string())
     }
+}
+
+#[cfg(not(feature = "document-ml"))]
+pub(super) fn installed_models() -> Vec<String> {
+    Vec::new()
+}
+
+#[cfg(feature = "document-ml")]
+pub(super) fn installed_models() -> Vec<String> {
+    model_identities(docling::model_inventory())
+}
+
+#[cfg(feature = "document-ml")]
+fn model_identities(entries: Vec<docling::ModelEntry>) -> Vec<String> {
+    entries
+        .into_iter()
+        .filter(|entry| entry.found)
+        .map(|entry| {
+            let modified = std::fs::metadata(&entry.path).and_then(|file| file.modified());
+            format!(
+                "{}: {} {} {:?}",
+                entry.stage,
+                entry.path,
+                entry.bytes,
+                modified.ok()
+            )
+        })
+        .collect()
 }
 
 #[cfg(feature = "document-ml")]

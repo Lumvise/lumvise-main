@@ -25,7 +25,11 @@ impl<S: ProjectSource, P: ProjectFileParser> ProjectIndexer<S, P> {
             match self.prepare_entry(entry.clone(), scan, invalidated_paths) {
                 Ok(Some(file)) => pending.push(file),
                 Ok(None) => {}
-                Err(error) if resilient => self.retain_failed(&entry.path, error, scan),
+                Err(error) if resilient => {
+                    // It may be readable next time without a new stamp.
+                    scan.inventory_digest = None;
+                    self.retain_failed(&entry.path, error, scan)
+                }
                 Err(error) => return Err(error),
             }
         }

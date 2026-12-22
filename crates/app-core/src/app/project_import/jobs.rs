@@ -25,6 +25,8 @@ struct ImportJob {
     route: String,
     owner: String,
     input: FolderImportInput,
+    /// Somebody asked for this import, possibly by joining a background refresh.
+    explicit: AtomicBool,
     created: Instant,
     started_at: String,
     cancel: Arc<AtomicBool>,
@@ -56,6 +58,8 @@ struct PreparedImport {
     files_scanned: usize,
     replay: Option<FrozenIndexPublication>,
     more_chunks: bool,
+    /// Nothing changed since the last settled scan, so no file was read.
+    unchanged: bool,
 }
 
 struct FailedPreparation {
@@ -243,6 +247,9 @@ fn start_import_job(
                 && job.root == root
                 && job.input.replace_paths == input.replace_paths
             {
+                if !input.existing_only {
+                    job.explicit.store(true, Ordering::Release);
+                }
                 Ok(job.clone())
             } else {
                 Err(error_response(
@@ -281,6 +288,7 @@ fn start_import_job(
         root,
         route,
         owner: owner.into(),
+        explicit: AtomicBool::new(!input.existing_only),
         input,
         created: Instant::now(),
         started_at: Utc::now().to_rfc3339(),
@@ -309,7 +317,8 @@ fn spawn_import_preparation(
 ) -> Result<(), HttpResponse> {
     let (sender, receiver) = mpsc::channel();
     let service = service.clone();
-    let input = job.input.clone();
+    let mut input = job.input.clone();
+    input.existing_only = !job.explicit.load(Ordering::Acquire);
     let cancel = job.cancel.clone();
     let progress = job.progress.clone();
     let route = job.route.clone();
@@ -335,6 +344,7 @@ fn spawn_import_preparation(
 
 enum ImportSourcePreparation {
     Replay(FrozenIndexPublication),
+    Unchanged,
     Scan(IndexSourceBase, ScanScope),
 }
 
@@ -367,6 +377,12 @@ fn observe_import_source(
         .before_scan(&control)
         .map_err(revisions::source_failure)?;
     let scope = import_scan_scope(session, input, &before);
+    if input.existing_only
+        && !session.indexer.has_inventory_baseline()
+        && revisions::is_settled(session, &before, &control)?
+    {
+        return Ok(ImportSourcePreparation::Unchanged);
+    }
     Ok(ImportSourcePreparation::Scan(before, scope))
 }
 
@@ -413,6 +429,19 @@ fn prepare_import_session(
             files_scanned: 0,
             replay: Some(frozen),
             more_chunks: false,
+            unchanged: false,
+        }),
+        Ok(ImportSourcePreparation::Unchanged) => Ok(PreparedImport {
+            session,
+            scan: None,
+            batch: None,
+            before: None,
+            failures: vec![],
+            skipped: vec![],
+            files_scanned: 0,
+            replay: None,
+            more_chunks: false,
+            unchanged: true,
         }),
         Ok(ImportSourcePreparation::Scan(before, scope)) => {
             prepare_import_projection(session, before, scope, route, root, cancel, progress)
@@ -453,6 +482,7 @@ fn prepare_import_projection(
             skipped: scan.skipped,
             replay: None,
             more_chunks: false,
+            unchanged: false,
         }),
         Err(reason) => Err(FailedPreparation { session, reason }),
     }
@@ -532,6 +562,7 @@ fn advance_import_publication(
                     files_scanned: 0,
                     replay: None,
                     more_chunks: false,
+                    unchanged: false,
                 });
                 state.receiver = None;
                 return Err(error_response("500 Internal Server Error", failed.reason));
@@ -701,15 +732,25 @@ fn acknowledge_import_job(
             .complete_refresh_attempt(&Ok(Value::Null), Instant::now(), &job.route);
         return spawn_import_preparation(service, job, state, prepared.session);
     }
-    let Some(scan) = prepared.scan.take() else {
-        // A lost reply replays the frozen write first, then scans current files.
+    if let Some(scan) = prepared.scan.take() {
+        let inventory = scan.inventory_digest();
+        prepared
+            .session
+            .indexer
+            .commit(scan)
+            .map_err(service::scan_failure)?;
+        if let Err(error) =
+            revisions::remember_settled(&mut prepared.session, inventory, execution.control)
+        {
+            // Only costs the next app start a full scan.
+            tracing::warn!(event = "project_settled_scan_not_saved", project_root = job.route,
+                error = %import_failure_message(&error));
+        }
+    } else if !prepared.unchanged || job.explicit.load(Ordering::Acquire) {
+        // A lost reply replays the frozen write first, then scans current files. An explicit
+        // import that joined a background refresh still gets its full scan.
         return spawn_import_preparation(service, job, state, prepared.session);
-    };
-    prepared
-        .session
-        .indexer
-        .commit(scan)
-        .map_err(service::scan_failure)?;
+    }
     prepared
         .session
         .complete_refresh_attempt(&Ok(Value::Null), Instant::now(), &job.route);
