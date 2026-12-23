@@ -1,6 +1,8 @@
 //! Native adapter for the shared revision policy. Existing graph/SQL publication owns atomicity.
 use super::graph_rows::RevisionProjection;
-use super::revision_rows::{LoadedRevisionState, PreparedRevisionRows, load_revision_state};
+use super::revision_rows::{
+    LoadedRevisionState, PreparedRevisionRows, load_revision_state, require_no_history_deletion,
+};
 use super::semantic_storage::SemanticStorage;
 use crate::local::grafeo::indexed_graph::IndexedGraph;
 use crate::local::sql::commits::{begin_semantic_commit, latest_published_commit_version};
@@ -10,6 +12,7 @@ use crate::*;
 mod citations;
 mod contents;
 mod integrity;
+mod project_history;
 
 struct PreparedRevisionPublication {
     plan: SemanticRevisionPublicationPlan,
@@ -36,6 +39,7 @@ impl<'db> SemanticStorage<'db> {
             return Ok(replay);
         }
         let prepare = |graph: &IndexedGraph| {
+            require_no_history_deletion(graph, &request.project_root)?;
             let commit_version = latest_published_commit_version(&self.conn.read_conn())?;
             let scoped = super::revision_basis::load_publication_basis(
                 graph,
@@ -89,6 +93,7 @@ impl<'db> SemanticStorage<'db> {
     ) -> Result<SemanticRevisionPublicationOutcome> {
         let timestamp = self.revision_clock();
         let prepare = |graph: &IndexedGraph| {
+            require_no_history_deletion(graph, root)?;
             let loaded = self.load_revisions(graph, root)?;
             let plan = plan(&loaded.state, &timestamp, loaded.state.commit_version + 1)?;
             self.prepare_revision_publication(graph, loaded, plan, vec![])
@@ -269,6 +274,8 @@ impl<'db> SemanticStorage<'db> {
         timestamp: &SemanticRevisionTimestamp,
     ) -> Result<Option<SemanticRevisionPublicationOutcome>> {
         self.graph.stable_read(|graph| {
+            // An old receipt would claim content that this deletion has already taken away.
+            require_no_history_deletion(graph, &request.project_root)?;
             let mut nodes = super::revision_rows::revision_row_nodes(
                 graph,
                 &request.project_root,

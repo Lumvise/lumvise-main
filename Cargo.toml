@@ -109,6 +109,13 @@ opt-level = 2
 [profile.dev.package.grafeo-engine]
 opt-level = 2
 
+# Every checkpoint of a large graph checksums and copies gigabytes through these two.
+[profile.dev.package.grafeo-storage]
+opt-level = 2
+
+[profile.dev.package.crc32fast]
+opt-level = 2
+
 # Keep source preparation and partition planning practical in development.
 [profile.dev.package.lumvise-db-core]
 opt-level = 2

@@ -73,7 +73,7 @@ fn artifact_content_refs(records: &[SemanticStoredRevision]) -> BTreeMap<&str, O
         .collect()
 }
 
-fn has_retained_content_reference(
+pub(super) fn has_retained_content_reference(
     graph: &IndexedGraph,
     reference: &str,
     replaced: &BTreeMap<&str, Option<&str>>,

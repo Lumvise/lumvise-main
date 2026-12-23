@@ -25,6 +25,16 @@ impl<'db> ProjectLineageRepository<'db> {
         })
     }
 
+    /// Every known project root with its durable ID, in root order.
+    pub(crate) fn all(&self) -> Result<Vec<(String, String)>> {
+        let conn = self.conn.read_conn();
+        let mut statement = conn.prepare(
+            "SELECT project_root, project_id FROM semantic_project_lineages ORDER BY project_root",
+        )?;
+        let rows = statement.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
     /// Returns the durable identity for `project_root`, creating it on first use.
     pub(crate) fn get_or_create(&self, project_root: &str) -> Result<ProjectIdentity> {
         let project_root = normalized_project_root(project_root)?;

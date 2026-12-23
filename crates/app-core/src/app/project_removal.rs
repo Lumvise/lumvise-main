@@ -2,7 +2,8 @@
 //!
 //! The authenticated app route is the only entrypoint. Import coordination and
 //! graph cleanup stay here; renderers never access persistence internals. Source
-//! files and the database's change history are intentionally retained.
+//! files and the database's change history are intentionally retained; a person can delete
+//! that history afterwards through `removed_projects`.
 
 use lumvise_db_core::{
     ProjectSnapshotScope, SemanticOperation, SemanticRecordKind, SemanticResult,

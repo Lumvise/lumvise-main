@@ -309,6 +309,21 @@ pub struct ProjectIdentity {
     pub project_id: String,
 }
 
+/// A removed local project whose history still takes up space.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RemovedProject {
+    pub project_root: String,
+    pub project_id: String,
+    pub stored_rows: usize,
+}
+
+/// Progress of one `DeleteRemovedProjectHistory` batch.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RemovedProjectHistoryDeletion {
+    pub deleted_rows: usize,
+    pub remaining_rows: usize,
+}
+
 /// Fresh adapter-owned membership facts for host memory authorization.
 /// Local uses the host's durable profile authority; remote adapters authenticate every read.
 /// Example: a public nonmember receives `Denied`, never a read-only member grant.

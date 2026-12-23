@@ -12,9 +12,9 @@ use crate::{
 };
 
 const MAX_DUE_DELIVERIES: usize = 1_000;
-const COMPLETED_RECURRING_RETENTION_SECONDS: i64 = 7 * 24 * 60 * 60;
+const COMPLETED_RETENTION_SECONDS: i64 = 7 * 24 * 60 * 60;
 /// Keeps each completion short while an old backlog drains over many runs.
-const COMPLETED_RECURRING_PRUNE_BATCH: i64 = 500;
+const COMPLETED_PRUNE_BATCH: i64 = 500;
 const MAX_BACKGROUND_REGISTRATIONS: usize = 256;
 
 /// SQL repository for idempotent background registration, leasing, and outcomes.
@@ -363,33 +363,29 @@ impl<'db> PluginDeliveryRepository<'db> {
             ],
         )?;
         if changed == 1 && state == "completed" {
-            prune_completed_recurring(&transaction, delivery_id, now_unix_seconds)?;
+            prune_completed(&transaction, delivery_id, now_unix_seconds)?;
         }
         transaction.commit()?;
         Ok(changed == 1)
     }
 }
 
-/// Drops old finished timer runs of the same export. A timer slot never recurs, because its
-/// cadence cursor only moves forward. Change-hook rows stay: their keys prevent a second delivery.
-fn prune_completed_recurring(
-    conn: &Connection,
-    delivery_id: &str,
-    now_unix_seconds: i64,
-) -> Result<()> {
+/// Drops old finished deliveries of the same export. A timer slot never recurs, because its
+/// cadence cursor only moves forward, and a change-hook key only prevents a second delivery
+/// between completion and acknowledgement, which follow each other in one cycle.
+fn prune_completed(conn: &Connection, delivery_id: &str, now_unix_seconds: i64) -> Result<()> {
     conn.execute(
         "DELETE FROM plugin_background_deliveries WHERE delivery_id IN (
              SELECT old.delivery_id FROM plugin_background_deliveries done
              JOIN plugin_background_deliveries old
                ON old.plugin_id = done.plugin_id AND old.export_id = done.export_id
-             WHERE done.delivery_id = ?1 AND old.state = 'completed'
-               AND old.delivery_kind = 'recurring_task' AND old.updated_at < ?2
+             WHERE done.delivery_id = ?1 AND old.state = 'completed' AND old.updated_at < ?2
              ORDER BY old.updated_at LIMIT ?3
          )",
         params![
             delivery_id,
-            unix_timestamp(now_unix_seconds.saturating_sub(COMPLETED_RECURRING_RETENTION_SECONDS)),
-            COMPLETED_RECURRING_PRUNE_BATCH,
+            unix_timestamp(now_unix_seconds.saturating_sub(COMPLETED_RETENTION_SECONDS)),
+            COMPLETED_PRUNE_BATCH,
         ],
     )?;
     Ok(())
@@ -709,7 +705,7 @@ mod tests {
     }
 
     #[test]
-    fn completing_a_timer_run_drops_only_its_finished_runs_older_than_a_week() {
+    fn completing_a_delivery_drops_only_its_exports_finished_ones_older_than_a_week() {
         const DAY: i64 = 86_400;
         let connections = SqlConnections::in_memory().expect("database");
         let repository = PluginDeliveryRepository::new(&connections);
@@ -747,6 +743,7 @@ mod tests {
             id
         };
         let old_hook = hook("old", 0);
+        let recent_hook = hook("recent", 2 * DAY);
         hook("new", 8 * DAY);
         let other = run("other", 0);
         let runs: Vec<_> = (0..=8).map(|day| run("tick", day * DAY)).collect();
@@ -757,7 +754,8 @@ mod tests {
             [false, true, true, true, true, true, true, true, true]
         );
         assert!(kept(&other), "another export's runs");
-        assert!(kept(&old_hook), "change-hook key");
+        assert!(!kept(&old_hook), "finished change notification");
+        assert!(kept(&recent_hook), "change notification of this week");
     }
 
     #[test]

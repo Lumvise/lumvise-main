@@ -25,6 +25,8 @@ const ROW_PAYLOAD: &str = "revision_row_json";
 const RECORD_IDENTITY: &str = "revision_record_identity";
 const SELECTION_KEY: &str = "revision_selection_key";
 const MEMBERSHIP_IDENTITY: &str = "revision_membership_identity";
+/// Set on the `project` row while a person deletes the project's history.
+const HISTORY_DELETION: &str = "revision_history_deletion";
 
 #[cfg(test)]
 thread_local! {
@@ -720,6 +722,55 @@ impl PreparedRevisionRows {
 
 pub(super) fn revision_project_managed(graph: &IndexedGraph, root: &str) -> Result<bool> {
     Ok(!revision_row_nodes(graph, root, "project", "")?.is_empty())
+}
+
+pub(super) fn history_deletion_started(graph: &IndexedGraph, root: &str) -> Result<bool> {
+    let snapshot = graph.committed_snapshot()?;
+    for id in revision_row_nodes(graph, root, "project", "")? {
+        let started = snapshot
+            .node_property(id, HISTORY_DELETION, snapshot.view())
+            .db()?;
+        if started == Some(Value::from(true)) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// New content must not meet half-deleted old rows: it could reuse an old body or generation.
+pub(super) fn require_no_history_deletion(graph: &IndexedGraph, root: &str) -> Result<()> {
+    if !history_deletion_started(graph, root)? {
+        return Ok(());
+    }
+    Err(DbError::invalid_value(
+        root,
+        "a project whose history is not being deleted; finish that deletion under \
+         \u{201c}Removed projects\u{201d} first",
+    ))
+}
+
+/// Projects from before revisions have no `project` row yet, so one is created to carry the mark.
+pub(super) fn start_history_deletion(
+    graph: &GraphTransaction<'_>,
+    root: &str,
+    project_id: &str,
+    project_row: Option<NodeId>,
+) -> Result<()> {
+    let id = match project_row {
+        Some(id) => id,
+        None => {
+            let row = RevisionRow::Project(project_id.into());
+            graph.create_node_with_props(
+                &[ROW_LABEL],
+                [
+                    (ROW_PROJECT, Value::from(root)),
+                    (ROW_KEY, Value::from(row.key(root)?)),
+                    (ROW_PAYLOAD, Value::from(serde_json::to_string(&row)?)),
+                ],
+            )?
+        }
+    };
+    graph.set_node_property(id, HISTORY_DELETION, Value::from(true))
 }
 
 pub(super) fn revision_row_nodes(

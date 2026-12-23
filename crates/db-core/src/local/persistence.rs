@@ -200,6 +200,15 @@ impl SemanticPersistence for LocalPersistence {
                     storage.collect_revision_retention(&plan, &policy)?,
                 ))
             }
+            SemanticOperation::RemovedProjects => {
+                Ok(SemanticResult::RemovedProjects(storage.removed_projects()?))
+            }
+            SemanticOperation::DeleteRemovedProjectHistory {
+                project_root,
+                project_id,
+            } => Ok(SemanticResult::RemovedProjectHistoryDeletion(
+                storage.delete_removed_project_history(&project_root, &project_id)?,
+            )),
             SemanticOperation::ProjectArchive { project_root } => Ok(
                 SemanticResult::ProjectArchive(super::project_archive::capture(
                     &self.core.storage_manager(),

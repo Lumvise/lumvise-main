@@ -15,7 +15,7 @@ use crate::local::grafeo::storage_manager::StorageManager;
 use crate::local::sql::artifact_blobs::ArtifactBlobRepository;
 use crate::local::sql::commits::{
     latest_published_commit_version, published_commit_timestamp, reject_unresolved_commit,
-    semantic_recovery_status,
+    resolve_interrupted_history_deletions, semantic_recovery_status,
 };
 use crate::local::sql::connections::SqlConnections;
 #[cfg(test)]
@@ -117,6 +117,7 @@ impl DbCore {
         let conn = Arc::new(timed_startup_phase("sqlite_open", || {
             SqlConnections::open(&path, graph_path.try_exists()?)
         })?);
+        resolve_interrupted_history_deletions(&conn.write_conn())?;
         reject_unresolved_commit(&conn.read_conn())?;
         Self::compose(conn, graph_path, clock, checkpoint_environment, None)
     }

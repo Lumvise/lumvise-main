@@ -74,12 +74,45 @@ pub(crate) fn begin_semantic_commit_after(conn: &Connection, archived_version: i
     Ok(next)
 }
 
-pub(crate) fn publish_semantic_commit(conn: &Connection, commit_version: i64) -> Result<()> {
-    let mut statement = conn.prepare_cached(
-        "UPDATE semantic_commits SET state = 'published', published_at = ?1
-         WHERE commit_version = ?2 AND state = 'pending'",
+/// Marks an unfinished commit that only deletes a removed project's history.
+const HISTORY_DELETION: &str = "deleting removed project history";
+
+/// Reserves a commit whose interruption `resolve_interrupted_history_deletions` may clear.
+pub(crate) fn begin_history_deletion(conn: &Connection) -> Result<i64> {
+    let version = begin_semantic_commit(conn)?;
+    conn.execute(
+        "UPDATE semantic_commits SET failure_message = ?1 WHERE commit_version = ?2",
+        params![HISTORY_DELETION, version],
     )?;
-    statement.execute(params![Utc::now().to_rfc3339(), commit_version])?;
+    Ok(version)
+}
+
+/// Clears interrupted history deletions, and only those. Whether the graph kept or lost that
+/// batch does not matter: both states are readable and the deletion can be repeated.
+/// Every other unresolved commit still stops the database from opening.
+pub(crate) fn resolve_interrupted_history_deletions(conn: &Connection) -> Result<()> {
+    conn.execute(
+        "UPDATE semantic_commits SET state = 'resolved'
+         WHERE state IN ('pending', 'failed')
+           AND substr(failure_message, 1, length(?1)) = ?1",
+        [HISTORY_DELETION],
+    )?;
+    Ok(())
+}
+
+pub(crate) fn publish_semantic_commit(conn: &Connection, commit_version: i64) -> Result<()> {
+    // A second process that opens the database may already have resolved a running deletion.
+    let mut statement = conn.prepare_cached(
+        "UPDATE semantic_commits SET state = 'published', published_at = ?1,
+         failure_message = NULL
+         WHERE commit_version = ?2 AND (state = 'pending'
+           OR (state = 'resolved' AND substr(failure_message, 1, length(?3)) = ?3))",
+    )?;
+    statement.execute(params![
+        Utc::now().to_rfc3339(),
+        commit_version,
+        HISTORY_DELETION
+    ])?;
     Ok(())
 }
 
@@ -89,7 +122,8 @@ pub(crate) fn fail_semantic_commit(
     failure_message: &str,
 ) -> Result<()> {
     conn.execute(
-        "UPDATE semantic_commits SET state = 'failed', failure_message = ?1
+        "UPDATE semantic_commits SET state = 'failed',
+         failure_message = COALESCE(failure_message || ': ', '') || ?1
          WHERE commit_version = ?2 AND state = 'pending'",
         params![failure_message, commit_version],
     )?;

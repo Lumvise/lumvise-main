@@ -426,6 +426,241 @@ fn a_removed_project_is_empty_and_returns_completely_when_imported_again() {
     assert_eq!(host.selected().elements.len(), elements / 2);
 }
 
+fn removed_projects_route(
+    host: &SharedImportHost,
+    native_interaction: bool,
+    body: Option<Value>,
+) -> (String, Value) {
+    let response = crate::app::http_router::route_http_request(
+        &host.app,
+        HttpRequest {
+            native_interaction,
+            method: if body.is_some() { "POST" } else { "GET" }.into(),
+            path: crate::app::removed_projects::REMOVED_PROJECTS_ENDPOINT.into(),
+            query: Default::default(),
+            authorization: Some("Bearer removal-test".into()),
+            body: serde_json::to_vec(&body).unwrap(),
+        },
+    );
+    let body = serde_json::from_slice(response.buffered_bytes().unwrap()).unwrap();
+    (response.status.to_string(), body)
+}
+
+/// Rows in the shapes the plugins store, each naming one project in a different place.
+fn plugin_rows(root: &str, id: &str) -> Vec<(&'static str, &'static str, String, Value)> {
+    let pending = |kind: &str, request: Value| json!({"state": "pending", "publication": {"kind": kind, "request": request}});
+    let batch = json!({"batch": {"project_root": root}, "citations": []});
+    let transfer = json!({"publication": {"project_root": root}, "completion": {}});
+    let index_key = format!("p:{}:vector-rebuild-manifest:1", hex::encode(root));
+    let (knowledge, semantic) = ("builtin.knowledge", "builtin.semantic");
+    vec![
+        (
+            semantic,
+            "semantic_index_logs",
+            format!("log-{id}"),
+            json!({"project_root": root}),
+        ),
+        (
+            semantic,
+            "semantic_search_index_state",
+            index_key,
+            json!(["element"]),
+        ),
+        (
+            semantic,
+            "semantic_retention_preferences",
+            id.into(),
+            json!({}),
+        ),
+        (
+            knowledge,
+            "knowledge_publications",
+            format!("batch-{id}"),
+            pending("document_batch", batch),
+        ),
+        (
+            knowledge,
+            "knowledge_publications",
+            format!("move-{id}"),
+            pending("artifact_transfer", transfer),
+        ),
+        (
+            knowledge,
+            "knowledge_publications",
+            format!("done-{id}"),
+            json!({"scope": {"project_id": id}}),
+        ),
+    ]
+}
+
+fn stored_plugin_rows(local: &LocalPersistence) -> Vec<String> {
+    let tables = plugin_rows("", "")
+        .into_iter()
+        .map(|(plugin, table, ..)| (plugin, table))
+        .collect::<std::collections::BTreeSet<_>>();
+    let mut keys = tables
+        .into_iter()
+        .flat_map(|(plugin, table)| plugin_table_rows(local, plugin, table))
+        .collect::<Vec<_>>();
+    keys.sort();
+    keys
+}
+
+#[test]
+fn a_person_deletes_the_history_of_a_removed_project_and_can_import_it_again() {
+    let local = Arc::new(LocalPersistence::in_memory().unwrap());
+    let folder = checkout();
+    let host = SharedImportHost::new(local.clone(), "client-a");
+    host.import(folder.path()).unwrap();
+    let elements = host.selected().elements.len();
+    let rows = plugin_rows(PROJECT, &project_id_of(&local));
+    let other_rows = plugin_rows("/another-project", "another-id");
+    for (plugin_id, table_name, row_key, value) in rows.iter().chain(&other_rows).cloned() {
+        for operation in [
+            RelationalOperation::EnsurePluginDataTable {
+                plugin_id: plugin_id.into(),
+                table_name: table_name.into(),
+                schema: json!({}),
+            },
+            RelationalOperation::PutPluginData {
+                plugin_id: plugin_id.into(),
+                table_name: table_name.into(),
+                row_key,
+                value,
+            },
+        ] {
+            RelationalPersistence::execute(
+                local.as_ref(),
+                operation,
+                &InvocationControl::sixty_seconds(),
+            )
+            .unwrap();
+        }
+    }
+    assert_eq!(remove_project(&host).0, "200 OK");
+    let project = removed_projects_route(&host, true, None).1["projects"][0].clone();
+    let input = json!({"projectRoot": PROJECT, "projectId": project["projectId"]});
+    host.import(folder.path()).unwrap();
+    let (status, body) = removed_projects_route(&host, true, Some(input.clone()));
+    assert_eq!(status, "500 Internal Server Error", "{body}");
+    std::fs::write(folder.path().join("a.rs"), "fn a() { let value = 9; }\n").unwrap();
+    host.import(folder.path()).unwrap();
+    assert_eq!(
+        host.selected().elements.len(),
+        elements,
+        "a refusal keeps the checkpoint"
+    );
+
+    assert_eq!(remove_project(&host).0, "200 OK");
+    // Agents hold the bridge credential, but are not a person in the app.
+    assert_eq!(
+        removed_projects_route(&host, false, None).0,
+        "403 Forbidden"
+    );
+    let (_, listed) = removed_projects_route(&host, true, None);
+    assert_eq!(listed["projects"][0]["projectRoot"], PROJECT);
+    assert_eq!(
+        removed_projects_route(&host, false, Some(input.clone())).0,
+        "403 Forbidden"
+    );
+    assert_eq!(removed_projects_route(&host, true, None).1, listed);
+    let (status, body) = removed_projects_route(&host, true, Some(input));
+    assert_eq!(status, "200 OK", "{body}");
+    assert_eq!(body["deletedRows"], listed["projects"][0]["storedRows"]);
+    assert_eq!(body["remainingRows"], 0);
+    assert_eq!(
+        removed_projects_route(&host, true, None).1["projects"],
+        json!([])
+    );
+    let mut kept = other_rows.into_iter().map(|row| row.2).collect::<Vec<_>>();
+    kept.sort();
+    assert_eq!(stored_plugin_rows(&local), kept);
+
+    host.import(folder.path()).unwrap();
+    assert_eq!(host.selected().elements.len(), elements);
+}
+
+#[test]
+fn an_import_during_a_history_deletion_fails_and_leaves_nothing_behind() {
+    let local = Arc::new(LocalPersistence::in_memory().unwrap());
+    let folder = checkout();
+    let host = SharedImportHost::new(local.clone(), "client-a");
+    host.import(folder.path()).unwrap();
+    let elements = host.selected().elements.len();
+    assert_eq!(remove_project(&host).0, "200 OK");
+    let project_id = project_id_of(&local);
+    // The app stopped right after the first step of a deletion.
+    let first_step = SemanticOperation::DeleteRemovedProjectHistory {
+        project_root: PROJECT.into(),
+        project_id: project_id.clone(),
+    };
+    SemanticPersistence::execute(
+        local.as_ref(),
+        first_step,
+        &InvocationControl::sixty_seconds(),
+    )
+    .unwrap();
+    host.import(folder.path()).unwrap_err();
+    assert!(!checkpoint_rows(&local).is_empty());
+
+    let input = json!({"projectRoot": PROJECT, "projectId": project_id});
+    let (status, body) = removed_projects_route(&host, true, Some(input));
+    assert_eq!(status, "200 OK", "{body}");
+    assert!(checkpoint_rows(&local).is_empty());
+    host.import(folder.path()).unwrap();
+    assert_eq!(host.selected().elements.len(), elements);
+}
+
+/// Rows can outlive their producer pin, for example after an older version removed the project.
+#[test]
+fn deleting_history_clears_checkpoints_that_no_pin_names() {
+    let local = Arc::new(LocalPersistence::in_memory().unwrap());
+    let folder = checkout();
+    let host = SharedImportHost::new(local.clone(), "client-a");
+    host.import(folder.path()).unwrap();
+    let project_id = project_id_of(&local);
+    crate::index_publication::forget_project_checkouts(local.clone(), "another-id").unwrap();
+    assert!(!checkpoint_rows(&local).is_empty());
+    crate::index_publication::forget_project_checkouts(local.clone(), &project_id).unwrap();
+    assert!(checkpoint_rows(&local).is_empty());
+}
+
+fn project_id_of(local: &LocalPersistence) -> String {
+    let identity = SemanticPersistence::execute(
+        local,
+        SemanticOperation::ProjectIdentity {
+            project_root: PROJECT.into(),
+        },
+        &InvocationControl::sixty_seconds(),
+    );
+    let SemanticResult::ProjectIdentity(identity) = identity.unwrap() else {
+        panic!("expected a project identity")
+    };
+    identity.project_id
+}
+
+fn checkpoint_rows(local: &LocalPersistence) -> Vec<String> {
+    plugin_table_rows(local, "app.index-publication", "source-publications")
+}
+
+fn plugin_table_rows(local: &LocalPersistence, plugin_id: &str, table_name: &str) -> Vec<String> {
+    let page = RelationalPersistence::execute(
+        local,
+        RelationalOperation::PagePluginData {
+            plugin_id: plugin_id.into(),
+            table_name: table_name.into(),
+            key_prefix: None,
+            after_key: None,
+            limit: 1000,
+        },
+        &InvocationControl::sixty_seconds(),
+    );
+    let RelationalResult::PluginDataPage(page) = page.unwrap() else {
+        panic!("expected plugin rows")
+    };
+    page.rows.into_iter().map(|row| row.row_key).collect()
+}
+
 #[test]
 fn every_checkout_of_a_removed_project_can_import_again() {
     let local = Arc::new(LocalPersistence::in_memory().unwrap());

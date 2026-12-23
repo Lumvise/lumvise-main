@@ -43,7 +43,10 @@ impl SemanticStorage<'_> {
         &self,
         request: &SemanticRevisionRecoveryRequest,
     ) -> Result<SemanticRevisionRecoveryReceipt> {
-        let prepare = |graph: &IndexedGraph| self.prepare_integrity_recovery(graph, request);
+        let prepare = |graph: &IndexedGraph| {
+            require_no_history_deletion(graph, &request.project_root)?;
+            self.prepare_integrity_recovery(graph, request)
+        };
         let initial = self.graph.plan(&prepare)?;
         if initial.value().rows.is_none() {
             return Ok(initial.into_parts().1.receipt);

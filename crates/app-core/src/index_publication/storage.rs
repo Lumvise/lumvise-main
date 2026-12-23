@@ -214,13 +214,62 @@ pub(crate) fn forget_checkout(
     relational: Arc<dyn RelationalPersistence>,
     producer_selection_id: &str,
 ) -> Result<()> {
+    let digest = producer_selection_id.trim_start_matches(PRODUCER_PREFIX);
+    forget_rows(relational, format!("{digest}/"))
+}
+
+/// Forgets every checkout and source route of a deleted project, also those whose producer
+/// pin is already gone. A left-over checkpoint would make a later import conflict.
+pub(crate) fn forget_project_checkouts(
+    relational: Arc<dyn RelationalPersistence>,
+    project_id: &str,
+) -> Result<()> {
+    let control = InvocationControl::sixty_seconds();
+    let mut after_key = None;
+    loop {
+        let result = relational.execute(
+            RelationalOperation::PagePluginData {
+                plugin_id: OWNER.into(),
+                table_name: TABLE.into(),
+                key_prefix: None,
+                after_key,
+                limit: 1,
+            },
+            &control,
+        )?;
+        let RelationalResult::PluginDataPage(page) = result else {
+            return Err(invalid_checkpoint(TABLE, "a portable plugin row page"));
+        };
+        let Some(first) = page.rows.into_iter().next() else {
+            return Ok(());
+        };
+        let Some((digest, _)) = first.row_key.split_once('/') else {
+            return Err(invalid_checkpoint(first.row_key, "a checkpoint row key"));
+        };
+        let rows = CheckpointRows {
+            relational: relational.clone(),
+            prefix: format!("{digest}/"),
+            invocations: IndexPublicationInvocations::AppOwned,
+        };
+        let owner = match rows.get::<CheckpointHeader>("header", &control)? {
+            Some(header) => Some(header.binding.project_id),
+            None => rows
+                .get::<IndexCheckoutBinding>("binding", &control)?
+                .map(|binding| binding.project_id),
+        };
+        if owner.as_deref() == Some(project_id) {
+            forget_rows(relational.clone(), rows.prefix)?;
+        }
+        // '0' follows '/', so this skips the remaining rows of this checkout.
+        after_key = Some(format!("{digest}0"));
+    }
+}
+
+fn forget_rows(relational: Arc<dyn RelationalPersistence>, prefix: String) -> Result<()> {
     let control = InvocationControl::sixty_seconds();
     let rows = CheckpointRows {
         relational,
-        prefix: format!(
-            "{}/",
-            producer_selection_id.trim_start_matches(PRODUCER_PREFIX)
-        ),
+        prefix,
         invocations: IndexPublicationInvocations::AppOwned,
     };
     rows.ensure(&control)?;

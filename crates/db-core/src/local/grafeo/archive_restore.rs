@@ -1,6 +1,6 @@
 //! Atomic local activation of shared-policy archive reconciliation through the existing publication owner.
 use super::graph_rows::{self, RevisionProjection, VectorReplacePlan};
-use super::revision_rows::PreparedRevisionRows;
+use super::revision_rows::{PreparedRevisionRows, require_no_history_deletion};
 use super::semantic_storage::SemanticStorage;
 use crate::local::grafeo::indexed_graph::IndexedGraph;
 use crate::local::sql::{artifact_blobs::put_archived_blob, commits::begin_semantic_commit_after};
@@ -75,6 +75,7 @@ impl SemanticStorage<'_> {
         incoming: &SemanticRevisionState,
         now: i64,
     ) -> Result<PreparedArchiveRestore> {
+        require_no_history_deletion(graph, &incoming.project_root)?;
         let before = self.load_revisions(graph, &incoming.project_root)?;
         let after = before.state.merge_archive(incoming, now)?;
         let (element_vectors, artifact_vectors) = prepare_archive_vectors(graph, archive, &after)?;

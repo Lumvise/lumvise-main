@@ -74,6 +74,14 @@ pub enum SemanticOperation {
         plan: crate::SemanticRevisionRetentionPlan,
         policy: crate::SemanticRevisionRetentionPolicy,
     },
+    /// Lists local projects that were removed but whose history is still stored.
+    RemovedProjects,
+    /// Permanently deletes one bounded batch of a removed project's history. Repeat until
+    /// `remaining_rows` is 0. Refused while records are selected, cited or live.
+    DeleteRemovedProjectHistory {
+        project_root: String,
+        project_id: String,
+    },
     /// Creates and atomically publishes one complete validated PZ snapshot.
     CreatePzSnapshot {
         project_root: String,
@@ -351,6 +359,8 @@ pub enum SemanticResult {
     RevisionHistory(crate::SemanticRevisionState),
     RevisionRetentionPlan(crate::SemanticRevisionRetentionPlan),
     RevisionRetention(crate::SemanticRevisionRetentionReceipt),
+    RemovedProjects(Vec<crate::RemovedProject>),
+    RemovedProjectHistoryDeletion(crate::RemovedProjectHistoryDeletion),
     SyncStructure(SemanticBatchSyncReport),
     SyncPartition(SemanticBatchSyncReport),
     Element(Option<SemanticElement>),
