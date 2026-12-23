@@ -4,6 +4,8 @@ use crate::index_publication::{IndexSourceBase, IndexSourceCheckout};
 use sha2::{Digest, Sha256};
 use std::sync::OnceLock;
 
+const BINARY_FILES_SAVE_INTERVAL: Duration = Duration::from_secs(600);
+
 pub(super) fn prepare_checkout(
     service: &ProjectFolderImportService,
     session: &mut ProjectImportSession,
@@ -85,6 +87,54 @@ pub(super) fn remember_settled(
         session.settled_scan = Some(scan);
     }
     Ok(())
+}
+
+/// Hands the saved facts to this session's first scan; later scans know more themselves.
+pub(super) fn restore_binary_files(
+    session: &mut ProjectImportSession,
+    route: &str,
+    control: &InvocationControl,
+) {
+    if session.binary_files_restored {
+        return;
+    }
+    let Some(checkout) = &session.source_checkout else {
+        return;
+    };
+    match checkout.binary_files(control) {
+        Ok(Some(files)) => {
+            session.indexer.restore_binary_files(files);
+            session.binary_files_restored = true;
+        }
+        Ok(None) => {}
+        // Only costs reading them again.
+        Err(error) => {
+            tracing::warn!(event = "project_binary_files_not_loaded", project_root = route, %error);
+        }
+    }
+}
+
+/// An outdated row only costs the next app start some reading, so a file that changes all
+/// the time must not rewrite the row every few seconds.
+pub(super) fn remember_binary_files(
+    session: &mut ProjectImportSession,
+    route: &str,
+    control: &InvocationControl,
+) {
+    if session
+        .binary_files_saved
+        .is_some_and(|saved| saved.elapsed() < BINARY_FILES_SAVE_INTERVAL)
+    {
+        return;
+    }
+    if let Some(files) = session.indexer.changed_binary_files()
+        && let Some(checkout) = &session.source_checkout
+    {
+        session.binary_files_saved = Some(Instant::now());
+        if let Err(error) = checkout.remember_binary_files(&files, control) {
+            tracing::warn!(event = "project_binary_files_not_saved", project_root = route, %error);
+        }
+    }
 }
 
 fn settled_scan_identity(

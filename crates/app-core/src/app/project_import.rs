@@ -77,6 +77,9 @@ pub(crate) struct ProjectImportSession {
     document_converter: Arc<lumvise_project_indexer::DocumentConverter>,
     refresh_retry: Option<RefreshRetry>,
     settled_scan: Option<String>,
+    /// Whether scans may have skipped files on the word of an earlier app run.
+    binary_files_restored: bool,
+    binary_files_saved: Option<Instant>,
 }
 
 /// First wait before a failed project is refreshed again; doubles per

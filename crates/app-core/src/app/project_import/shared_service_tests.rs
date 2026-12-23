@@ -1155,6 +1155,70 @@ fn a_restarted_refresh_reads_files_only_after_something_changed() {
     }
 }
 
+#[cfg(unix)]
+#[test]
+fn a_restarted_refresh_reads_only_changed_photos() {
+    let root = checkout();
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("shared.sqlite");
+    let start =
+        || SharedImportHost::new(Arc::new(LocalPersistence::open(&path).unwrap()), "client");
+    let import = |host: &SharedImportHost, existing_only| {
+        let service = host.app.plugin_host_services.project_import_service();
+        let input = refresh_input(root.path(), PROJECT);
+        service
+            .import_native_via(host.publisher.clone(), input, existing_only)
+            .unwrap_or_else(|error| {
+                let body = error.buffered_bytes().unwrap();
+                panic!("the import failed: {}", String::from_utf8_lossy(body))
+            })["filesScanned"]
+            .clone()
+    };
+    let digest = |host: &SharedImportHost, path: &str| {
+        let elements = host.selected().elements;
+        let photo = elements.iter().find(|element| element.path == path);
+        photo.unwrap().metadata["indexer_metadata"]["source_digest_sha256"].clone()
+    };
+    let write = |name: &str, bytes: &[u8]| std::fs::write(root.path().join(name), bytes).unwrap();
+    write("one.jpg", b"\xff\0one");
+    write("two.jpg", b"\xff\0two");
+    let host = start();
+    host.import(root.path()).unwrap();
+    let old = digest(&host, "two.jpg");
+    drop(host);
+
+    // A new time without new content publishes nothing, so one scan is all there is.
+    let touch = || write("a.rs", b"fn a() {}\n");
+    touch();
+    let host = start();
+    assert_eq!(import(&host, true), 2, "both code files, no photo");
+    assert_eq!(import(&host, false), 4, "an explicit import reads all");
+    drop(host);
+
+    touch();
+    let host = start();
+    let service = host.app.plugin_host_services.project_import_service();
+    let refresh = json!({"folderPath":root.path(),"projectRoot":PROJECT});
+    let mut refresh: service::FolderImportInput = serde_json::from_value(refresh).unwrap();
+    refresh.existing_only = true;
+    let control = InvocationControl::sixty_seconds();
+    service
+        .schedule(refresh, "native-human", host.publisher.clone(), &control)
+        .ok()
+        .expect("a started refresh");
+    assert_eq!(import(&host, false), 4, "also when it joins a refresh");
+    drop((service, host));
+
+    write("two.jpg", b"\xff\0new");
+    let host = start();
+    assert_eq!(
+        import(&host, true),
+        2,
+        "the second scan knows the new photo"
+    );
+    assert_ne!(digest(&host, "two.jpg"), old);
+}
+
 #[test]
 fn a_refresh_reports_that_a_running_import_kept_it_from_scanning() {
     let host = SharedImportHost::new(Arc::new(LocalPersistence::in_memory().unwrap()), "client");

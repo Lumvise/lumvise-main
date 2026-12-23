@@ -146,8 +146,8 @@ fn metadata_stamp(metadata: &Metadata) -> Option<FileStamp> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
+        // Without the device: an external disk can get another number after a restart.
         let fields = [
-            metadata.dev(),
             metadata.ino(),
             metadata.len(),
             metadata.mtime() as u64,

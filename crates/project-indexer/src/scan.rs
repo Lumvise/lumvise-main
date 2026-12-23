@@ -4,8 +4,10 @@ use crate::source::{invalid, validate_path};
 use crate::{
     ParsedFile, ProjectFileParser, ProjectSource, ScanError, ScanScope, SourceEntry, SourceKind,
 };
+mod binary_files;
 mod reads;
 mod recovery;
+pub use binary_files::BinaryFiles;
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
@@ -145,6 +147,8 @@ pub struct ProjectIndexer<S, P> {
     unparsed_paths: BTreeSet<String>,
     references: ReferenceIndex,
     snapshot_acknowledged: bool,
+    binary_files: BinaryFiles,
+    binary_files_changed: bool,
 }
 
 impl<S: ProjectSource, P: ProjectFileParser> ProjectIndexer<S, P> {
@@ -159,6 +163,8 @@ impl<S: ProjectSource, P: ProjectFileParser> ProjectIndexer<S, P> {
             unparsed_paths: BTreeSet::new(),
             references: ReferenceIndex::default(),
             snapshot_acknowledged: false,
+            binary_files: BinaryFiles::default(),
+            binary_files_changed: false,
         }
     }
 
@@ -172,6 +178,18 @@ impl<S: ProjectSource, P: ProjectFileParser> ProjectIndexer<S, P> {
     /// Example: use a full scan until `indexer.has_inventory_baseline()` is true.
     pub fn has_inventory_baseline(&self) -> bool {
         self.snapshot_acknowledged
+    }
+
+    /// Lets the next scan skip binary files whose stamp is still the same.
+    /// Example: restore what `changed_binary_files` returned before the app closed.
+    pub fn restore_binary_files(&mut self, files: BinaryFiles) {
+        self.binary_files = files;
+        self.binary_files_changed = false;
+    }
+
+    /// The binary files known now, or `None` when nothing changed since the last call.
+    pub fn changed_binary_files(&mut self) -> Option<BinaryFiles> {
+        std::mem::take(&mut self.binary_files_changed).then(|| self.binary_files.clone())
     }
 
     /// Lists the project without reading any file. An equal digest means that no accepted
@@ -234,6 +252,7 @@ impl<S: ProjectSource, P: ProjectFileParser> ProjectIndexer<S, P> {
         scan.inventory_failure_count = failures.len();
         if matches!(scope, ScanScope::Full) {
             scan.inventory_digest = digest_inventory(&entries, &failures);
+            self.binary_files_changed |= self.binary_files.retain_listed(&entries);
         }
         scan.failures = failures;
         self.prepare_entries(&entries, &mut scan, invalidated_paths, resilient, progress)?;

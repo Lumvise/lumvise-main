@@ -100,22 +100,29 @@ impl<S: ProjectSource, P: ProjectFileParser> ProjectIndexer<S, P> {
     }
 
     fn prepare_entry(
-        &self,
+        &mut self,
         entry: SourceEntry,
         scan: &mut PreparedProjectScan,
         invalidated_paths: &BTreeSet<String>,
     ) -> Result<Option<PendingFile>, ScanError> {
-        let old = self.files.get(&entry.path);
+        let old = self.files.get(&entry.path).cloned();
         let invalidated = invalidated_paths.contains(&entry.path);
         if !invalidated {
-            if let Some(old) = old.filter(|old| freshness_matches(old, &entry)) {
+            if let Some(old) = old.as_ref().filter(|old| freshness_matches(old, &entry)) {
                 if scan.full_snapshot {
                     scan.retain(Arc::clone(old), true);
                 }
                 return Ok(None);
             }
         }
-        let (file, bytes) = self.read_entry(entry, old.map(Arc::as_ref), &mut scan.metrics)?;
+        let known = (!invalidated).then(|| self.binary_files.recall(&entry));
+        let (file, bytes) = if let Some(file) = known.flatten() {
+            (file, None)
+        } else {
+            let read = self.read_entry(entry, old.as_deref(), &mut scan.metrics)?;
+            self.binary_files_changed |= self.binary_files.remember(&read.0);
+            read
+        };
         let changed = invalidated
             || old.is_none_or(|old| old.entry.kind != file.entry.kind || old.digest != file.digest);
         Ok(Some(PendingFile {

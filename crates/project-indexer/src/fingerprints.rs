@@ -7,6 +7,17 @@ mod waveform;
 use std::path::Path;
 
 const MAX_TEXT_FINGERPRINT_BYTES: usize = 1_000_000;
+/// Algorithms for binary content. Rename one when its result changes, so that saved
+/// fingerprints are computed again.
+const BINARY_ALGORITHMS: [&str; 7] = [
+    "text-token-simhash-fp1-v1",
+    "file-byte-window-fp1-v1",
+    "image-dhash-fp1-v1",
+    "image-byte-window-fp1-v1",
+    "audio-waveform-fp1-v1",
+    "audio-byte-window-fp1-v1",
+    "video-byte-window-fp1-v1",
+];
 
 /// Existing semantic matching fingerprint and its declared algorithm.
 /// Example: use `file.fingerprint.as_ref().map(|value| &value.encoded)` for projection.
@@ -27,6 +38,17 @@ impl SourceFingerprint {
             text.as_bytes(),
             "text-token-simhash-fp1-v1",
         )
+    }
+
+    /// A saved fingerprint of binary content, unless this build computes it differently.
+    pub(crate) fn restore(encoded: &str, algorithm: &str) -> Option<Self> {
+        let algorithm = BINARY_ALGORITHMS
+            .into_iter()
+            .find(|known| *known == algorithm)?;
+        Some(Self {
+            encoded: encoded.into(),
+            algorithm,
+        })
     }
 
     /// Computes a file fingerprint from bytes already read by the scanner.

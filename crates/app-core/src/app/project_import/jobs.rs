@@ -313,12 +313,16 @@ fn spawn_import_preparation(
     service: &Arc<ProjectFolderImportService>,
     job: &ImportJob,
     state: &mut ImportState,
-    session: ProjectImportSession,
+    mut session: ProjectImportSession,
 ) -> Result<(), HttpResponse> {
     let (sender, receiver) = mpsc::channel();
     let service = service.clone();
     let mut input = job.input.clone();
     input.existing_only = !job.explicit.load(Ordering::Acquire);
+    if !input.existing_only && session.binary_files_restored {
+        // An explicit import reads every file itself.
+        session = service::import_session(&job.root, session.document_converter.clone())?;
+    }
     let cancel = job.cancel.clone();
     let progress = job.progress.clone();
     let route = job.route.clone();
@@ -382,6 +386,9 @@ fn observe_import_source(
         && revisions::is_settled(session, &before, &control)?
     {
         return Ok(ImportSourcePreparation::Unchanged);
+    }
+    if input.existing_only && !session.indexer.has_inventory_baseline() {
+        revisions::restore_binary_files(session, route, &control);
     }
     Ok(ImportSourcePreparation::Scan(before, scope))
 }
@@ -725,7 +732,9 @@ fn acknowledge_import_job(
         .prepared
         .take()
         .ok_or_else(|| import_state_unavailable("prepared import"))?;
-    if prepared.more_chunks {
+    if prepared.more_chunks
+        || (prepared.session.binary_files_restored && job.explicit.load(Ordering::Acquire))
+    {
         // Keep the scanner's old baseline until every durable path chunk and caller update lands.
         prepared
             .session
@@ -739,6 +748,7 @@ fn acknowledge_import_job(
             .indexer
             .commit(scan)
             .map_err(service::scan_failure)?;
+        revisions::remember_binary_files(&mut prepared.session, &job.route, execution.control);
         if let Err(error) =
             revisions::remember_settled(&mut prepared.session, inventory, execution.control)
         {

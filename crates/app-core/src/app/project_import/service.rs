@@ -315,6 +315,8 @@ pub(super) fn import_session(
         source_checkout: None,
         refresh_retry: None,
         settled_scan: None,
+        binary_files_restored: false,
+        binary_files_saved: None,
     })
 }
 

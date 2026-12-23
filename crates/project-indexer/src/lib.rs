@@ -36,7 +36,7 @@ pub use references::{
     DefinitionSite, ReferenceFileUpdate, ReferenceTarget, ResolvedLink, ResolvedReference,
 };
 
-pub use scan::{PreparedProjectScan, ProjectIndexer, ScanMetrics, ScannedFile};
+pub use scan::{BinaryFiles, PreparedProjectScan, ProjectIndexer, ScanMetrics, ScannedFile};
 pub use search_text::element_search_text;
 pub use session::{ProjectIndexingSession, ProjectUpdateReport, SemanticIndexPublisher};
 pub use source::{

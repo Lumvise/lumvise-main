@@ -551,3 +551,58 @@ fn another_project_indexer_cannot_acknowledge_the_preparation() {
     );
     assert!(second.prepare(ScanScope::Full).unwrap().needs_publication());
 }
+
+#[test]
+fn a_new_indexer_reads_only_binary_files_whose_stamp_changed() {
+    let source = FakeProjectSource::default();
+    let put = |path: &str, stamp, bytes: &[u8]| {
+        source
+            .0
+            .borrow_mut()
+            .files
+            .insert(path.into(), (stamp, bytes.to_vec()));
+    };
+    let new_indexer = || ProjectIndexer::new(source.clone(), FakeLanguageParser::default());
+    let read = || std::mem::take(&mut source.0.borrow_mut().reads);
+    source.put("a.rs", 1, "code");
+    put("same.jpg", 1, b"\xff\0same");
+    put("same.bin", 1, b"text with a \0 byte");
+    put("edited.jpg", 1, b"\xff\0old");
+    put("lost.jpg", 1, b"\xff\0lost");
+    put("gone.jpg", 1, b"\xff\0gone");
+    let mut first = new_indexer();
+    let scan = first.prepare(ScanScope::Full).unwrap();
+    first.commit(scan).unwrap();
+    let saved = serde_json::to_string(&first.changed_binary_files().unwrap()).unwrap();
+    assert!(!saved.contains("a.rs"), "parsed files are always read");
+    assert_eq!(first.changed_binary_files(), None, "nothing new to save");
+
+    put("edited.jpg", 2, b"\xff\0new");
+    source.0.borrow_mut().files.remove("gone.jpg");
+    let restored = |saved: &str| {
+        let mut indexer = new_indexer();
+        indexer.restore_binary_files(serde_json::from_str(saved).unwrap());
+        indexer
+    };
+    let mut second = restored(&saved);
+    read();
+    let scan = second
+        .prepare_resilient_invalidating(ScanScope::Full, &["lost.jpg".into()].into(), |_| Ok(()))
+        .unwrap();
+    assert_eq!(read(), ["a.rs", "edited.jpg", "lost.jpg"]);
+    let everything_read = new_indexer().prepare(ScanScope::Full).unwrap();
+    assert_eq!(
+        scan.changed_files().collect::<Vec<_>>(),
+        everything_read.changed_files().collect::<Vec<_>>()
+    );
+    let current = serde_json::to_string(&second.changed_binary_files().unwrap()).unwrap();
+    assert!(!current.contains("gone.jpg"));
+
+    read();
+    let other_algorithm = current.replace("fp1-v1", "fp1-v0");
+    restored(&other_algorithm).prepare(ScanScope::Full).unwrap();
+    assert_eq!(
+        read(),
+        ["a.rs", "edited.jpg", "lost.jpg", "same.bin", "same.jpg"]
+    );
+}

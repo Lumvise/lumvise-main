@@ -5,6 +5,7 @@ use lumvise_db_core::{
     RelationalPersistence, SemanticPartition, SemanticRecordKind, SemanticRecordRef,
     SemanticRevisionPublicationReceipt, SemanticRevisionRecordHeader,
 };
+use lumvise_project_indexer::BinaryFiles;
 use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -12,6 +13,7 @@ use std::{
 };
 
 const SETTLED_SCAN_KEY: &str = "settled-scan";
+const BINARY_FILES_KEY: &str = "binary-files";
 
 pub(crate) struct IndexSourceCheckout {
     journal: IndexPublicationJournal,
@@ -127,6 +129,21 @@ impl IndexSourceCheckout {
         control: &InvocationControl,
     ) -> Result<()> {
         let row = self.journal.rows.put(SETTLED_SCAN_KEY, &scan)?;
+        self.journal.rows.apply(vec![row], control)
+    }
+
+    /// What this checkout's scans learned about binary files; see `remember_binary_files`.
+    pub(crate) fn binary_files(&self, control: &InvocationControl) -> Result<Option<BinaryFiles>> {
+        self.journal.rows.get(BINARY_FILES_KEY, control)
+    }
+
+    /// Lets a scan after the next app start skip binary files that did not change.
+    pub(crate) fn remember_binary_files(
+        &self,
+        files: &BinaryFiles,
+        control: &InvocationControl,
+    ) -> Result<()> {
+        let row = self.journal.rows.put(BINARY_FILES_KEY, files)?;
         self.journal.rows.apply(vec![row], control)
     }
 
