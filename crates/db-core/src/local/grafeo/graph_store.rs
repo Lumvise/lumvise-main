@@ -1,7 +1,7 @@
 use super::element_lookup::SemanticElementLookup;
 use super::graph_reads::{CommittedGraph, GrafeoResult};
 use super::path_index::ElementPathIndex;
-use crate::local::grafeo::indexed_graph::IndexedGraph;
+use crate::local::grafeo::indexed_graph::{IndexedGraph, ScannedEntries};
 use crate::{
     DbError, Result, SemanticElement, SemanticGraphProjection, SemanticGraphProjectionRequest,
 };
@@ -10,9 +10,9 @@ use grafeo_common::utils::error::TransactionError;
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, OnceLock, RwLock, Weak};
+use std::sync::{Arc, Mutex, RwLock, Weak};
 use std::thread::{JoinHandle, ThreadId};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 /// Owns the shared graph state; dropping it waits for any background checkpoint.
 pub(crate) struct GraphStore(Arc<GraphState>);
@@ -20,8 +20,9 @@ pub(crate) struct GraphStore(Arc<GraphState>);
 pub(crate) struct GraphState {
     /// Lets a commit hand its background checkpoint an owning handle.
     weak_self: Weak<GraphState>,
-    /// Set once by the lazy initializer (or at construction for a pre-opened graph).
-    database: OnceLock<Arc<IndexedGraph>>,
+    /// Set by the lazy initializer (or at construction); replaced when loaded data is released.
+    database: RwLock<Option<Arc<IndexedGraph>>>,
+    loaded_data: Mutex<LoadedData>,
     initializer: Option<GraphInitializer>,
     /// True once every startup step has finished; the fast path never locks.
     ready: AtomicBool,
@@ -70,7 +71,24 @@ pub(crate) struct GraphState {
 pub(crate) struct GraphInitializer {
     pub(crate) open: Box<dyn Fn() -> Result<IndexedGraph> + Send + Sync>,
     pub(crate) after_open: Box<dyn Fn(&GraphStore) -> Result<()> + Send + Sync>,
+    /// Opens the same file again after its loaded data was released; no startup work.
+    pub(crate) reopen: Box<dyn Fn(ScannedEntries) -> Result<IndexedGraph> + Send + Sync>,
 }
+
+/// When the graph was last used and last checked; decides when its loaded data is released.
+struct LoadedData {
+    last_access: Instant,
+    last_check: Instant,
+}
+
+/// Grafeo keeps every block it reads until the file closes, so touching a few thousand old
+/// revision rows holds gigabytes. Past this size the next access after a quiet moment reopens.
+/// Grafeo reports about half of what these many small values really occupy.
+const RELEASE_ABOVE_BYTES: usize = 512 << 20;
+const RELEASE_AFTER_QUIET: Duration = Duration::from_secs(1);
+/// How long a release waits for operations that already use the graph.
+const RELEASE_USERS_WAIT: Duration = Duration::from_secs(1);
+const RELEASE_INTERVAL: Duration = Duration::from_secs(300);
 
 /// Lets `GraphState::read` surface a failed lazy open through the caller's own `Result`.
 pub(crate) trait GraphReadOutcome {
@@ -208,9 +226,11 @@ impl GraphStore {
         let ready = database.is_some();
         Self(Arc::new_cyclic(|weak_self| GraphState {
             weak_self: weak_self.clone(),
-            database: database
-                .map(|database| OnceLock::from(Arc::new(database)))
-                .unwrap_or_default(),
+            database: RwLock::new(database.map(Arc::new)),
+            loaded_data: Mutex::new(LoadedData {
+                last_access: Instant::now(),
+                last_check: Instant::now(),
+            }),
             initializer,
             ready: AtomicBool::new(ready),
             init_gate: Mutex::new(()),
@@ -308,21 +328,102 @@ impl GraphState {
 
     /// Returns the open graph, running the startup initializer on first use.
     pub(crate) fn snapshot(&self) -> Result<Arc<IndexedGraph>> {
-        self.database().map(Arc::clone)
-    }
-
-    fn database(&self) -> Result<&Arc<IndexedGraph>> {
         if !self.ready.load(Ordering::Acquire) {
             self.initialize()?;
         }
-        Ok(self.opened())
+        if self.release_due() {
+            self.schedule_maintenance(Self::run_release);
+        }
+        match self.current() {
+            Some(graph) => Ok(graph),
+            // Reopening failed after a release; the initializer opens the file again.
+            None => {
+                self.initialize()?;
+                Ok(self.opened())
+            }
+        }
+    }
+
+    fn current(&self) -> Option<Arc<IndexedGraph>> {
+        self.database
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
     }
 
     /// For paths that can only run after a graph access already initialized the store.
-    fn opened(&self) -> &Arc<IndexedGraph> {
-        self.database
-            .get()
+    fn opened(&self) -> Arc<IndexedGraph> {
+        self.current()
             .expect("graph accessed before its initializer opened it")
+    }
+
+    fn release_due(&self) -> bool {
+        let mut loaded = lock_ignoring_poison(&self.loaded_data);
+        let quiet = loaded.last_access.elapsed() >= RELEASE_AFTER_QUIET;
+        loaded.last_access = Instant::now();
+        let due = quiet && loaded.last_check.elapsed() >= RELEASE_INTERVAL;
+        if due {
+            loaded.last_check = Instant::now();
+        }
+        due
+    }
+
+    /// Closes and reopens the graph file when more than `above_bytes` are loaded and nobody
+    /// uses the graph; otherwise a later quiet access tries again. Committed data is durable
+    /// before this runs, so a failure costs only the reopen, which the next access repeats.
+    pub(crate) fn release_loaded_data(&self, above_bytes: usize) -> bool {
+        let Some(initializer) = &self.initializer else {
+            return false;
+        };
+        let loaded_bytes = self
+            .current()
+            .map_or(0, |graph| graph.memory_usage().total_bytes);
+        if loaded_bytes <= above_bytes {
+            return false;
+        }
+        // Closing writes the same checkpoint, but it can take half a minute, during which only
+        // this one lets readers continue, and on a full disk the open graph would be lost.
+        // It also fails for an uncertain publication, which only the startup recovery resolves.
+        if let Err(error) = self.checkpoint_published_graph(false) {
+            tracing::warn!(target: "db-core::graph", event = "graph_release_skipped", %error);
+            return false;
+        }
+        // Held across close and open: new accesses wait here instead of seeing a closed graph.
+        let mut slot = self
+            .database
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let Some(graph) = slot.take() else {
+            return false;
+        };
+        // Background work reads almost all the time, so a single attempt would rarely succeed.
+        let waiting = Instant::now();
+        while Arc::strong_count(&graph) > 1 && waiting.elapsed() < RELEASE_USERS_WAIT {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let graph = match Arc::try_unwrap(graph) {
+            Ok(graph) => graph,
+            Err(in_use) => {
+                *slot = Some(in_use);
+                tracing::info!(target: "db-core::graph", event = "graph_release_skipped", reason = "in_use");
+                return false;
+            }
+        };
+        let started = Instant::now();
+        #[cfg(test)]
+        self.work.graph_opens.fetch_add(1, Ordering::SeqCst);
+        let reopened = graph.close_for_reopen().and_then(&initializer.reopen);
+        let success = reopened.is_ok();
+        tracing::info!(target: "db-core::graph", event = "graph_loaded_data_released", loaded_bytes,
+            elapsed_ms = started.elapsed().as_millis() as u64, success);
+        match reopened {
+            Ok(graph) => *slot = Some(Arc::new(graph)),
+            Err(error) => {
+                tracing::error!(target: "db-core::graph", event = "graph_reopen_failed", %error);
+                self.ready.store(false, Ordering::Release);
+            }
+        }
+        success
     }
 
     fn initialize(&self) -> Result<()> {
@@ -347,11 +448,15 @@ impl GraphState {
     }
 
     fn run_initializer(&self, initializer: &GraphInitializer) -> Result<()> {
-        if self.database.get().is_none() {
+        if self.current().is_none() {
             #[cfg(test)]
             self.work.graph_opens.fetch_add(1, Ordering::SeqCst);
             let database = (initializer.open)()?;
-            let _ = self.database.set(Arc::new(database));
+            *self
+                .database
+                .write()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(Arc::new(database));
+            lock_ignoring_poison(&self.loaded_data).last_check = Instant::now();
         }
         let state = self
             .weak_self
@@ -409,7 +514,7 @@ impl GraphState {
         &self,
         read: impl FnOnce(&IndexedGraph) -> Result<R>,
     ) -> Result<R> {
-        let database = self.database()?;
+        let database = self.snapshot()?;
         let wait_started = Instant::now();
         #[cfg(test)]
         self.work
@@ -509,7 +614,7 @@ impl GraphState {
         plan: impl Fn(&IndexedGraph) -> Result<T>,
     ) -> Result<VersionedGraphPlan<T>> {
         const MAX_PLANNING_ATTEMPTS: usize = 2;
-        let database = self.database()?;
+        let database = self.snapshot()?;
         let mut attempts = 0;
 
         loop {
@@ -530,7 +635,8 @@ impl GraphState {
 
     /// Checkpoints a published graph while allowing stable readers to proceed.
     pub(crate) fn checkpoint(&self) -> Result<()> {
-        self.database()?;
+        // Held, so the loaded data is not released meanwhile.
+        let _graph = self.snapshot()?;
         self.join_automatic_checkpoint();
         self.checkpoint_published_graph(false)
     }
@@ -599,9 +705,13 @@ impl GraphState {
             >= checkpoint_threshold(self.graph_entities.load(Ordering::Acquire))
     }
 
-    /// Starts the background checkpoint unless one is already in flight; that
-    /// one re-checks the counter when it finishes.
     fn schedule_automatic_checkpoint(&self) {
+        self.schedule_maintenance(Self::run_automatic_checkpoints);
+    }
+
+    /// Starts `run` on the background thread unless it is already busy; it
+    /// re-checks the checkpoint counter when it finishes.
+    fn schedule_maintenance(&self, run: fn(&Self)) {
         let mut worker = self
             .automatic_checkpoint
             .lock()
@@ -618,7 +728,7 @@ impl GraphState {
         }
         match std::thread::Builder::new()
             .name("grafeo-checkpoint".into())
-            .spawn(move || state.run_automatic_checkpoints())
+            .spawn(move || run(&state))
         {
             Ok(handle) => {
                 worker.running = true;
@@ -629,6 +739,11 @@ impl GraphState {
                 "automatic semantic graph checkpoint thread failed to start"
             ),
         }
+    }
+
+    fn run_release(&self) {
+        self.release_loaded_data(RELEASE_ABOVE_BYTES);
+        self.run_automatic_checkpoints();
     }
 
     fn run_automatic_checkpoints(&self) {
@@ -676,6 +791,10 @@ impl GraphState {
     }
 
     fn automatic_checkpoint(&self) -> bool {
+        // Held, so the loaded data is not released meanwhile.
+        let Some(_graph) = self.current() else {
+            return false;
+        };
         match self.checkpoint_published_graph(true) {
             Ok(()) => true,
             Err(error) => {

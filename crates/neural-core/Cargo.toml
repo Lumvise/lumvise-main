@@ -8,7 +8,7 @@ license.workspace = true
 [features]
 default = []
 assistant-e2e = []
-fastembed = ["dep:fastembed"]
+fastembed = ["dep:fastembed", "dep:ort"]
 kokoros = ["dep:sherpa-onnx"]
 native-voice = ["kokoros", "whisper-rs"]
 native-vector = ["fastembed"]
@@ -19,6 +19,7 @@ base64 = "0.22"
 dirs.workspace = true
 libc.workspace = true
 fastembed = { workspace = true, optional = true }
+ort = { workspace = true, optional = true }
 lumvise-db-core.workspace = true
 jsonschema = { version = "0.40", default-features = false }
 lumvise-resource-routing.workspace = true

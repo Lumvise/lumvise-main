@@ -753,3 +753,83 @@ fn absent_element_deletion_cleans_abort_tombstone_without_source_event_or_repeat
     sync(&db, vec![section(FP)]);
     assert_eq!(status(begin(&db, &spec())).state, State::Open);
 }
+
+#[test]
+fn an_edited_element_leaves_no_text_vector_of_its_old_version() {
+    let db = LocalPersistence::in_memory().unwrap();
+    let first = publish(&db, "first", section(FP));
+    assert_eq!(first, "section");
+    store_complete(&db, &[1.0, 0.0]);
+    assert_eq!(text_vector_nodes(&db), 1);
+
+    let edited = publish(
+        &db,
+        "edit",
+        section("fp1:000000000000000b:000000000000000b"),
+    );
+    assert_ne!(edited, first, "the edit is a new revision");
+    assert_eq!(text_vector_nodes(&db), 0);
+}
+
+/// Publishes `element` as the working version and returns its accepted id.
+fn publish(db: &LocalPersistence, operation_id: &str, element: SemanticElement) -> String {
+    let SemanticResult::ProjectIdentity(identity) = execute(
+        db,
+        SemanticOperation::ProjectIdentity {
+            project_root: ROOT.into(),
+        },
+    )
+    .unwrap() else {
+        panic!("expected project identity");
+    };
+    let SemanticResult::RevisionSelection(head) = execute(
+        db,
+        SemanticOperation::RevisionSelection {
+            project_root: ROOT.into(),
+            selection_id: "working".into(),
+        },
+    )
+    .unwrap() else {
+        panic!("expected the working selection");
+    };
+    let publication = crate::SemanticRevisionPublication {
+        operation_id: operation_id.into(),
+        producer_base: None,
+        project_root: ROOT.into(),
+        project_id: identity.project_id,
+        selection_id: "working".into(),
+        source_context: "local".into(),
+        expected: head.map(|head| head.expectation).unwrap_or_default(),
+        structure: Some(crate::SemanticRevisionStructure {
+            partition: None,
+            elements: vec![element],
+            relationships: vec![],
+        }),
+        artifacts: vec![],
+        removed_artifact_ids: vec![],
+        source_anchor: None,
+    };
+    let SemanticResult::RevisionPublication(crate::SemanticRevisionPublicationOutcome::Accepted(
+        receipt,
+    )) = execute(db, SemanticOperation::PublishRevisions(publication)).unwrap()
+    else {
+        panic!("expected an accepted revision");
+    };
+    receipt.remaps[0].accepted.record_id.clone()
+}
+
+fn text_vector_nodes(db: &LocalPersistence) -> usize {
+    db.core
+        .storage_manager()
+        .semantic_storage()
+        .graph
+        .read_open(|graph| {
+            graph
+                .find_nodes_by_property("semantic_element_id", &grafeo::Value::from("section"))
+                .unwrap()
+                .into_iter()
+                .filter_map(|id| graph.get_node(id).unwrap())
+                .filter(|node| node.has_label("SemanticElementTextVector"))
+                .count()
+        })
+}

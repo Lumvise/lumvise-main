@@ -22,6 +22,7 @@ pub(crate) struct RevisionProjection {
     dirty: Vec<(SemanticElement, ChangeDisposition)>,
     inherited: Vec<crate::SemanticRevisionAssociation>,
     working: Vec<working::WorkingArtifactProjection>,
+    replaced_text_vectors: Vec<NodeId>,
     project_root: String,
 }
 
@@ -255,6 +256,18 @@ impl RevisionProjection {
                 .map(|row| &row.record),
         );
         let flags = Self::complete_flags(flags, candidates, &selected, &records);
+        // Every edit replaces the elements of a file, so their content vectors would pile up.
+        let mut replaced_text_vectors = Vec::new();
+        for flag in &flags {
+            if !flag.selected && flag.record.kind == SemanticRecordKind::Element {
+                replaced_text_vectors.extend(node_ids_by_label_and_property(
+                    database,
+                    "SemanticElementTextVector",
+                    SEMANTIC_ELEMENT_ID_PROPERTY,
+                    &flag.record.record_id,
+                )?);
+            }
+        }
         Ok(Self {
             nodes,
             inserts,
@@ -263,6 +276,7 @@ impl RevisionProjection {
             dirty,
             inherited,
             working,
+            replaced_text_vectors,
             project_root: state.project_root.clone(),
         })
     }
@@ -309,6 +323,9 @@ impl RevisionProjection {
             if let Some(artifact) = &insert.artifact {
                 link_revision_artifact(graph, &self.nodes, artifact)?;
             }
+        }
+        for vector in self.replaced_text_vectors {
+            graph.delete_node(vector)?;
         }
         for update in self.working {
             update.apply(graph, &self.nodes)?;
@@ -578,16 +595,21 @@ pub(crate) fn prepare_revision_body_collection(
     let mut nodes = BTreeSet::new();
     for record in records {
         nodes.extend(existing_projection_node(database, record, root)?);
-        let (label, property) = match record.kind {
-            SemanticRecordKind::Element => ("SemanticElementNameVector", "semantic_element_id"),
-            SemanticRecordKind::Artifact => ("SemanticArtifactVector", "artifact_id"),
+        let (labels, property): (&[_], _) = match record.kind {
+            SemanticRecordKind::Element => (
+                &["SemanticElementNameVector", "SemanticElementTextVector"],
+                "semantic_element_id",
+            ),
+            SemanticRecordKind::Artifact => (&["SemanticArtifactVector"], "artifact_id"),
         };
-        nodes.extend(node_ids_by_label_and_property(
-            database,
-            label,
-            property,
-            &record.record_id,
-        )?);
+        for label in labels {
+            nodes.extend(node_ids_by_label_and_property(
+                database,
+                label,
+                property,
+                &record.record_id,
+            )?);
+        }
     }
     Ok(nodes.into_iter().collect())
 }

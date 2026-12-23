@@ -231,7 +231,6 @@ fn matching_element(graph: &IndexedGraph, spec: &Spec) -> Result<bool> {
         semantic_element_by_id_selective(graph, &spec.key.semantic_element_id)?.is_some_and(
             |element| {
                 element.project_root == spec.key.project_root
-                    && element.element_kind == "html_section"
                     && element.content_fingerprint.as_deref()
                         == Some(spec.content_fingerprint.as_str())
             },
@@ -293,7 +292,7 @@ fn prepare_begin(graph: &IndexedGraph, spec: &Spec, now: i64) -> Result<ReceiptW
     if !matching_element(graph, spec)? {
         return Err(DbError::invalid_value(
             &spec.key.semantic_element_id,
-            "current html_section in requested project with matching full content fingerprint",
+            "current element in requested project with matching full content fingerprint",
         ));
     }
     let receipt = open_receipt(graph, spec, now)?;

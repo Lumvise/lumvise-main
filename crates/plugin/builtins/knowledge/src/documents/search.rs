@@ -147,7 +147,7 @@ pub(super) fn search(
     let embedding = crate::search::query_embedding(&text, context);
     let query = Query {
         text: text.trim().to_lowercase(),
-        embedding: embedding.as_deref(),
+        embedding: embedding.as_ref().map(|query| query.vector.as_slice()),
         project_root: request.project_root.as_deref(),
         kind: request.document_kind,
         include_inactive: request.include_inactive,

@@ -174,6 +174,10 @@ impl DbCore {
                     .expire_text_vector_generations()
                 }
             }),
+            reopen: Box::new({
+                let graph_path = graph_path.clone();
+                move |entries| reopen_graph_database(&graph_path, entries)
+            }),
         });
         graph.remember_published_commit(latest_published_revision.0, latest_published_revision.1);
         Ok(Self {
@@ -606,6 +610,15 @@ fn open_graph_database(
     })?;
     timed_startup_phase("semantic_indexes", || configure_semantic_indexes(&graph))?;
     Ok(IndexedGraph::with_scanned(graph, scanned))
+}
+
+/// Opens an already prepared file again, reusing its lookup entries.
+fn reopen_graph_database(path: &Path, entries: ScannedEntries) -> Result<IndexedGraph> {
+    let _startup_lock = super::grafeo::compaction::lock_graph_startup(path)?;
+    let graph = GrafeoDB::with_config(graph_config(path))
+        .map_err(|error| crate::DbError::Grafeo(error.to_string()))?;
+    configure_semantic_indexes(&graph)?;
+    Ok(IndexedGraph::with_scanned(graph, Some(entries)))
 }
 
 /// Every committed transaction is durable on return: the WAL fsyncs once per

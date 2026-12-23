@@ -13,7 +13,8 @@ impl GraphState {
     /// Reuses active roots until the graph changes, including rolled-back writes.
     /// For example, repeated ProjectRoots operations scan only on the first read.
     pub(crate) fn project_roots(&self) -> Result<Vec<String>> {
-        self.snapshot()?;
+        // Held, so the loaded data is not released meanwhile.
+        let _graph = self.snapshot()?;
         // Keep revision and snapshot aligned without changing roots' visibility after SQL failure.
         let _reader = self.graph_gate.read().unwrap_or_else(|p| p.into_inner());
         let revision = self.revision.load(Ordering::Acquire);

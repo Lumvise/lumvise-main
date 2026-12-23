@@ -292,6 +292,29 @@ impl VectorEmbedder for FastEmbedText2VectorEngine {
     }
 }
 
+/// Gives all ONNX models of this process one small pool of sleeping threads. By default each model
+/// gets one busy-waiting thread per core, which costs about ten times the CPU per text on a busy
+/// machine. Only the first configuration counts, so call this before any model is loaded.
+pub fn configure_inference_threads() -> Result<()> {
+    const THREADS: usize = 4;
+    let configured = ort::environment::GlobalThreadPoolOptions::default()
+        .with_intra_threads(THREADS)
+        .and_then(|options| options.with_spin_control(false))
+        .map(|options| ort::init().with_global_thread_pool(options).commit());
+    match configured {
+        Ok(true) => Ok(()),
+        Ok(false) => Err(thread_pool_failure("ONNX Runtime was already configured")),
+        Err(error) => Err(thread_pool_failure(&error.to_string())),
+    }
+}
+
+fn thread_pool_failure(message: &str) -> NeuralError {
+    NeuralError::ProviderFailed {
+        provider_id: "fastembed".to_string(),
+        message: format!("inference thread pool: {message}"),
+    }
+}
+
 fn validate_config(config: &FastEmbedText2VectorConfig) -> Result<()> {
     require_non_empty(&config.engine_id, "non-empty FastEmbed engine id")?;
     require_non_empty(&config.model_id, "non-empty FastEmbed model id")

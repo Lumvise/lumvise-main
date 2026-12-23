@@ -24,7 +24,8 @@ impl GraphState {
         publish: impl FnOnce(&GraphPublication<'_>) -> Result<R>,
     ) -> Result<R> {
         // Initialize before taking any gate: startup publishes through these gates itself.
-        self.snapshot()?;
+        // Held, so no release can close the graph and require a second initialization.
+        let _graph = self.snapshot()?;
         let (admission, writer) = self.acquire_publication_gate();
         let publication = GraphPublication {
             store: self,

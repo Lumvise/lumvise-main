@@ -197,6 +197,13 @@ impl ModelRuntimeAdapter for AppCoreModelRuntimeAdapter {
     }
 }
 
+pub(super) fn configure_inference_threads() {
+    #[cfg(feature = "native-vector")]
+    if let Err(error) = lumvise_neural_core::text2vector::configure_inference_threads() {
+        tracing::warn!(%error, "inference_threads_not_configured");
+    }
+}
+
 #[cfg(feature = "native-vector")]
 fn activate_vector(
     app: &AppCore,

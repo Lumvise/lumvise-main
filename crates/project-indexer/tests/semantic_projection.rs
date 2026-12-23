@@ -310,3 +310,57 @@ fn markdown_headings_project_as_children_and_grammarless_text_stays_whole() {
             .any(|element| element.semantic_element_name == "data.table")
     );
 }
+
+#[test]
+fn native_headings_cover_their_section_and_keep_their_identity_when_the_body_changes() {
+    let project = |text: &str| {
+        let root = tempfile::tempdir().unwrap();
+        fs::write(root.path().join("guide.md"), text).unwrap();
+        let source = FilesystemProjectSource::open(root.path()).unwrap();
+        let scan = ProjectIndexer::new(source, TreeSitterProjectParser::default())
+            .prepare(ScanScope::Full)
+            .unwrap();
+        // One logical root, so ids are comparable between the two versions.
+        let mut projection =
+            SemanticIndexProjection::new(Path::new("/workspace/guide"), "mcp-1").unwrap();
+        let mut headings = projection.project(&scan).unwrap().semantic_elements;
+        headings.retain(|element| element.semantic_element_type == "heading");
+        headings
+    };
+    let text = "Title\n=====\n\nIntro.\n\n  ## Setup\n\nSteps.\n\nDetail\n------\n\n> # Quoted\n\nMore.\n\n# End\nBye.\n";
+    let before = project(text);
+    let spans: Vec<_> = before
+        .iter()
+        .map(|heading| {
+            (
+                heading.semantic_element_name.trim(),
+                heading.start_line,
+                heading.end_line,
+            )
+        })
+        .collect();
+    assert_eq!(
+        spans,
+        [
+            ("Title", Some(1), Some(16)),
+            ("Setup", Some(6), Some(9)),
+            ("Detail", Some(10), Some(16)),
+            ("End", Some(17), Some(18)),
+        ]
+    );
+    assert_eq!(
+        before[1].parent_element_id.as_ref(),
+        Some(&before[0].semantic_element_id)
+    );
+
+    let after = project(&text.replace("Steps.", "Other steps."));
+    let changed: Vec<_> = before
+        .iter()
+        .zip(&after)
+        .map(|(old, new)| {
+            assert_eq!(old.semantic_element_id, new.semantic_element_id);
+            old.content_fingerprint != new.content_fingerprint
+        })
+        .collect();
+    assert_eq!(changed, [true, true, false, false]);
+}

@@ -252,6 +252,73 @@ fn concurrent_first_graph_access_opens_the_graph_once() {
 }
 
 #[test]
+fn releasing_loaded_data_waits_for_users_and_keeps_every_commit() {
+    let fixture = RecoveryCheckpointFixture::new();
+    let db = DbCore::open(&fixture.database_path).unwrap();
+    assert_recovered_element(&db);
+    let reader = db.graph.snapshot().unwrap();
+    assert!(!db.graph.release_loaded_data(0), "a reader still uses it");
+    assert!(
+        !db.graph.release_loaded_data(usize::MAX),
+        "little is loaded"
+    );
+    assert_eq!(db.graph.graph_opens(), 1);
+    std::thread::scope(|scope| {
+        scope.spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            drop(reader);
+        });
+        assert!(db.graph.release_loaded_data(0), "short reads only delay it");
+    });
+
+    let rename = |path: &str| {
+        let storage = db.storage_manager().semantic_storage();
+        let mut element = storage.element("crash-file").unwrap().unwrap();
+        element.path = path.into();
+        storage.upsert_element(&element).unwrap();
+    };
+    rename("src/before.rs");
+    std::thread::scope(|scope| {
+        for _ in 0..4 {
+            scope.spawn(|| {
+                for _ in 0..200 {
+                    let storage = db.storage_manager().semantic_storage();
+                    let element = storage.element("crash-file").unwrap().unwrap();
+                    assert_eq!(element.path, "src/before.rs");
+                }
+            });
+        }
+        for _ in 0..200 {
+            db.graph.release_loaded_data(0);
+        }
+    });
+    assert!(db.graph.release_loaded_data(0));
+    rename("src/after.rs");
+    drop(db);
+    let reopened = DbCore::open(&fixture.database_path).unwrap();
+    let storage = reopened.storage_manager().semantic_storage();
+    assert_eq!(
+        storage.element("crash-file").unwrap().unwrap().path,
+        "src/after.rs"
+    );
+}
+
+#[test]
+fn a_failed_reopen_is_repeated_by_the_next_access() {
+    let fixture = RecoveryCheckpointFixture::new();
+    let db = DbCore::open(&fixture.database_path).unwrap();
+    assert_recovered_element(&db);
+    let other_opener = crate::local::grafeo::compaction::lock_graph_startup(
+        &graph_path_for_database(&fixture.database_path),
+    )
+    .unwrap();
+    assert!(!db.graph.release_loaded_data(0), "it was not reopened");
+    assert!(db.graph.checkpoint().is_err(), "the graph is unavailable");
+    drop(other_opener);
+    assert_recovered_element(&db);
+}
+
+#[test]
 #[allow(deprecated)] // Raw store removal is intentional corruption for this regression.
 fn storage_full_deferral_requires_a_readable_graph() {
     let graph = GraphStore::new(GrafeoDB::new_in_memory());

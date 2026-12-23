@@ -1,10 +1,9 @@
 #[cfg(test)]
-use crate::domain::vector_search::{SCORE_CALLS, cosine_score};
-use crate::domain::vector_search::{
-    top_k as rank_vectors, top_k_best_per_id, validate_search_input,
-};
+use crate::domain::vector_search::SCORE_CALLS;
+use crate::domain::vector_search::{cosine_score, validate_search_input};
 use crate::local::grafeo::committed_columns::CommittedPropertyRows;
 use crate::local::grafeo::graph_reads::{CommittedGraph, GrafeoResult, read_in_chunks};
+use crate::local::grafeo::graph_row_projection::expand_vector;
 use crate::local::grafeo::graph_rows::{
     artifact_is_current_in_project, project_member_ids, semantic_element_by_id_selective,
 };
@@ -15,34 +14,36 @@ use grafeo::{NodeId, Snapshot, Value as GrafeoValue};
 #[cfg(test)]
 use std::cell::Cell;
 use std::collections::HashSet;
-use std::sync::Arc;
 
 #[cfg(test)]
 thread_local! { static LOADED_VECTOR_ROWS: Cell<usize> = const { Cell::new(0) }; }
 
-fn top_k(
-    candidates: impl IntoIterator<Item = (NodeId, String, Arc<[f32]>)>,
-    query: &[f32],
-    k: usize,
-) -> Vec<VectorSearchResult> {
-    rank_vectors(
-        candidates.into_iter().map(|(_, id, vector)| (id, vector)),
-        query,
-        k,
-    )
-}
+/// Score, id and the string its caller compares against the current record.
+type Candidate = (f32, String, Option<String>);
 
-/// One result per element: a chunked section scores by its best chunk.
-fn top_k_per_element(
-    candidates: impl IntoIterator<Item = (NodeId, String, Arc<[f32]>)>,
-    query: &[f32],
+/// Exact cosine top-k. Records are checked best first and only until `k` pass, because
+/// loading a record costs far more than scoring its vector. With `one_per_id`, a chunked
+/// element scores by its best chunk that passes.
+fn top_k(
+    mut ranked: Vec<Candidate>,
     k: usize,
-) -> Vec<VectorSearchResult> {
-    top_k_best_per_id(
-        candidates.into_iter().map(|(_, id, vector)| (id, vector)),
-        query,
-        k,
-    )
+    one_per_id: bool,
+    include_record: impl Fn(&str, Option<&str>) -> Result<bool>,
+) -> Result<Vec<VectorSearchResult>> {
+    ranked.sort_unstable_by(|left, right| right.0.total_cmp(&left.0).then(left.1.cmp(&right.1)));
+    let mut results: Vec<VectorSearchResult> = Vec::new();
+    for (score, id, extra) in ranked {
+        if results.len() == k {
+            break;
+        }
+        if one_per_id && results.iter().any(|result| result.id == id) {
+            continue;
+        }
+        if include_record(&id, extra.as_deref())? {
+            results.push(VectorSearchResult { id, score });
+        }
+    }
+    Ok(results)
 }
 
 const ARTIFACT_VECTOR_LABEL: &str = "SemanticArtifactVector";
@@ -75,10 +76,13 @@ impl<'db> SemanticStorage<'db> {
                 "artifact_id",
                 None,
                 (engine_id, model),
+                query,
                 || self.check_active(),
-                |id, _| artifact_is_current_in_project(graph, project_root, id),
             )?;
-            Ok(top_k(candidates, query, k))
+            top_k(candidates, k, false, |id, _| {
+                self.check_active()?;
+                artifact_is_current_in_project(graph, project_root, id)
+            })
         })
     }
 
@@ -108,17 +112,18 @@ impl<'db> SemanticStorage<'db> {
                 "semantic_element_id",
                 None,
                 (engine_id, model),
+                query,
                 || self.check_active(),
-                |id, _| {
-                    Ok(semantic_element_by_id_selective(graph, id)?
-                        .is_some_and(|element| element.project_root == project_root))
-                },
             )?;
-            Ok(top_k(candidates, query, k))
+            top_k(candidates, k, false, |id, _| {
+                self.check_active()?;
+                Ok(semantic_element_by_id_selective(graph, id)?
+                    .is_some_and(|element| element.project_root == project_root))
+            })
         })
     }
 
-    /// Returns the exact cosine top-k `html_section` text vectors in one project.
+    /// Returns the cosine top-k element text vectors in one project.
     ///
     /// A vector is a candidate only while the element is active in `project_root`
     /// and its stored fingerprint equals the element's current fingerprint.
@@ -147,17 +152,18 @@ impl<'db> SemanticStorage<'db> {
                 "semantic_element_id",
                 Some("content_fingerprint"),
                 (engine_id, model),
+                query,
                 || self.check_active(),
-                |id, fingerprint| {
-                    Ok(
-                        semantic_element_by_id_selective(graph, id)?.is_some_and(|element| {
-                            element.project_root == project_root
-                                && element.content_fingerprint.as_deref() == fingerprint
-                        }),
-                    )
-                },
             )?;
-            Ok(top_k_per_element(candidates, query, k))
+            top_k(candidates, k, true, |id, fingerprint| {
+                self.check_active()?;
+                Ok(
+                    semantic_element_by_id_selective(graph, id)?.is_some_and(|element| {
+                        element.project_root == project_root
+                            && element.content_fingerprint.as_deref() == fingerprint
+                    }),
+                )
+            })
         })
     }
 }
@@ -228,16 +234,16 @@ fn managed_project_artifact_ids(
         .collect())
 }
 
-/// `extra_property` is one more string column handed to `include_record` next to the id.
+/// `extra_property` is one more string column returned next to the id.
 fn vector_candidates_from_properties(
     snapshot: &Snapshot,
     node_ids: &[NodeId],
     id_property: &str,
     extra_property: Option<&str>,
     embedding: (&str, Option<&str>),
+    query: &[f32],
     check_active: impl Fn() -> Result<()>,
-    include_record: impl Fn(&str, Option<&str>) -> Result<bool>,
-) -> Result<Vec<(NodeId, String, Arc<[f32]>)>> {
+) -> Result<Vec<Candidate>> {
     let mut keys: Vec<_> = vec![
         id_property.into(),
         "engine_id".into(),
@@ -255,19 +261,15 @@ fn vector_candidates_from_properties(
         .committed_nodes(snapshot, batch)?;
         #[cfg(test)]
         LOADED_VECTOR_ROWS.with(|loaded| loaded.set(loaded.get() + batch.len()));
-        for (&node_id, properties) in batch.iter().zip(&rows) {
-            let Some((id, vector)) = matching_vector_candidate(
+        candidates.extend(rows.iter().filter_map(|properties| {
+            matching_vector_candidate(
                 |key| properties.get(key),
                 id_property,
                 extra_property,
                 embedding,
-                &include_record,
-            )?
-            else {
-                continue;
-            };
-            candidates.push((node_id, id, vector));
-        }
+                query,
+            )
+        }));
     }
     Ok(candidates)
 }
@@ -277,25 +279,26 @@ fn matching_vector_candidate<'row>(
     id_property: &str,
     extra_property: Option<&str>,
     (engine_id, model): (&str, Option<&str>),
-    include_record: impl Fn(&str, Option<&str>) -> Result<bool>,
-) -> Result<Option<(String, Arc<[f32]>)>> {
-    let Some(id) = batch_string(property(id_property)) else {
-        return Ok(None);
-    };
-    let extra = extra_property.and_then(|key| batch_string(property(key)));
+    query: &[f32],
+) -> Option<Candidate> {
+    let id = batch_string(property(id_property))?;
     if batch_string(property("engine_id")).as_deref() != Some(engine_id)
         || batch_string(property("model")).as_deref() != model.or(Some(""))
-        || !include_record(&id, extra.as_deref())?
     {
-        return Ok(None);
+        return None;
     }
-    let Some(GrafeoValue::Vector(vector)) = property(VECTOR_PROPERTY) else {
-        return Ok(None);
+    // Scored here, so a search never holds all vectors of a project at once.
+    let score = |vector: &[f32]| {
+        (vector.len() == query.len() && vector.iter().all(|value| value.is_finite()))
+            .then(|| cosine_score(query, vector))
     };
-    Ok(vector
-        .iter()
-        .all(|value| value.is_finite())
-        .then(|| (id, Arc::clone(vector))))
+    let score = match property(VECTOR_PROPERTY)? {
+        GrafeoValue::Vector(vector) => score(vector),
+        GrafeoValue::Bytes(bytes) => score(&expand_vector(bytes)),
+        _ => None,
+    }?;
+    let extra = extra_property.and_then(|key| batch_string(property(key)));
+    Some((score, id, extra))
 }
 
 fn batch_string(value: Option<&GrafeoValue>) -> Option<String> {
@@ -309,6 +312,7 @@ fn batch_string(value: Option<&GrafeoValue>) -> Option<String> {
 mod tests {
     use super::*;
     use crate::local::grafeo::graph_reads::CommittedGraph;
+    use crate::local::grafeo::graph_row_projection::compact_vector;
     use crate::local::grafeo::graph_rows::{
         artifact_vector_props, insert_artifact_node, string_property, upsert_artifact_vector_node,
     };
@@ -377,6 +381,10 @@ mod tests {
         assert_eq!(SCORE_CALLS.with(Cell::get), 3);
         assert!((results[0].score - 1.0).abs() < 1e-5);
         assert!((results[1].score - 0.993_883_7).abs() < 1e-5);
+        let other_dimension = storage
+            .search_element_name_vectors("/project", &[1.0], 2, "test", None)
+            .unwrap();
+        assert!(other_dimension.is_empty());
         db.graph.read_open(|graph| {
             let node = graph
                 .all_nodes()
@@ -387,6 +395,16 @@ mod tests {
             assert!(matches!(node.get_property(VECTOR_PROPERTY), Some(GrafeoValue::Vector(vector)) if vector.as_ref() == [1.0, 0.0]));
         });
     }
+    #[test]
+    fn compact_vectors_keep_direction_and_survive_another_round() {
+        let vector = [0.031, -0.012, 0.0, 0.007, -0.058];
+        let compact = compact_vector(&vector);
+        assert_eq!(compact.len(), vector.len());
+        assert!(cosine_score(&vector, &expand_vector(&compact)) > 0.9999);
+        assert_eq!(compact_vector(&expand_vector(&compact)), compact);
+        assert_eq!(compact_vector(&[0.0, 0.0]), [0, 0]);
+    }
+
     #[test]
     fn element_vector_searches_load_only_the_searched_projects_rows() {
         let db = crate::local::runtime::DbCore::in_memory().unwrap();
@@ -473,26 +491,19 @@ mod tests {
     }
 
     #[test]
-    fn exact_top_k_scores_each_eligible_candidate_once_and_is_order_stable() {
+    fn exact_top_k_is_order_stable() {
         let mut candidates = (0..2_000)
             .map(|index| {
                 (
-                    NodeId::new(index as u64),
+                    1.0 - (index % 17) as f32 / 100.0,
                     format!("id-{index:04}"),
-                    Arc::<[f32]>::from([1.0, (index % 17) as f32 / 100.0]),
+                    None,
                 )
             })
             .collect::<Vec<_>>();
-        candidates.push((
-            NodeId::new(9_999),
-            "wrong-dimension".into(),
-            Arc::<[f32]>::from([1.0]),
-        ));
-        SCORE_CALLS.with(|calls| calls.set(0));
-        let first = top_k(candidates.clone(), &[1.0, 0.0], 7);
+        let first = top_k(candidates.clone(), 7, false, |_, _| Ok(true)).unwrap();
         candidates.reverse();
-        let second = top_k(candidates, &[1.0, 0.0], 7);
-        assert_eq!(SCORE_CALLS.with(Cell::get), 4_000);
+        let second = top_k(candidates, 7, false, |_, _| Ok(true)).unwrap();
         assert_eq!(first, second);
         assert_eq!(
             first
@@ -506,14 +517,35 @@ mod tests {
     }
 
     #[test]
+    fn records_are_checked_best_first_and_only_until_enough_pass() {
+        let candidate = |id: &str, chunk: &str, distance: f32| {
+            (1.0 - distance, id.to_string(), Some(chunk.to_string()))
+        };
+        let candidates = vec![
+            candidate("far", "current", 0.9),
+            candidate("twice", "current", 0.3),
+            candidate("gone", "stale", 0.0),
+            candidate("twice", "stale", 0.1),
+            candidate("near", "current", 0.4),
+            candidate("twice", "current", 0.2),
+        ];
+        let checked = std::cell::RefCell::new(Vec::new());
+        let results = top_k(candidates, 2, true, |id, chunk| {
+            checked.borrow_mut().push(id.to_string());
+            Ok(chunk == Some("current"))
+        })
+        .unwrap();
+        let ids: Vec<_> = results.iter().map(|result| result.id.as_str()).collect();
+        assert_eq!(ids, ["twice", "near"]);
+        assert_eq!(*checked.borrow(), ["gone", "twice", "twice", "near"]);
+    }
+
+    #[test]
     fn cosine_zero_vectors_are_finite_zero_score_and_ties_sort_by_id() {
         assert_eq!(cosine_score(&[0.0, 0.0], &[1.0, 0.0]), 0.0);
-        let mut candidates = vec![
-            (NodeId::new(1), "z".into(), Arc::<[f32]>::from([1.0, 0.0])),
-            (NodeId::new(2), "a".into(), Arc::<[f32]>::from([1.0, 0.0])),
-        ];
+        let mut candidates = vec![(1.0, "z".into(), None), (1.0, "a".into(), None)];
         candidates.reverse();
-        let results = top_k(candidates, &[1.0, 0.0], 2);
+        let results = top_k(candidates, 2, false, |_, _| Ok(true)).unwrap();
         assert_eq!(results[0].id, "a");
         assert_eq!(results[1].id, "z");
         assert_eq!(results[0].score, results[1].score);

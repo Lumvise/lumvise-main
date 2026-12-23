@@ -15,6 +15,7 @@ mod parser;
 mod projection;
 mod references;
 mod scan;
+mod search_text;
 mod session;
 mod source;
 
@@ -36,6 +37,7 @@ pub use references::{
 };
 
 pub use scan::{PreparedProjectScan, ProjectIndexer, ScanMetrics, ScannedFile};
+pub use search_text::element_search_text;
 pub use session::{ProjectIndexingSession, ProjectUpdateReport, SemanticIndexPublisher};
 pub use source::{
     DocumentLink, FileRead, FileStamp, IndexedDefinition, IndexedReference, ParseStatus,

@@ -9,6 +9,7 @@ struct KnowledgeRegressionBroker {
     fenced_commits: Mutex<Vec<i64>>,
     fail_embeddings: bool,
     fail_family_read: bool,
+    embedding_model: Option<&'static str>,
 }
 
 impl HostCapabilityBroker for KnowledgeRegressionBroker {
@@ -17,7 +18,9 @@ impl HostCapabilityBroker for KnowledgeRegressionBroker {
             if self.fail_embeddings {
                 return Err(host_error("neural.embed", "host_capability_unavailable"));
             }
-            return Ok(regression_embeddings(&request.input));
+            let mut reply = regression_embeddings(&request.input);
+            reply["model"] = json!(self.embedding_model);
+            return Ok(reply);
         }
         if request.capability_id == "storage.semantic"
             && request.input["operation"] == "revision_families"
@@ -165,6 +168,22 @@ fn user_search_merges_reports_context_and_artifacts_and_drops_unrelated_hits() {
             (json!("document"), "frames-context")
         ]
     );
+}
+
+#[test]
+fn a_minilm_score_that_other_models_give_unrelated_notes_is_a_hit() {
+    let workspace = tempfile::tempdir().unwrap();
+    let broker = Arc::new(KnowledgeRegressionBroker {
+        embedding_model: Some("all-minilm-l6-v2"),
+        ..Default::default()
+    });
+    broker
+        .storage
+        .put_knowledge("invoices", "file:billing", "Invoice requirements");
+    let system = regression_system(&workspace, broker);
+    let request = json!({"project_root":"/work/demo", "query":"Which bills are open?"});
+    let reply = invoke_value(&system, SEARCH_EXPORT_ID, request);
+    assert_eq!(reply["results"][0]["artifact_id"], "invoices");
 }
 
 fn seed_read_source(broker: &MemoryStorageBroker) {

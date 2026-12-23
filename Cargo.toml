@@ -37,6 +37,8 @@ interprocess = "2.2"
 windows-sys = { version = "0.61", features = ["Win32_Storage_FileSystem", "Win32_System_SystemInformation", "Win32_Security_Authorization"] }
 chrono = { version = "0.4", features = ["serde"] }
 fastembed = { version = "5.14", default-features = false, features = ["hf-hub-rustls-tls", "ort-download-binaries-rustls-tls"] }
+# The version fastembed pins; used only to configure its shared thread pool.
+ort = { version = "=2.0.0-rc.12", default-features = false, features = ["std"] }
 # `metrics` is the instrumentation facade (no-op until a recorder is installed);
 # `metrics-exporter-prometheus` renders Prometheus text on demand (http exporter
 # feature disabled — the daemon's own HTTP layer serves `/metrics`).
@@ -119,6 +121,16 @@ opt-level = 2
 opt-level = 2
 
 [profile.dev.package.lumvise-app-core]
+opt-level = 2
+
+# Embedding thousands of texts: pooling and tokenizing take a third of the time when unoptimized.
+[profile.dev.package.lumvise-neural-core]
+opt-level = 2
+
+[profile.dev.package.fastembed]
+opt-level = 2
+
+[profile.dev.package.tokenizers]
 opt-level = 2
 
 # Complete semantic snapshots cross this codec on every analysis cache miss.

@@ -145,13 +145,13 @@ impl<'db> SemanticStorage<'db> {
         )
     }
 
-    /// Stores text vectors for `html_section` elements, one per chunk.
+    /// Stores vectors of what elements contain, one per chunk.
     ///
-    /// Each record must name an active `html_section` in `project_root` whose
+    /// Each record must name an active element in `project_root` whose
     /// `content_fingerprint` equals the record's. For each element named, the call
     /// replaces all of its stored text vectors with exactly the chunks given in this
     /// call; a (element, chunk) pair may appear only once. The text is never stored;
-    /// the caller embeds it from the page file and discards it.
+    /// the caller embeds it from the source file and discards it.
     pub fn store_element_text_vectors(
         &self,
         project_root: &str,
@@ -188,13 +188,12 @@ impl<'db> SemanticStorage<'db> {
                     )
                 })?;
             if element.project_root != project_root
-                || element.element_kind != HTML_SECTION_KIND
                 || element.content_fingerprint.as_deref()
                     != Some(stored.content_fingerprint.as_str())
             {
                 return Err(crate::DbError::invalid_value(
                     &stored.semantic_element_id,
-                    "current html section fingerprint matching text vector",
+                    "current element fingerprint matching text vector",
                 ));
             }
             crate::validate_vector_payload(&stored.semantic_element_id, &stored.vector).map_err(
@@ -293,8 +292,6 @@ impl<'db> SemanticStorage<'db> {
         Ok(vector.filter(|vector| vector.source_text == source_text))
     }
 }
-
-const HTML_SECTION_KIND: &str = "html_section";
 
 pub(crate) fn element_name_text(element: &SemanticElement) -> Result<String> {
     let text = element.name.trim();

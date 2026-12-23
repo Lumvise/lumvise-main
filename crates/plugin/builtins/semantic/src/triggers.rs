@@ -59,6 +59,8 @@ pub(crate) fn storage_change(
     for element in elements
         .into_iter()
         .filter(|element| element.lifecycle == "active" && !element.name.trim().is_empty())
+        // Local projects have no name vectors.
+        .filter(|_| !std::path::Path::new(&request.project_root).is_absolute())
     {
         element_records.push((
             element.semantic_element_id.clone(),

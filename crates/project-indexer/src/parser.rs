@@ -153,7 +153,17 @@ impl ProjectFileParser for TreeSitterProjectParser {
                 ..ParsedFile::default()
             });
         }
-        let parsed = self.engine(language)?.extract(path, text, language)?;
+        let mut parsed = self.engine(language)?.extract(path, text, language)?;
+        if language == SyntaxLanguage::Markdown {
+            // A heading in a quote or list item is no outline section and must not end one.
+            parsed.definitions.retain(|heading| {
+                let before = &text[..heading.span.start];
+                before[before.rfind('\n').map_or(0, |line| line + 1)..]
+                    .trim()
+                    .is_empty()
+            });
+            crate::documents::extend_sections(text, &mut parsed.definitions);
+        }
         self.metrics.trees_parsed += 1;
         Ok(parsed)
     }

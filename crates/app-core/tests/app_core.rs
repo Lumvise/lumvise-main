@@ -420,7 +420,7 @@ fn fresh_database_production_persistence_reopens() {
         .expect("compiled-plugin row");
 
     let element = json!({
-        "project_root": "/fresh",
+        "project_root": "lumvise://projects/fresh",
         "semantic_element_id": "fresh-element",
         "semantic_source_id": "source",
         "path": "src/fresh.rs",
@@ -437,7 +437,7 @@ fn fresh_database_production_persistence_reopens() {
         .invoke(request(
             "builtin.semantic",
             "storage.semantic",
-            json!({"operation": "sync_structure", "project_root": "/fresh", "elements": [element], "relationships": []}),
+            json!({"operation": "sync_structure", "project_root": "lumvise://projects/fresh", "elements": [element], "relationships": []}),
         ))
         .expect("semantic graph write");
     broker
@@ -446,10 +446,10 @@ fn fresh_database_production_persistence_reopens() {
             "storage.semantic",
             json!({
                 "operation": "store_element_name_vectors",
-                "project_root": "/fresh",
+                "project_root": "lumvise://projects/fresh",
                 "vectors": [{
                     "semantic_element_id": "fresh-element",
-                    "project_root": "/fresh",
+                    "project_root": "lumvise://projects/fresh",
                     "source_text": "fresh_handler",
                     "vector": {
                         "engine_id": "fresh-engine",
@@ -468,10 +468,10 @@ fn fresh_database_production_persistence_reopens() {
         .invoke(request(
             "builtin.semantic",
             "storage.semantic",
-            json!({"operation": "project_snapshot", "scope": {"project_root": "/fresh"}, "artifact_namespace": null}),
+            json!({"operation": "project_snapshot", "scope": {"project_root": "lumvise://projects/fresh"}, "artifact_namespace": null}),
         ))
         .expect("semantic snapshot read");
-    assert_eq!(snapshot["project_root"], "/fresh");
+    assert_eq!(snapshot["project_root"], "lumvise://projects/fresh");
     assert_eq!(
         snapshot["elements"][0]["semantic_element_id"],
         "fresh-element"
@@ -485,7 +485,7 @@ fn fresh_database_production_persistence_reopens() {
         .invoke(request(
             "builtin.semantic",
             "storage.semantic",
-            json!({"operation": "search_element_name_vectors", "project_root": "/fresh", "query": [1.0, 0.0], "k": 1, "engine_id": "fresh-engine", "model": "fresh-model"}),
+            json!({"operation": "search_element_name_vectors", "project_root": "lumvise://projects/fresh", "query": [1.0, 0.0], "k": 1, "engine_id": "fresh-engine", "model": "fresh-model"}),
         ))
         .expect("semantic vector lookup");
     assert_eq!(vectors["results"][0]["id"], "fresh-element");
@@ -499,7 +499,7 @@ fn fresh_database_production_persistence_reopens() {
         .database()
         .changes_since_revision(
             ChangeHookScope {
-                project_root: "/fresh".into(),
+                project_root: "lumvise://projects/fresh".into(),
                 entity_kinds: Default::default(),
             },
             0,
@@ -533,7 +533,7 @@ fn fresh_database_production_persistence_reopens() {
         .invoke(request(
             "builtin.semantic",
             "storage.semantic",
-            json!({"operation": "project_snapshot", "scope": {"project_root": "/fresh"}, "artifact_namespace": null}),
+            json!({"operation": "project_snapshot", "scope": {"project_root": "lumvise://projects/fresh"}, "artifact_namespace": null}),
         ))
         .expect("reopened semantic snapshot");
     assert_eq!(
@@ -544,7 +544,7 @@ fn fresh_database_production_persistence_reopens() {
         .invoke(request(
             "builtin.semantic",
             "storage.semantic",
-            json!({"operation": "search_element_name_vectors", "project_root": "/fresh", "query": [1.0, 0.0], "k": 1, "engine_id": "fresh-engine", "model": "fresh-model"}),
+            json!({"operation": "search_element_name_vectors", "project_root": "lumvise://projects/fresh", "query": [1.0, 0.0], "k": 1, "engine_id": "fresh-engine", "model": "fresh-model"}),
         ))
         .expect("reopened semantic vector lookup");
     assert_eq!(reopened_vectors["results"][0]["id"], "fresh-element");

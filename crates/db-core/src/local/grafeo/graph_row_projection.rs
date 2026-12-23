@@ -93,8 +93,28 @@ pub(crate) fn element_name_vector_from_node(
 fn vector_property(node: &grafeo_core::graph::lpg::Node) -> Option<Vec<f32>> {
     match node.get_property("vector") {
         Some(GrafeoValue::Vector(vector)) => Some(vector.to_vec()),
+        Some(GrafeoValue::Bytes(bytes)) => Some(expand_vector(bytes)),
         _ => None,
     }
+}
+
+/// One signed byte per dimension, scaled to the largest value: a quarter of the size, and
+/// ranking uses the direction only, so the lost scale does not matter.
+pub(crate) fn compact_vector(vector: &[f32]) -> Vec<u8> {
+    let largest = vector
+        .iter()
+        .fold(f32::MIN_POSITIVE, |largest, value| largest.max(value.abs()));
+    vector
+        .iter()
+        .map(|value| ((value / largest * 127.0).round() as i8).to_ne_bytes()[0])
+        .collect()
+}
+
+pub(crate) fn expand_vector(bytes: &[u8]) -> Vec<f32> {
+    bytes
+        .iter()
+        .map(|byte| f32::from(i8::from_ne_bytes([*byte])))
+        .collect()
 }
 
 pub(crate) fn json_property(node: &grafeo_core::graph::lpg::Node, key: &str) -> Value {
@@ -227,6 +247,11 @@ pub(crate) fn element_text_vector_props(
         ("chunk", GrafeoValue::from(i64::from(stored.chunk))),
     ];
     properties.extend(vector_payload_props(&stored.vector)?);
+    for (name, value) in &mut properties {
+        if *name == "vector" {
+            *value = GrafeoValue::Bytes(compact_vector(&stored.vector.vector).into());
+        }
+    }
     Ok(properties)
 }
 

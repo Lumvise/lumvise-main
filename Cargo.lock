@@ -3620,6 +3620,7 @@ dependencies = [
  "lumvise-db-core",
  "lumvise-resource-routing",
  "metrics",
+ "ort",
  "parking_lot 0.12.5",
  "prost",
  "reqwest",

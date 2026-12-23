@@ -46,6 +46,7 @@ pub fn run_lumvise_app_with_resource_selection(
     launch: impl FnOnce(DesktopAppConfig) -> Result<(), Box<dyn std::error::Error>>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     crate::observability::init();
+    super::managed_models::configure_inference_threads();
     let startup_bridge = Arc::new(PendingDesktopBridge::new());
     let lifecycle_port = Arc::new(PendingDesktopLifecyclePort::default());
     let owner_cell = Arc::new(Mutex::new(Some(owner)));

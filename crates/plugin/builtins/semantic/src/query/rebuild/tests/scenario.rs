@@ -7,7 +7,8 @@ use lumvise_plugin_sdk::HostCallTransport;
 use lumvise_resource_routing::InvocationControl;
 use std::sync::Arc;
 
-pub(super) const ROOT: &str = "/rebuild-scenario";
+/// An online project: local roots get no name vectors.
+pub(super) const ROOT: &str = "lumvise://projects/aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
 pub(super) const PROJECT_A: &str = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
 pub(super) const PROJECT_B: &str = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
 

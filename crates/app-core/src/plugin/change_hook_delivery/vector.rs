@@ -5,27 +5,39 @@ use lumvise_db_core::{
     ArtifactTextVector, ArtifactTextVectorizer, ChangeBatch, SemanticArtifact, SemanticElement,
     TextEmbeddingTask,
 };
+use lumvise_project_indexer::{
+    FilesystemProjectSource, ProjectSource, ScanError, element_search_text, html_section_texts,
+};
+use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
+use std::io::Read;
+use std::path::Path;
 
 const PROGRESS_GROUP_SIZE: usize = 16;
-type StoredVectorWork = (
-    Vec<StoredSemanticElementNameVector>,
-    Vec<StoredArtifactTextVector>,
-);
+/// The indexer extracts nothing from larger files either.
+const MAX_SOURCE_BYTES: u64 = 32 * 1024 * 1024;
 
 struct VectorWork {
-    elements: Vec<SemanticElement>,
+    elements: Vec<ElementText>,
     artifacts: Vec<SemanticArtifact>,
+}
+
+#[derive(Clone)]
+struct ElementText {
+    semantic_element_id: String,
+    /// The content version `text` was read for; `None` when `text` is only the name.
+    content_fingerprint: Option<String>,
+    text: String,
 }
 
 impl PluginEndpoints<'_> {
     pub(super) fn run_vector_hook(
         &self,
-        registration: ChangeHookRegistration,
+        registration: &ChangeHookRegistration,
         vectorizer: &(dyn ArtifactTextVectorizer + Send + Sync),
     ) -> Result<ChangeHookRun> {
         let batch = self.vector_dirty_batch(&registration.hook_name)?;
-        let work = self.vector_work(&registration, &batch)?;
+        let work = self.vector_work(registration, &batch)?;
         let mut run = vector_run(&registration.hook_name, &batch);
         let progress =
             self.compute_and_store_vectors(&registration.scope.project_root, work, vectorizer)?;
@@ -72,8 +84,78 @@ impl PluginEndpoints<'_> {
             .map(|change| change.element_id.clone())
             .collect::<HashSet<_>>();
         let elements = self.vector_elements(&registration.scope.project_root, ids.clone())?;
-        let artifacts = self.vector_artifacts(ids)?;
-        Ok(VectorWork::active(elements, artifacts))
+        let artifacts = active_artifacts(&elements, self.vector_artifacts(ids)?);
+        let elements = elements
+            .into_iter()
+            .filter(|element| element.lifecycle == "active" && !element.name.trim().is_empty())
+            .collect();
+        let root = registration.scope.project_root.as_str();
+        let elements = if Path::new(root).is_absolute() {
+            self.content_texts(root, elements)?
+        } else {
+            elements.into_iter().map(name_text).collect()
+        };
+        Ok(VectorWork {
+            elements,
+            artifacts,
+        })
+    }
+
+    fn content_texts(
+        &self,
+        root: &str,
+        elements: Vec<SemanticElement>,
+    ) -> Result<Vec<ElementText>> {
+        let project = FilesystemProjectSource::open(root).ok();
+        let mut files = BTreeMap::<String, Vec<SemanticElement>>::new();
+        for element in elements {
+            let extraction = &element.metadata["indexer_metadata"]["extraction"];
+            if element.content_fingerprint.is_some() && extraction["status"] != "binary" {
+                files.entry(element.path.clone()).or_default().push(element);
+            }
+        }
+        let mut texts = Vec::new();
+        for (path, elements) in files {
+            let file = self.file_metadata(root, &elements)?;
+            let source = match file["markdown_alias"]["content"].as_str() {
+                // Text of a converted document; converting again is slow.
+                Some(markdown) => Some(markdown.into()),
+                None => project
+                    .as_ref()
+                    .and_then(|project| read_source(project, &path).ok().flatten())
+                    .filter(|source| is_indexed_version(source, &file)),
+            };
+            if let Some(source) = source {
+                texts.extend(file_texts(&source, elements));
+            }
+        }
+        Ok(texts)
+    }
+
+    /// What the indexer stored on the file element that contains `elements`.
+    fn file_metadata(&self, root: &str, elements: &[SemanticElement]) -> Result<Value> {
+        let mut element = elements
+            .iter()
+            .find(|element| element.element_kind == "file")
+            .or(elements.first())
+            .cloned();
+        // The bound only guards against a parent cycle.
+        for _ in 0..256 {
+            let Some(current) = element else { break };
+            if current.element_kind == "file" {
+                return Ok(current.metadata["indexer_metadata"].clone());
+            }
+            let parent = current
+                .parent_element_id
+                .into_iter()
+                .collect::<HashSet<_>>();
+            element = if parent.is_empty() {
+                None
+            } else {
+                self.vector_elements(root, parent)?.pop()
+            };
+        }
+        Ok(Value::Null)
     }
 
     fn vector_elements(&self, root: &str, ids: HashSet<String>) -> Result<Vec<SemanticElement>> {
@@ -125,9 +207,25 @@ impl PluginEndpoints<'_> {
             if index == last {
                 progress.saving();
             }
-            let (names, artifacts) = chunk.stored(vectors);
-            self.store_name_work(root, names)?;
-            self.store_artifact_work(root, artifacts)?;
+            let VectorWork {
+                elements,
+                artifacts,
+            } = chunk;
+            let mut vectors = vectors.into_iter();
+            let element_vectors = vectors.by_ref().take(elements.len()).collect::<Vec<_>>();
+            let elements = elements.into_iter().zip(element_vectors);
+            if Path::new(root).is_absolute() {
+                self.store_content_work(
+                    root,
+                    elements
+                        .filter_map(|item| stored_content(root, item))
+                        .collect(),
+                )?;
+            } else {
+                self.store_name_work(root, elements.map(|item| stored_name(root, item)).collect())?;
+            }
+            let artifacts = artifacts.into_iter().zip(vectors);
+            self.store_artifact_work(root, artifacts.map(stored_artifact).collect())?;
         }
         Ok(Some(progress))
     }
@@ -150,11 +248,68 @@ impl PluginEndpoints<'_> {
         Ok(())
     }
 
+    fn store_content_work(
+        &self,
+        root: &str,
+        mut vectors: Vec<StoredSemanticElementTextVector>,
+    ) -> Result<()> {
+        if vectors.is_empty() {
+            return Ok(());
+        }
+        // Elements changed while embedding arrive again with their new content; storing them
+        // now would fail the whole batch and embed the project from the start again.
+        let ids = vectors
+            .iter()
+            .map(|vector| vector.semantic_element_id.clone())
+            .collect();
+        let current = self
+            .vector_elements(root, ids)?
+            .into_iter()
+            .filter(|element| element.lifecycle == "active")
+            .map(|element| (element.semantic_element_id, element.content_fingerprint))
+            .collect::<HashMap<_, _>>();
+        vectors.retain(|vector| {
+            current.get(&vector.semantic_element_id)
+                == Some(&Some(vector.content_fingerprint.clone()))
+        });
+        if !vectors.is_empty() {
+            self.app.semantic.execute(
+                SemanticOperation::StoreElementTextVectors {
+                    project_root: root.into(),
+                    vectors,
+                },
+                &InvocationControl::sixty_seconds(),
+            )?;
+        }
+        Ok(())
+    }
+
     fn store_artifact_work(
         &self,
         root: &str,
-        vectors: Vec<StoredArtifactTextVector>,
+        mut vectors: Vec<StoredArtifactTextVector>,
     ) -> Result<()> {
+        if vectors.is_empty() {
+            return Ok(());
+        }
+        // As for elements: notes edited or deleted while embedding arrive again by themselves.
+        let owners = vectors
+            .iter()
+            .map(|vector| vector.semantic_element_id.clone())
+            .collect();
+        let current = self.vector_artifacts(owners)?;
+        let current = current
+            .iter()
+            .map(|artifact| (artifact.artifact_id.as_str(), artifact))
+            .collect::<HashMap<_, _>>();
+        vectors.retain(|vector| {
+            current
+                .get(vector.artifact_id.as_str())
+                .is_some_and(|artifact| {
+                    artifact.semantic_element_id == vector.semantic_element_id
+                        && artifact_text(artifact) == Some(vector.source_text.as_str())
+                })
+        });
         if vectors.is_empty() {
             return Ok(());
         }
@@ -182,28 +337,16 @@ fn vector_run(name: &str, batch: &ChangeBatch) -> ChangeHookRun {
 }
 
 impl VectorWork {
-    fn active(elements: Vec<SemanticElement>, artifacts: Vec<SemanticArtifact>) -> Self {
-        let artifacts = active_artifacts(&elements, artifacts);
-        let elements = elements
-            .into_iter()
-            .filter(|element| element.lifecycle == "active" && !element.name.trim().is_empty())
-            .collect();
-        Self {
-            elements,
-            artifacts,
-        }
-    }
-
     fn texts(&self) -> Vec<&str> {
         self.elements
             .iter()
-            .map(|element| element.name.trim())
+            .map(|element| element.text.as_str())
             .chain(self.artifacts.iter().filter_map(artifact_text))
             .collect()
     }
 
     /// Splits into chunks of at most `HOOK_BATCH_SIZE` elements, each with the
-    /// artifacts it owns; artifacts of unnamed owners trail in a final chunk.
+    /// artifacts it owns; artifacts of owners without a text of their own follow.
     fn into_chunks(mut self) -> Vec<Self> {
         self.elements
             .sort_by(|left, right| left.semantic_element_id.cmp(&right.semantic_element_id));
@@ -226,32 +369,88 @@ impl VectorWork {
                 elements: elements.to_vec(),
             })
             .collect::<Vec<_>>();
-        if !owned.is_empty() {
-            chunks.push(Self {
-                elements: Vec::new(),
-                artifacts: owned.into_values().flatten().collect(),
-            });
-        }
+        let rest = owned.into_values().flatten().collect::<Vec<_>>();
+        chunks.extend(rest.chunks(HOOK_BATCH_SIZE).map(|artifacts| Self {
+            elements: Vec::new(),
+            artifacts: artifacts.to_vec(),
+        }));
         chunks
     }
+}
 
-    fn stored(self, vectors: Vec<ArtifactTextVector>) -> StoredVectorWork {
-        let name_count = self.elements.len();
-        let mut vectors = vectors.into_iter();
-        let names = self
-            .elements
-            .into_iter()
-            .zip(vectors.by_ref().take(name_count))
-            .map(stored_name)
-            .collect();
-        let artifacts = self
-            .artifacts
-            .into_iter()
-            .zip(vectors)
-            .map(stored_artifact)
-            .collect();
-        (names, artifacts)
+fn name_text(element: SemanticElement) -> ElementText {
+    ElementText {
+        text: element.name.trim().into(),
+        semantic_element_id: element.semantic_element_id,
+        content_fingerprint: None,
     }
+}
+
+/// Reads through the indexer's own project boundary; `None` for too large or non-text files.
+fn read_source(
+    project: &FilesystemProjectSource,
+    path: &str,
+) -> std::result::Result<Option<String>, ScanError> {
+    let mut bytes = Vec::new();
+    project.with_file_reader(path, &mut |reader| {
+        reader
+            .take(MAX_SOURCE_BYTES + 1)
+            .read_to_end(&mut bytes)
+            .map(drop)
+            .map_err(|error| ScanError {
+                path: path.into(),
+                reason: error.to_string(),
+            })
+    })?;
+    if bytes.len() as u64 > MAX_SOURCE_BYTES {
+        return Ok(None);
+    }
+    Ok(String::from_utf8(bytes).ok())
+}
+
+/// Line numbers fit only the version that was indexed; a changed file is indexed again anyway.
+fn is_indexed_version(source: &str, file: &Value) -> bool {
+    file["source_digest_sha256"]
+        .as_str()
+        .is_none_or(|digest| digest == hex::encode(Sha256::digest(source)))
+}
+
+fn file_texts(source: &str, elements: Vec<SemanticElement>) -> Vec<ElementText> {
+    let lines = source.lines().collect::<Vec<_>>();
+    let sections = if elements
+        .iter()
+        .any(|item| item.element_kind == "html_section")
+    {
+        html_section_texts(source).unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+    let sections = sections
+        .iter()
+        .map(|section| (section.content_fingerprint.as_str(), section.text.as_str()))
+        .collect::<HashMap<_, _>>();
+    elements
+        .into_iter()
+        .filter_map(|element| {
+            let line = |line: Option<i64>| line.and_then(|line| usize::try_from(line).ok());
+            let search_text = |lines: &[&str], start, end| {
+                let (path, kind) = (&element.path, &element.element_kind);
+                element_search_text(lines, path, kind, element.name.trim(), start, end)
+            };
+            let text = if element.element_kind == "html_section" {
+                // Several sections can share one line, so the text is found by fingerprint.
+                let section = sections.get(element.content_fingerprint.as_deref()?)?;
+                search_text(&[section], 1, 1)?
+            } else {
+                search_text(&lines, line(element.start_line)?, line(element.end_line)?)?
+            };
+            Some(ElementText {
+                semantic_element_id: element.semantic_element_id,
+                content_fingerprint: element.content_fingerprint,
+                text,
+            })
+        })
+        .collect()
 }
 
 fn active_artifacts(
@@ -265,14 +464,13 @@ fn active_artifacts(
         .collect();
     // Removal batches retain artifacts on inactive owners. They remain knowledge,
     // but cannot produce searchable vectors until that owner becomes active again.
-    let artifacts = artifacts
+    artifacts
         .into_iter()
         .filter(|artifact| {
             active_ids.contains(artifact.semantic_element_id.as_str())
                 && artifact_text(artifact).is_some()
         })
-        .collect();
-    artifacts
+        .collect()
 }
 
 fn artifact_text(artifact: &SemanticArtifact) -> Option<&str> {
@@ -285,14 +483,28 @@ fn artifact_text(artifact: &SemanticArtifact) -> Option<&str> {
 }
 
 fn stored_name(
-    (element, vector): (SemanticElement, ArtifactTextVector),
+    root: &str,
+    (element, vector): (ElementText, ArtifactTextVector),
 ) -> StoredSemanticElementNameVector {
     StoredSemanticElementNameVector {
-        source_text: element.name.trim().into(),
+        source_text: element.text,
         semantic_element_id: element.semantic_element_id,
-        project_root: element.project_root,
+        project_root: root.into(),
         vector,
     }
+}
+
+fn stored_content(
+    root: &str,
+    (element, vector): (ElementText, ArtifactTextVector),
+) -> Option<StoredSemanticElementTextVector> {
+    Some(StoredSemanticElementTextVector {
+        semantic_element_id: element.semantic_element_id,
+        project_root: root.into(),
+        content_fingerprint: element.content_fingerprint?,
+        chunk: 0,
+        vector,
+    })
 }
 
 fn stored_artifact(

@@ -58,7 +58,7 @@ impl GraphState {
                 index
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner())
-                    .apply(self.opened(), &touched, &deleted);
+                    .apply(&self.opened(), &touched, &deleted);
             }
         }
         result

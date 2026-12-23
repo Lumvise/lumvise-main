@@ -8,7 +8,7 @@ fn storage_trigger_lazily_indexes_changed_element_and_artifact() {
     let runtime = system(Arc::clone(&broker));
     runtime.install(&installed).expect("install");
     runtime.start(PLUGIN_ID).expect("start");
-    let mut batch = index_batch();
+    let mut batch = online_index_batch();
     batch["semantic_artifacts"] = serde_json::json!([{
         "artifact_id": "parse-source", "semantic_element_id": "fn:parse",
         "artifact_kind": "source", "title": "Parse source",
@@ -27,7 +27,7 @@ fn storage_trigger_lazily_indexes_changed_element_and_artifact() {
                 PLUGIN_ID,
                 SEARCH_EXPORT_ID,
                 serde_json::json!({
-                    "project_root": "/work/demo", "query": "parse semantic graph", "limit": 5
+                    "project_root": ONLINE_ROOT, "query": "parse semantic graph", "limit": 5
                 }),
             )
             .expect("search before trigger"),
@@ -38,7 +38,7 @@ fn storage_trigger_lazily_indexes_changed_element_and_artifact() {
 
     *broker.embed_available.lock().expect("embed switch") = true;
     let element_change = serde_json::json!({
-        "project_root": "/work/demo",
+        "project_root": ONLINE_ROOT,
         "base_revision": 0,
         "target_revision": 1,
         "changed": [{
@@ -58,7 +58,7 @@ fn storage_trigger_lazily_indexes_changed_element_and_artifact() {
     );
 
     let artifact_change = serde_json::json!({
-        "project_root": "/work/demo",
+        "project_root": ONLINE_ROOT,
         "base_revision": 1,
         "target_revision": 2,
         "changed": [{
@@ -87,7 +87,7 @@ fn storage_trigger_lazily_indexes_changed_element_and_artifact() {
                 PLUGIN_ID,
                 SEARCH_EXPORT_ID,
                 serde_json::json!({
-                    "project_root": "/work/demo", "query": "parse semantic graph", "limit": 5
+                    "project_root": ONLINE_ROOT, "query": "parse semantic graph", "limit": 5
                 }),
             )
             .expect("search after trigger"),
@@ -100,7 +100,7 @@ fn storage_trigger_lazily_indexes_changed_element_and_artifact() {
 
     // A trigger for an element that no longer exists is a harmless no-op.
     let stale_change = serde_json::json!({
-        "project_root": "/work/demo",
+        "project_root": ONLINE_ROOT,
         "base_revision": 2,
         "target_revision": 3,
         "changed": [{
@@ -158,19 +158,18 @@ fn storage_trigger_batches_duplicate_mixed_changes_with_bounded_calls() {
         ).expect("batched trigger"),
     );
     assert_eq!(response["acknowledged"], true);
-    assert_eq!(response["processed"], 2);
+    assert_eq!(response["processed"], 1);
     assert_eq!(broker.semantic_operation_count("elements_by_ids"), 1);
     assert_eq!(broker.semantic_operation_count("artifacts_by_ids"), 1);
     assert_eq!(
         broker.semantic_operation_count("store_element_name_vectors"),
-        1
+        0
     );
     assert_eq!(
         broker.semantic_operation_count("store_artifact_text_vectors"),
         1
     );
-    let sizes = broker.embed_batch_sizes();
-    assert_eq!(sizes[sizes.len() - 2..], [1, 1]);
+    assert_eq!(broker.embed_batch_sizes(), [1]);
     runtime.stop(PLUGIN_ID).expect("stop");
 }
 
@@ -187,7 +186,7 @@ fn storage_trigger_batch_failure_is_not_acknowledged() {
             .invoke(
                 PLUGIN_ID,
                 INGEST_EXPORT_ID,
-                broker.observe_fixture(index_batch()),
+                broker.observe_fixture(online_index_batch()),
             )
             .expect("ingest"),
     );
@@ -199,7 +198,7 @@ fn storage_trigger_batch_failure_is_not_acknowledged() {
                 PLUGIN_ID,
                 ELEMENT_TRIGGER_EXPORT_ID,
                 serde_json::json!({
-                    "project_root": "/work/demo", "base_revision": 0, "target_revision": 1,
+                    "project_root": ONLINE_ROOT, "base_revision": 0, "target_revision": 1,
                     "changed": [{"entity_id": "fn:parse", "entity_kind": "semantic_element",
                         "disposition": "upserted"}]
                 }),

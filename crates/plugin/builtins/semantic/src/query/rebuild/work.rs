@@ -186,7 +186,9 @@ fn name_step(
     run: &mut RebuildRun,
     element: &SemanticElement,
 ) -> Result<(), PluginError> {
-    if !element.name.trim().is_empty() {
+    // Local projects search content vectors and exact names, never name vectors.
+    let local = std::path::Path::new(&run.project_root).is_absolute();
+    if !local && !element.name.trim().is_empty() {
         publish_name(context, run, element)?;
     }
     run.progress.names_completed += 1;

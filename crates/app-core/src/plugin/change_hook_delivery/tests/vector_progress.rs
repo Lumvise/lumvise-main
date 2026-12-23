@@ -30,7 +30,7 @@ impl ArtifactTextVectorizer for ObservedBatchVectorizer {
             .unwrap()
             .push(
                 self.activity
-                    .wait_for_changes("/repo", None, std::time::Duration::ZERO),
+                    .wait_for_changes(ONLINE_ROOT, None, std::time::Duration::ZERO),
             );
         if self.malformed {
             return Ok(Vec::new());
@@ -60,7 +60,7 @@ impl lumvise_db_core::SemanticPersistence for ObservingVectorPersistence {
         ) {
             self.publication.lock().unwrap().extend(
                 self.activity
-                    .wait_for_changes("/repo", None, std::time::Duration::ZERO)
+                    .wait_for_changes(ONLINE_ROOT, None, std::time::Duration::ZERO)
                     .entries
                     .unwrap(),
             );
@@ -108,8 +108,8 @@ fn seed_vectors(app: &crate::AppCore) {
     execute(
         app,
         SemanticOperation::SyncStructure {
-            project_root: "/repo".into(),
-            elements: vec![element("Named section")],
+            project_root: ONLINE_ROOT.into(),
+            elements: vec![element_in(ONLINE_ROOT, "element-1", "Named section")],
             relationships: vec![],
         },
     );
@@ -156,7 +156,7 @@ fn worker_reports_actual_batch_progress_then_saving_before_successful_publicatio
         .app
         .plugin_host_services
         .activity()
-        .wait_for_changes("/repo", None, std::time::Duration::ZERO);
+        .wait_for_changes(ONLINE_ROOT, None, std::time::Duration::ZERO);
     assert_eq!(
         final_state.entries.unwrap()[0].status,
         ActivityStatus::Succeeded
@@ -177,7 +177,7 @@ fn malformed_batch_is_failed_without_saving_or_acknowledging_work() {
         .app
         .plugin_host_services
         .activity()
-        .wait_for_changes("/repo", None, std::time::Duration::ZERO);
+        .wait_for_changes(ONLINE_ROOT, None, std::time::Duration::ZERO);
     let entry = &final_state.entries.unwrap()[0];
     assert_eq!(entry.status, ActivityStatus::Failed);
     assert_eq!(entry.progress.as_ref().unwrap().completed, 0);

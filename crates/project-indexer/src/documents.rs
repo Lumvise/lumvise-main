@@ -112,36 +112,37 @@ impl DocumentProvenance {
     }
 }
 
-/// Extend heading declarations over their section body without changing native Markdown parsing.
+/// Extends each heading over its section body, up to the next heading of the same or a higher level.
 pub(crate) fn extend_sections(source: &str, definitions: &mut [crate::IndexedDefinition]) {
     definitions.sort_by_key(|definition| definition.span.start);
+    let line_count = source.lines().count();
     let starts: Vec<_> = definitions
         .iter()
-        .map(|definition| (definition.span.start, heading_level(source, definition)))
+        .map(|definition| {
+            (
+                definition.span.start,
+                definition.start_line,
+                heading_level(source, definition),
+            )
+        })
         .collect();
     for (index, definition) in definitions.iter_mut().enumerate() {
-        let end = starts[index + 1..]
+        let (end, end_line) = starts[index + 1..]
             .iter()
-            .find(|(_, level)| *level <= starts[index].1)
-            .map_or(source.len(), |(start, _)| *start);
+            .find(|(_, _, level)| *level <= starts[index].2)
+            .map_or((source.len(), line_count), |(start, line, _)| {
+                (*start, line - 1)
+            });
         definition.span.end = end;
-        definition.end_line = source[..end].lines().count().max(definition.start_line);
+        definition.end_line = end_line.max(definition.start_line);
     }
 }
 
 fn heading_level(source: &str, definition: &crate::IndexedDefinition) -> usize {
-    let heading = &source[definition.span.start..definition.span.end];
+    let heading = source[definition.span.start..definition.span.end].trim();
     let level = heading.chars().take_while(|ch| *ch == '#').count();
     if level > 0 {
         return level;
     }
-    if heading
-        .lines()
-        .last()
-        .is_some_and(|line| line.trim_start().starts_with('='))
-    {
-        1
-    } else {
-        2
-    }
+    if heading.ends_with('=') { 1 } else { 2 }
 }

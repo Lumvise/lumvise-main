@@ -44,7 +44,7 @@ fn stored_element_ids(app: &crate::AppCore) -> BTreeSet<String> {
     let SemanticResult::ElementVectorSearch(results) = execute(
         app,
         SemanticOperation::SearchElementNameVectors {
-            project_root: "/repo".into(),
+            project_root: ONLINE_ROOT.into(),
             query: vec![8.0, 1.0],
             k: 10_000,
             engine_id: "test-vectorizer".into(),
@@ -60,7 +60,7 @@ fn stored_artifact_ids(app: &crate::AppCore) -> BTreeSet<String> {
     let SemanticResult::ArtifactVectorSearch(results) = execute(
         app,
         SemanticOperation::SearchArtifactTextVectors {
-            project_root: "/repo".into(),
+            project_root: ONLINE_ROOT.into(),
             query: vec![8.0, 1.0],
             k: 10_000,
             engine_id: "test-vectorizer".into(),
@@ -92,9 +92,11 @@ fn one_revision_group_stores_each_chunk_before_the_batch_is_acknowledged() {
         execute(
             &app,
             SemanticOperation::SyncStructure {
-                project_root: "/repo".into(),
+                project_root: ONLINE_ROOT.into(),
                 elements: (0..ELEMENTS)
-                    .map(|number| element_in("/repo", &id(number), &format!("{prefix} {number}")))
+                    .map(|number| {
+                        element_in(ONLINE_ROOT, &id(number), &format!("{prefix} {number}"))
+                    })
                     .collect(),
                 relationships: vec![],
             },

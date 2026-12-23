@@ -11,7 +11,9 @@ pub mod spawned_engine;
 pub mod fastembed_engine;
 
 #[cfg(feature = "fastembed")]
-pub use fastembed_engine::{FastEmbedText2VectorConfig, FastEmbedText2VectorEngine};
+pub use fastembed_engine::{
+    FastEmbedText2VectorConfig, FastEmbedText2VectorEngine, configure_inference_threads,
+};
 pub use request::Text2VectorRequest;
 pub use response::Text2VectorResponse;
 pub use runtime_config::Text2VectorRuntimeConfig;

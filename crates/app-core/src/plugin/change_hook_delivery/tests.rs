@@ -75,7 +75,7 @@ fn unavailable_vectorizer_preserves_pending_work_without_scanning_then_reads_one
     execute(
         &app,
         SemanticOperation::SyncStructure {
-            project_root: "/repo".into(),
+            project_root: ONLINE_ROOT.into(),
             elements: vec![element("queued")],
             relationships: vec![],
         },
@@ -114,7 +114,7 @@ fn idle_cycles_skip_registration_and_empty_vector_lookups_but_acknowledge_change
     execute(
         &app,
         SemanticOperation::SyncStructure {
-            project_root: "/repo".into(),
+            project_root: ONLINE_ROOT.into(),
             elements: vec![element("initial name")],
             relationships: vec![],
         },
@@ -164,7 +164,7 @@ fn idle_cycles_skip_registration_and_empty_vector_lookups_but_acknowledge_change
     execute(
         &app,
         SemanticOperation::SyncStructure {
-            project_root: "/repo".into(),
+            project_root: ONLINE_ROOT.into(),
             elements: vec![element("changed name")],
             relationships: vec![],
         },
@@ -208,7 +208,7 @@ impl ArtifactTextVectorizer for TestVectorizer {
 fn element(name: &str) -> SemanticElement {
     SemanticElement {
         revision_dependencies: Vec::new(),
-        project_root: "/repo".into(),
+        project_root: ONLINE_ROOT.into(),
         semantic_element_id: "element-1".into(),
         semantic_source_id: "source-1".into(),
         path: "src/lib.rs".into(),
@@ -245,6 +245,17 @@ fn execute(app: &crate::AppCore, operation: SemanticOperation) -> SemanticResult
         .expect("semantic operation")
 }
 
+/// Only names are embedded for a root that is not a local folder.
+const ONLINE_ROOT: &str = "lumvise://projects/repo";
+
+fn test_hook_name(root: &str) -> String {
+    let engine = crate::plugin::VectorEngineIdentity {
+        engine_id: "test-vectorizer".into(),
+        model: Some("test-model".into()),
+    };
+    vector_hook_name(&engine, root)
+}
+
 fn vector_run_for(report: &ChangeHookCycleReport) -> &ChangeHookRun {
     report
         .hooks
@@ -259,8 +270,8 @@ fn vector_hook_backfills_reconciles_and_is_idempotent() {
     execute(
         &app,
         SemanticOperation::SyncStructure {
-            project_root: "/repo".into(),
-            elements: vec![element("old name")],
+            project_root: ONLINE_ROOT.into(),
+            elements: vec![element_in(ONLINE_ROOT, "element-1", "old name")],
             relationships: vec![],
         },
     );
@@ -298,7 +309,7 @@ fn vector_hook_backfills_reconciles_and_is_idempotent() {
     let element_search = execute(
         &app,
         SemanticOperation::SearchElementNameVectors {
-            project_root: "/repo".into(),
+            project_root: ONLINE_ROOT.into(),
             query: vec![8.0, 1.0],
             k: 1,
             engine_id: "test-vectorizer".into(),
@@ -311,7 +322,7 @@ fn vector_hook_backfills_reconciles_and_is_idempotent() {
     let artifact_search = execute(
         &app,
         SemanticOperation::SearchArtifactTextVectors {
-            project_root: "/repo".into(),
+            project_root: ONLINE_ROOT.into(),
             query: vec![8.0, 1.0],
             k: 1,
             engine_id: "test-vectorizer".into(),
@@ -337,8 +348,8 @@ fn vector_hook_backfills_reconciles_and_is_idempotent() {
     execute(
         &app,
         SemanticOperation::SyncStructure {
-            project_root: "/repo".into(),
-            elements: vec![element("new name")],
+            project_root: ONLINE_ROOT.into(),
+            elements: vec![element_in(ONLINE_ROOT, "element-1", "new name")],
             relationships: vec![],
         },
     );
@@ -425,8 +436,11 @@ fn removed_owner_keeps_knowledge_without_poisoning_vector_hook() {
     execute(
         &app,
         SemanticOperation::SyncStructure {
-            project_root: "/repo".into(),
-            elements: vec![element("old name"), element_in("/repo", "keeper", "keeper")],
+            project_root: ONLINE_ROOT.into(),
+            elements: vec![
+                element_in(ONLINE_ROOT, "element-1", "old name"),
+                element_in(ONLINE_ROOT, "keeper", "keeper"),
+            ],
             relationships: vec![],
         },
     );
@@ -444,8 +458,8 @@ fn removed_owner_keeps_knowledge_without_poisoning_vector_hook() {
     execute(
         &app,
         SemanticOperation::SyncStructure {
-            project_root: "/repo".into(),
-            elements: vec![element_in("/repo", "keeper", "keeper")],
+            project_root: ONLINE_ROOT.into(),
+            elements: vec![element_in(ONLINE_ROOT, "keeper", "keeper")],
             relationships: vec![],
         },
     );
@@ -453,7 +467,7 @@ fn removed_owner_keeps_knowledge_without_poisoning_vector_hook() {
     let run = report
         .hooks
         .iter()
-        .find(|run| run.hook_name == format!("{VECTOR_HOOK_PREFIX}/repo"))
+        .find(|run| run.hook_name == test_hook_name(ONLINE_ROOT))
         .unwrap();
     assert!(
         run.acknowledged,
@@ -470,7 +484,7 @@ fn removed_owner_keeps_knowledge_without_poisoning_vector_hook() {
     assert_eq!(
         idle.hooks
             .iter()
-            .find(|run| run.hook_name == format!("{VECTOR_HOOK_PREFIX}/repo"))
+            .find(|run| run.hook_name == test_hook_name(ONLINE_ROOT))
             .unwrap()
             .delivered,
         0
@@ -484,8 +498,12 @@ fn one_broken_project_vector_hook_does_not_block_another_projects_delivery() {
     execute(
         &app,
         SemanticOperation::SyncStructure {
-            project_root: "/broken".into(),
-            elements: vec![element_in("/broken", "broken-element", "broken name")],
+            project_root: "lumvise://projects/broken".into(),
+            elements: vec![element_in(
+                "lumvise://projects/broken",
+                "broken-element",
+                "broken name",
+            )],
             relationships: vec![],
         },
     );
@@ -499,8 +517,12 @@ fn one_broken_project_vector_hook_does_not_block_another_projects_delivery() {
     execute(
         &app,
         SemanticOperation::SyncStructure {
-            project_root: "/healthy".into(),
-            elements: vec![element_in("/healthy", "healthy-element", "healthy name")],
+            project_root: "lumvise://projects/healthy".into(),
+            elements: vec![element_in(
+                "lumvise://projects/healthy",
+                "healthy-element",
+                "healthy name",
+            )],
             relationships: vec![],
         },
     );
@@ -516,7 +538,7 @@ fn one_broken_project_vector_hook_does_not_block_another_projects_delivery() {
         .expect("vectorizer");
     app.semantic = Arc::new(FaultInjectingSemanticPersistence {
         inner: Arc::clone(&app.semantic),
-        poisoned_root: "/broken".to_string(),
+        poisoned_root: "lumvise://projects/broken".to_string(),
     });
 
     let report = app
@@ -524,7 +546,7 @@ fn one_broken_project_vector_hook_does_not_block_another_projects_delivery() {
         .run_change_hook_cycle(1)
         .expect("cycle must not abort when one project's hook fails");
 
-    let healthy_hook_name = format!("{VECTOR_HOOK_PREFIX}/healthy");
+    let healthy_hook_name = test_hook_name("lumvise://projects/healthy");
     let healthy_run = report
         .hooks
         .iter()
@@ -533,7 +555,7 @@ fn one_broken_project_vector_hook_does_not_block_another_projects_delivery() {
     assert!(healthy_run.delivered >= 1);
     assert!(healthy_run.acknowledged);
 
-    let broken_hook_name = format!("{VECTOR_HOOK_PREFIX}/broken");
+    let broken_hook_name = test_hook_name("lumvise://projects/broken");
     assert!(
         report
             .hooks
@@ -548,7 +570,7 @@ fn storage_trigger_route_preserves_typed_batch_through_host_invoke_frame() {
     execute(
         &app,
         SemanticOperation::SyncStructure {
-            project_root: "/repo".into(),
+            project_root: ONLINE_ROOT.into(),
             elements: vec![element("batch name")],
             relationships: vec![],
         },
@@ -559,7 +581,7 @@ fn storage_trigger_route_preserves_typed_batch_through_host_invoke_frame() {
         SemanticOperation::RegisterChangeHook {
             hook_name: hook_name.clone(),
             scope: ChangeHookScope {
-                project_root: "/repo".into(),
+                project_root: ONLINE_ROOT.into(),
                 entity_kinds: BTreeSet::from(["function".to_owned()]),
             },
         },
@@ -579,9 +601,9 @@ fn storage_trigger_route_preserves_typed_batch_through_host_invoke_frame() {
         "fixture batch must contain a change"
     );
 
-    let payload = change_hook_payload("/repo", &batch).expect("typed route payload");
+    let payload = change_hook_payload(ONLINE_ROOT, &batch).expect("typed route payload");
     let request = StorageTriggerRequest::from_value(payload.clone()).expect("typed request");
-    assert_eq!(request.project_root, "/repo");
+    assert_eq!(request.project_root, ONLINE_ROOT);
     assert_eq!(request.base_revision, batch.base_revision);
     assert_eq!(request.target_revision, batch.target_revision);
     assert_eq!(request.changed.len(), batch.changed.len());
@@ -646,5 +668,55 @@ fn storage_trigger_route_preserves_typed_batch_through_host_invoke_frame() {
     );
 }
 
+mod content_vectors;
 mod vector_chunks;
 mod vector_progress;
+
+#[test]
+fn hooks_of_a_plugin_that_starts_late_keep_their_position() {
+    let app = crate::AppCore::in_memory().unwrap();
+    execute(
+        &app,
+        SemanticOperation::SyncStructure {
+            project_root: ONLINE_ROOT.into(),
+            elements: vec![element("delivered")],
+            relationships: vec![],
+        },
+    );
+    let export = PublishedBackgroundExport {
+        plugin_id: "late".into(),
+        export_id: "changes".into(),
+        kind: BackgroundExportKind::StorageTrigger {
+            event_kinds: vec![],
+            entity_kinds: vec![],
+            delivery: serde_json::from_value(json!({
+                "max_attempts": 1, "initial_backoff_ms": 1, "max_backoff_ms": 1,
+                "dead_letter_max_entries": 1, "dead_letter_retention_seconds": 1
+            }))
+            .unwrap(),
+        },
+    };
+    let enabled = ["late".to_string()];
+    let endpoints = app.plugin_endpoints();
+    let ensure = |exports: &[PublishedBackgroundExport], enabled: &[String]| {
+        endpoints.ensure_internal_hooks(exports, enabled).unwrap()
+    };
+    let hooks = ensure(std::slice::from_ref(&export), &enabled);
+    let SemanticResult::ChangeHookBatch(batch) = execute(
+        &app,
+        SemanticOperation::ChangeHookDirtyBatch {
+            hook_name: hooks[0].hook_name.clone(),
+            maximum_elements: 10,
+        },
+    ) else {
+        panic!("dirty batch");
+    };
+    assert_eq!(batch.changed.len(), 1);
+    execute(&app, SemanticOperation::AcknowledgeChangeHook { batch });
+    let position = ensure(std::slice::from_ref(&export), &enabled);
+    assert!(position[0].watermark > 0);
+
+    assert_eq!(ensure(&[], &enabled), position, "not started yet");
+    assert_eq!(ensure(&[export], &enabled), position);
+    assert!(ensure(&[], &[]).is_empty(), "disabled or uninstalled");
+}

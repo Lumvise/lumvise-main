@@ -105,6 +105,17 @@ fn index_batch() -> serde_json::Value {
     })
 }
 
+/// Only online projects keep name vectors.
+const ONLINE_ROOT: &str = "lumvise://projects/22222222-2222-4222-8222-222222222222";
+
+fn online_index_batch() -> serde_json::Value {
+    let mut batch = index_batch();
+    batch["project_root"] = serde_json::json!(ONLINE_ROOT);
+    batch["semantic_sources"][0]["root_path"] = serde_json::Value::Null;
+    batch["semantic_sources"][0]["root_uri"] = serde_json::json!(ONLINE_ROOT);
+    batch
+}
+
 #[test]
 fn ingest_explicitly_removes_semantic_artifacts_and_publishes_deletion() {
     let workspace = tempfile::tempdir().expect("workspace");
@@ -581,9 +592,9 @@ fn rebuild_name_continuations_keep_260_elements_associated_with_their_vectors() 
         })
         .collect::<Vec<_>>();
     let batch = serde_json::json!({
-        "provider_instance_id": "rust-indexer", "project_root": "/work/batched",
+        "provider_instance_id": "rust-indexer", "project_root": ONLINE_ROOT,
         "semantic_sources": [{"semantic_source_id": "source-main", "kind": "repository",
-            "name": "batched", "root_path": "/work/batched", "root_uri": "file:///work/batched"}],
+            "name": "batched", "root_path": null, "root_uri": ONLINE_ROOT}],
         "semantic_elements": elements, "semantic_relationships": []
     });
     success(
@@ -597,7 +608,7 @@ fn rebuild_name_continuations_keep_260_elements_associated_with_their_vectors() 
     let rebuild = success(support::run_rebuild(
         &runtime,
         serde_json::json!({
-            "action":"start","project_root":"/work/batched","operation_id":"batch-260","mode":"names"
+            "action":"start","project_root":ONLINE_ROOT,"operation_id":"batch-260","mode":"names"
         }),
     ));
     assert_eq!(rebuild["status"], "complete");
@@ -605,7 +616,7 @@ fn rebuild_name_continuations_keep_260_elements_associated_with_their_vectors() 
     assert_eq!(rebuild["progress"]["names_completed"], 260);
     assert!(rebuild["continuation"].is_null());
     let vectors = broker
-        .element_name_vectors("/work/batched")
+        .element_name_vectors(ONLINE_ROOT)
         .into_iter()
         .map(|vector| (vector.semantic_element_id.clone(), vector))
         .collect::<HashMap<_, _>>();
@@ -633,7 +644,7 @@ fn search_never_backfills_vectors_and_reports_index_readiness() {
             .invoke(
                 PLUGIN_ID,
                 INGEST_EXPORT_ID,
-                broker.observe_fixture(index_batch()),
+                broker.observe_fixture(online_index_batch()),
             )
             .expect("ingest"),
     );
@@ -643,7 +654,7 @@ fn search_never_backfills_vectors_and_reports_index_readiness() {
             .invoke(
                 PLUGIN_ID,
                 SEARCH_EXPORT_ID,
-                serde_json::json!({"query": "parser", "project_root": "/work/demo"}),
+                serde_json::json!({"query": "parser", "project_root": ONLINE_ROOT}),
             )
             .expect("bounded search"),
     );
@@ -655,12 +666,12 @@ fn search_never_backfills_vectors_and_reports_index_readiness() {
         "file:parser"
     );
     assert_eq!(broker.row_count(PLUGIN_ID, "semantic_element_vectors"), 0);
-    assert!(broker.element_name_vectors("/work/demo").is_empty());
+    assert!(broker.element_name_vectors(ONLINE_ROOT).is_empty());
 
     let rebuild = success(support::run_rebuild(
         &runtime,
         serde_json::json!({
-            "action":"start","project_root":"/work/demo","operation_id":"search-ready","mode":"names"
+            "action":"start","project_root":ONLINE_ROOT,"operation_id":"search-ready","mode":"names"
         }),
     ));
     assert_eq!(rebuild["status"], "complete");
@@ -679,7 +690,7 @@ fn search_never_backfills_vectors_and_reports_index_readiness() {
             .invoke(
                 PLUGIN_ID,
                 SEARCH_EXPORT_ID,
-                serde_json::json!({"query": "parser", "project_root": "/work/demo"}),
+                serde_json::json!({"query": "parser", "project_root": ONLINE_ROOT}),
             )
             .expect("vector search after rebuild"),
     );
@@ -693,7 +704,7 @@ fn search_never_backfills_vectors_and_reports_index_readiness() {
             .invoke(
                 PLUGIN_ID,
                 SEARCH_EXPORT_ID,
-                serde_json::json!({"query": "render", "project_root": "/work/demo"}),
+                serde_json::json!({"query": "render", "project_root": ONLINE_ROOT}),
             )
             .expect("lexical search"),
     );

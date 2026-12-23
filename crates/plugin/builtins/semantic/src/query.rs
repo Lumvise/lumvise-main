@@ -1,4 +1,6 @@
 mod dependency;
+#[cfg(test)]
+mod ranking_tests;
 mod rebuild;
 pub(crate) use dependency::dependency_tree;
 
@@ -19,6 +21,9 @@ use serde_json::{Value, json};
 
 const MAX_STRUCTURAL_DEPTH: usize = 128;
 const DEFAULT_SEMANTIC_TREE_DEPTH: usize = 3;
+const EXACT_NAME_SCORE: f32 = 1.0;
+/// Tests repeat the words of the code they cover, so they would outrank it.
+const TEST_FILE_WEIGHT: f32 = 0.93;
 
 pub(crate) fn semantic_tree(
     input: Value,
@@ -141,7 +146,11 @@ pub(crate) fn search(input: Value, context: &mut PluginContext<'_>) -> Result<Va
     let request: SearchContextRequestV2 = parse(input, "semantic search input")?;
     require_non_empty(&request.query, "query")?;
     let limit = search_limit(request.limit)?;
-    let candidate_limit = limit.saturating_mul(8).max(64);
+    let mut candidate_limit = limit.saturating_mul(8).max(64);
+    if request.element_kind.is_some() {
+        // Storage cuts before `keeps` drops the other kinds.
+        candidate_limit = candidate_limit.saturating_mul(8);
+    }
     let mut elements: Vec<SemanticElement> = storage::graph_search_element_candidates(
         context,
         request.project_root.as_deref(),
@@ -158,20 +167,15 @@ pub(crate) fn search(input: Value, context: &mut PluginContext<'_>) -> Result<Va
                 results: None,
             },
         );
-    let (mode, mut results) = match vector_search.results {
-        Some(results) => ("vector", results),
-        None => (
-            "lexical_fallback",
-            lexical_results(&request.query, &elements),
-        ),
+    let mode = if vector_search.results.is_some() {
+        "vector"
+    } else {
+        "lexical_fallback"
     };
-    results.sort_by(|left, right| {
-        right.score.total_cmp(&left.score).then(
-            left.element
-                .semantic_element_id
-                .cmp(&right.element.semantic_element_id),
-        )
-    });
+    let mut results = ranked_results(
+        vector_search.results.unwrap_or_default(),
+        lexical_results(&request.query, &elements),
+    );
     results.truncate(limit);
     serialize_response(SearchContextResponseV2 {
         query: request.query.trim().into(),
@@ -181,6 +185,37 @@ pub(crate) fn search(input: Value, context: &mut PluginContext<'_>) -> Result<Va
         candidate_count: elements.len(),
         results,
     })
+}
+
+/// Exact names first, then vector hits, then the other lexical matches below every vector hit.
+fn ranked_results(
+    mut vector: Vec<SemanticSearchResultV2>,
+    mut lexical: Vec<SemanticSearchResultV2>,
+) -> Vec<SemanticSearchResultV2> {
+    for results in [&mut vector, &mut lexical] {
+        results.sort_by(|left, right| {
+            right.score.total_cmp(&left.score).then(
+                left.element
+                    .semantic_element_id
+                    .cmp(&right.element.semantic_element_id),
+            )
+        });
+    }
+    let floor = vector.last().map_or(EXACT_NAME_SCORE, |hit| hit.score);
+    let (exact, mut partial): (Vec<_>, Vec<_>) = lexical
+        .into_iter()
+        .partition(|result| result.score == EXACT_NAME_SCORE);
+    for result in &mut partial {
+        // A negative floor would grow when scaled, so it also caps the score.
+        result.score = (result.score * floor).min(floor);
+    }
+    let mut seen = HashSet::new();
+    exact
+        .into_iter()
+        .chain(vector)
+        .chain(partial)
+        .filter(|result| seen.insert(result.element.semantic_element_id.clone()))
+        .collect()
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -229,7 +264,7 @@ struct VectorSearch {
     results: Option<Vec<SemanticSearchResultV2>>,
 }
 
-/// Scores elements by their better vector hit: the name vector or the section text vector.
+/// Scores elements by content vector, in online projects by the better of name and content vector.
 /// Text hits may name elements outside the lexical candidates, so a body-only query still
 /// finds its section; those elements are resolved by id and kept only when `keeps` accepts them.
 fn vector_results(
@@ -268,6 +303,10 @@ fn vector_results(
     let mut unlisted: BTreeMap<&str, Vec<(String, f32)>> = BTreeMap::new();
     let mut has_vector_hits = false;
     for root in &text_roots {
+        // Older databases still hold name vectors of local projects; short names outrank content.
+        if std::path::Path::new(root).is_absolute() {
+            continue;
+        }
         let Some(hits) = vector_hits(
             context,
             "search_element_name_vectors",
@@ -321,11 +360,17 @@ fn vector_results(
             }
         }
     }
+    let demote_tests = !mentions_tests(&request.query);
     let results = best
         .into_values()
         .map(|(score, element)| SemanticSearchResultV2 {
             element: element.view(element.parent_element_id.clone()),
-            score,
+            // Rounding can lift a cosine just above 1.
+            score: if demote_tests && is_test_path(&element.path) {
+                score * TEST_FILE_WEIGHT
+            } else {
+                score.min(EXACT_NAME_SCORE)
+            },
         })
         .collect::<Vec<_>>();
     if results.is_empty() {
@@ -338,6 +383,24 @@ fn vector_results(
         index_state: "ready".into(),
         results: Some(results),
     }
+}
+
+fn mentions_tests(query: &str) -> bool {
+    query
+        .split(|character: char| !character.is_alphanumeric())
+        .any(|word| word.eq_ignore_ascii_case("test") || word.eq_ignore_ascii_case("tests"))
+}
+
+fn is_test_path(path: &str) -> bool {
+    path.split('/').any(|part| {
+        matches!(
+            part.strip_suffix(".rs").unwrap_or(part),
+            "test" | "tests" | "fixtures" | "browser-tests"
+        )
+    }) || ["_test.", ".test.", ".spec."]
+        .iter()
+        .any(|marker| path.contains(marker))
+        || path.ends_with("tests.rs")
 }
 
 fn keep_best(
@@ -583,9 +646,16 @@ fn lexical_results(query: &str, elements: &[SemanticElement]) -> Vec<SemanticSea
         .collect()
 }
 
+/// Ignoring separators makes `parse_tree`, `parse-tree`, `parseTree` and `parse tree` equal.
+/// shortcut: sees storage candidates only, so a `parseTree` query misses `parse_tree`; upgrade when storage matches split identifiers.
+fn same_identifier(name: &str, query: &str) -> bool {
+    let letters = |text: &str| text.replace(['_', '-', ' '], "");
+    name.trim() == query || (!letters(query).is_empty() && letters(name) == letters(query))
+}
+
 fn lexical_score(name: &str, id: &str, query: &str) -> Option<f32> {
-    if name == query {
-        return Some(1.0);
+    if same_identifier(name, query) {
+        return Some(EXACT_NAME_SCORE);
     }
     if name.contains(query) {
         return Some(0.8);

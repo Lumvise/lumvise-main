@@ -1,4 +1,4 @@
-use super::{index_batch, success, support};
+use super::{ONLINE_ROOT, index_batch, online_index_batch, success, support};
 use ed25519_dalek::SigningKey;
 use lumvise_plugin_runtime::PluginSystem;
 use lumvise_plugin_semantic::{
@@ -19,7 +19,7 @@ fn start_with_render_name_vector(workspace: &Path) -> PluginSystem {
             .invoke(
                 PLUGIN_ID,
                 INGEST_EXPORT_ID,
-                broker.observe_fixture(index_batch()),
+                broker.observe_fixture(online_index_batch()),
             )
             .expect("ingest"),
     );
@@ -30,7 +30,7 @@ fn start_with_render_name_vector(workspace: &Path) -> PluginSystem {
 fn index_render_name(runtime: &PluginSystem, broker: &MemoryCapabilityBroker) {
     *broker.embed_available.lock().expect("embed switch") = true;
     let change = json!({
-        "project_root": "/work/demo", "base_revision": 0, "target_revision": 1,
+        "project_root": ONLINE_ROOT, "base_revision": 0, "target_revision": 1,
         "changed": [{"entity_id": "fn:render", "entity_kind": "semantic_element", "disposition": "upserted"}]
     });
     let trigger = success(
@@ -39,16 +39,16 @@ fn index_render_name(runtime: &PluginSystem, broker: &MemoryCapabilityBroker) {
             .expect("index render name"),
     );
     assert_eq!(trigger["acknowledged"], true);
-    let vectors = broker.element_name_vectors("/work/demo");
+    let vectors = broker.element_name_vectors(ONLINE_ROOT);
     assert_eq!(vectors.len(), 1);
     assert_eq!(vectors[0].semantic_element_id, "fn:render");
 }
 
-fn search_demo(runtime: &PluginSystem, request: Value) -> Value {
+fn search_project(runtime: &PluginSystem, request: Value) -> Value {
     success(
         runtime
             .invoke(PLUGIN_ID, SEARCH_EXPORT_ID, request)
-            .expect("search /work/demo"),
+            .expect("search the project"),
     )
 }
 
@@ -57,9 +57,9 @@ fn name_vector_search_returns_a_nonlexical_element() {
     let workspace = tempfile::tempdir().expect("workspace");
     let runtime = start_with_render_name_vector(workspace.path());
     // The fake vectorizer matches `render` and `graph` as substrings in both texts.
-    let response = search_demo(
+    let response = search_project(
         &runtime,
-        json!({"query": "renderer graphing", "project_root": "/work/demo"}),
+        json!({"query": "renderer graphing", "project_root": ONLINE_ROOT}),
     );
     assert_eq!(response["candidate_count"], 0);
     assert_eq!(response["mode"], "vector", "{response}");
@@ -74,9 +74,9 @@ fn name_vector_search_returns_a_nonlexical_element() {
 fn name_vectors_filtered_by_element_kind_report_ready() {
     let workspace = tempfile::tempdir().expect("workspace");
     let runtime = start_with_render_name_vector(workspace.path());
-    let response = search_demo(
+    let response = search_project(
         &runtime,
-        json!({"query": "parser render", "project_root": "/work/demo", "element_kind": "file"}),
+        json!({"query": "parser render", "project_root": ONLINE_ROOT, "element_kind": "file"}),
     );
     assert_eq!(response["mode"], "lexical_fallback");
     assert_eq!(response["index_state"], "ready", "{response}");
@@ -91,5 +91,32 @@ fn name_vectors_filtered_by_element_kind_report_ready() {
         response["results"][0]["element"]["semantic_element_id"],
         "file:parser"
     );
+    runtime.stop(PLUGIN_ID).expect("stop");
+}
+
+#[test]
+fn rebuild_of_a_local_project_counts_names_without_embedding_them() {
+    let workspace = tempfile::tempdir().expect("workspace");
+    let (_, installed) = signed_install(workspace.path(), &SigningKey::from_bytes(&[75; 32]));
+    let broker = Arc::new(MemoryCapabilityBroker::default());
+    let runtime = system(Arc::clone(&broker));
+    runtime.install(&installed).expect("install");
+    runtime.start(PLUGIN_ID).expect("start");
+    let batch = broker.observe_fixture(index_batch());
+    success(
+        runtime
+            .invoke(PLUGIN_ID, INGEST_EXPORT_ID, batch)
+            .expect("ingest"),
+    );
+    *broker.embed_available.lock().expect("embed switch") = true;
+    let rebuilt = success(support::run_rebuild(
+        &runtime,
+        json!({"action": "start", "project_root": "/work/demo", "operation_id": "local", "mode": "full"}),
+    ));
+    assert_eq!(rebuilt["status"], "complete");
+    assert_eq!(rebuilt["index_state"], "ready");
+    assert_eq!(rebuilt["progress"]["names_completed"], 3);
+    assert!(broker.embed_tasks().is_empty());
+    assert!(broker.element_name_vectors("/work/demo").is_empty());
     runtime.stop(PLUGIN_ID).expect("stop");
 }

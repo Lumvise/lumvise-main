@@ -30,6 +30,7 @@ impl RuntimeControlPort for HeadlessRuntimeControl {
 /// ```
 pub fn run_headless_app(mut owner: OwnerLease) -> Result<(), Box<dyn std::error::Error>> {
     crate::observability::init();
+    super::managed_models::configure_inference_threads();
     let (shutdown, mut requested) = watch::channel(false);
     owner.install_control_port(Arc::new(HeadlessRuntimeControl { shutdown }))?;
     let app = build_app_runtime()?;

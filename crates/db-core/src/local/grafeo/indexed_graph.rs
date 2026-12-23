@@ -59,7 +59,7 @@ impl Deref for IndexedGraph {
 /// Entries read from a graph file before its long-lived handle opens.
 pub(crate) struct ScannedEntries {
     database_id: Option<u128>,
-    entries: Entries,
+    entries: Option<Entries>,
 }
 
 impl ScannedEntries {
@@ -71,7 +71,7 @@ impl ScannedEntries {
         let entries = scan(&database).map_err(graph_error)?;
         let scanned = Self {
             database_id: database_id(&database),
-            entries,
+            entries: Some(entries),
         };
         database.close().map_err(graph_error)?;
         Ok(scanned)
@@ -90,11 +90,24 @@ impl IndexedGraph {
     pub(crate) fn with_scanned(database: GrafeoDB, scanned: Option<ScannedEntries>) -> Self {
         let entries = scanned
             .filter(|scanned| scanned.database_id == database_id(&database))
-            .map(|scanned| scanned.entries);
+            .and_then(|scanned| scanned.entries);
         Self {
             database,
             entries: RwLock::new(entries),
         }
+    }
+
+    /// Closes the file, which frees everything Grafeo loaded, and keeps only the entries.
+    pub(super) fn close_for_reopen(self) -> Result<ScannedEntries> {
+        let database_id = database_id(&self.database);
+        self.database.close().map_err(graph_error)?;
+        Ok(ScannedEntries {
+            database_id,
+            entries: self
+                .entries
+                .into_inner()
+                .unwrap_or_else(PoisonError::into_inner),
+        })
     }
 
     /// Committed nodes whose `property` equals `value`; replaces the Grafeo lookup of the same name.

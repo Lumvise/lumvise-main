@@ -216,13 +216,11 @@ fn rejected_name_storage_reports_safe_failed_run_without_raw_host_error() {
     let workspace = tempfile::tempdir().expect("workspace");
     let broker = Arc::new(MemoryCapabilityBroker::default());
     let runtime = start_plugin(workspace.path(), &broker);
-    let project = tempfile::tempdir().expect("project");
-    let root_text = write_project(project.path(), &[("wiki/A.html", WIKI_A)]);
-    ingest_pages(&runtime, &broker, &root_text, &[("wiki/A.html", WIKI_A)]);
+    ingest_pages(&runtime, &broker, ONLINE_ROOT, &[("wiki/A.html", WIKI_A)]);
     *broker.embed_available.lock().expect("embed switch") = true;
     broker.fail_store_operation("store_element_name_vectors");
 
-    let result = success(rebuild(&runtime, &root_text));
+    let result = success(rebuild(&runtime, ONLINE_ROOT));
     assert_eq!(result["status"], "failed");
     assert_eq!(result["failures"][0]["code"], "rebuild_step_failed");
     assert!(!result.to_string().contains("injected_store_failure"));

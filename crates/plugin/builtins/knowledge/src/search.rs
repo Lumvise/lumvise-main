@@ -18,8 +18,31 @@ const EMBED_REQUEST_BYTES: usize = 256 * 1024;
 // Related fixture hits score 0.60–0.80; the reported unrelated requirements score 0.53.
 pub(crate) const MIN_SEARCH_RELEVANCE_SCORE: f32 = 0.60;
 
-pub(crate) fn query_embedding(query: &str, context: &mut PluginContext<'_>) -> Option<Vec<f32>> {
-    embed(context, &[query], "query")?.pop()
+/// MiniLM scores related texts far lower. On 300 Markdown sections, heading against body, 0.25
+/// kept 70% of the right and 16% of the wrong pairs; Nomic at 0.60 kept 73% and 21%.
+const MINILM_RELEVANCE_SCORE: f32 = 0.25;
+
+pub(crate) struct QueryEmbedding {
+    pub(crate) vector: Vec<f32>,
+    /// Lower scores are unrelated texts for the model that made `vector`.
+    min_score: f32,
+}
+
+pub(crate) fn query_embedding(
+    query: &str,
+    context: &mut PluginContext<'_>,
+) -> Option<QueryEmbedding> {
+    let text = *embedding_chunks(query).first()?;
+    let (mut vectors, model) = embed_request(context, &[text], "query").ok()?;
+    let minilm = model.is_some_and(|model| model.to_lowercase().contains("minilm"));
+    Some(QueryEmbedding {
+        vector: vectors.pop()?,
+        min_score: if minilm {
+            MINILM_RELEVANCE_SCORE
+        } else {
+            MIN_SEARCH_RELEVANCE_SCORE
+        },
+    })
 }
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -143,19 +166,20 @@ pub(crate) fn search(
         .collect::<Vec<_>>();
     let embedding = query_embedding(&request.query, context);
     let (mode, mut results) = embedding
-        .as_deref()
+        .as_ref()
         .and_then(|query| vector_results(request, &artifacts, query, context, vectors))
         .unwrap_or_else(|| ("lexical", lexical_results(request, &artifacts)));
     let document_mode = crate::documents::append_search_hits(
         request,
-        embedding.as_deref(),
+        embedding.as_ref().map(|query| query.vector.as_slice()),
         context,
         vectors,
         &mut results,
     )?;
-    results.retain(|hit| {
-        hit["score"].as_f64().unwrap_or_default() >= f64::from(MIN_SEARCH_RELEVANCE_SCORE)
-    });
+    let min_score = embedding
+        .as_ref()
+        .map_or(MIN_SEARCH_RELEVANCE_SCORE, |query| query.min_score);
+    results.retain(|hit| hit["score"].as_f64().unwrap_or_default() >= f64::from(min_score));
     let query = request.query.trim().to_lowercase();
     results.sort_by(|left, right| result_order(left, right, &query));
     results.truncate(request.limit.unwrap_or(20));
@@ -213,7 +237,7 @@ fn artifacts_for_search(
 fn vector_results(
     request: &SearchRequest,
     artifacts: &[KnowledgeArtifact],
-    query: &[f32],
+    query: &QueryEmbedding,
     context: &mut PluginContext<'_>,
     vectors: &KnowledgeSearchVectors,
 ) -> Option<(&'static str, Vec<Value>)> {
@@ -225,13 +249,13 @@ fn vector_results(
             .zip(&texts)
             .map(|(artifact, text)| (artifact.artifact_id.as_str(), text.as_str()))
             .collect::<Vec<_>>();
-        let scores = vectors.rank_texts(query, &inputs, context)?;
+        let scores = vectors.rank_texts(&query.vector, &inputs, context)?;
         // Literal title/tag/content matches must remain discoverable even when
         // an embedding model ranks unrelated records above them.
         for artifact in batch {
             let lexical = lexical_score(artifact, &request.query).unwrap_or_default();
             let score = scores.get(&artifact.artifact_id)?.max(lexical);
-            if score >= MIN_SEARCH_RELEVANCE_SCORE {
+            if score >= query.min_score {
                 results.push(result(artifact, score));
             }
         }
@@ -388,7 +412,7 @@ fn embed_bounded_chunks(
     let mut vectors = Vec::with_capacity(chunks.len());
     while !chunks.is_empty() {
         let count = embedding_batch_count(chunks);
-        vectors.extend(embed_request(context, &chunks[..count], task)?);
+        vectors.extend(embed_request(context, &chunks[..count], task)?.0);
         chunks = &chunks[count..];
     }
     Ok(vectors)
@@ -434,11 +458,12 @@ fn average_chunk_embedding(chunks: &[&str], vectors: &[Vec<f32>]) -> Vec<f32> {
     average.into_iter().map(|value| value as f32).collect()
 }
 
+/// Returns the vectors and the name of the model that made them.
 fn embed_request(
     context: &mut PluginContext<'_>,
     texts: &[&str],
     task: &str,
-) -> Result<Vec<Vec<f32>>, PluginError> {
+) -> Result<(Vec<Vec<f32>>, Option<String>), PluginError> {
     let output = context.host_call("neural.embed", json!({"texts": texts, "task": task}))?;
     let vectors = output["vectors"]
         .as_array()
@@ -452,7 +477,7 @@ fn embed_request(
         && dimensions > 0
         && vectors.iter().all(|vector| vector.len() == dimensions)
     {
-        return Ok(vectors);
+        return Ok((vectors, output["model"].as_str().map(Into::into)));
     }
     Err(invalid_embeddings(&output, texts.len()))
 }

@@ -137,20 +137,18 @@ fn text_vector_round_trips_through_search_for_its_html_section() {
 }
 
 #[test]
-fn text_vector_write_rejects_non_html_section_element() {
+fn text_vector_is_stored_for_any_element_kind() {
     let persistence = LocalPersistence::in_memory().unwrap();
     sync(
         &persistence,
         vec![section("fn-run", "function", Some(FP_A))],
     );
-    assert!(
-        store(
-            &persistence,
-            vec![text_vector("fn-run", FP_A, vec![1.0, 0.0])]
-        )
-        .is_err()
-    );
-    assert!(search_ids(&persistence).is_empty());
+    store(
+        &persistence,
+        vec![text_vector("fn-run", FP_A, vec![1.0, 0.0])],
+    )
+    .unwrap();
+    assert_eq!(search_ids(&persistence), vec!["fn-run".to_string()]);
 }
 
 #[test]
@@ -273,7 +271,8 @@ fn storing_one_chunk_replaces_every_earlier_chunk_of_the_element() {
     // Chunks 1 and 2 would score 1.0 against this query if they had survived the replace.
     let hits = search_hits(&persistence, vec![0.0, 1.0], 10);
     assert_eq!(hits.len(), 1);
-    assert!((hits[0].1 - 0.8).abs() < 1e-6, "score was {}", hits[0].1);
+    // Stored at one byte per dimension, so scores shift in the third decimal.
+    assert!((hits[0].1 - 0.8).abs() < 1e-2, "score was {}", hits[0].1);
 }
 
 #[test]
@@ -317,7 +316,7 @@ fn search_returns_one_hit_per_element_scored_by_its_best_chunk() {
     let ids = hits.iter().map(|(id, _)| id.as_str()).collect::<Vec<_>>();
     assert_eq!(ids, ["sec-a", "sec-b"]);
     assert!((hits[0].1 - 1.0).abs() < 1e-6);
-    assert!((hits[1].1 - 0.8).abs() < 1e-6);
+    assert!((hits[1].1 - 0.8).abs() < 1e-2);
     // k counts elements: sec-a's two chunks must not fill both slots.
     assert_eq!(search_hits(&persistence, vec![0.0, 1.0], 2).len(), 2);
     assert_eq!(search_hits(&persistence, vec![0.0, 1.0], 1)[0].0, "sec-a");

@@ -5,7 +5,7 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use lumvise_db_core::{
     ChangeDisposition, ChangeHookRegistration, ChangeHookScope, RelationalOperation,
     RelationalResult, SemanticOperation, SemanticResult, StoredArtifactTextVector,
-    StoredSemanticElementNameVector,
+    StoredSemanticElementNameVector, StoredSemanticElementTextVector,
 };
 #[cfg(test)]
 use lumvise_plugin_protocol::{
@@ -25,7 +25,11 @@ mod vector;
 
 const STORAGE_HOOK_PREFIX: &str = "storage-trigger:";
 const VECTOR_HOOK_PREFIX: &str = "vector-reindex:";
+/// Change this when the embedded text changes: new hook names embed every project again.
+const VECTOR_RECIPE: &str = "content1";
 const HOOK_BATCH_SIZE: usize = 128;
+/// How long one project may work off its embedding backlog before the other hooks get their turn.
+const VECTOR_BACKLOG_TIME: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// Observable result of one coordinator sweep. Delivery remains opaque to callers.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -48,7 +52,8 @@ impl PluginEndpoints<'_> {
     /// embeddings and focused tests can drive the worker without sleeping.
     pub fn run_change_hook_cycle(&self, now_unix_seconds: i64) -> Result<ChangeHookCycleReport> {
         let exports = self.app.plugin_system().background_exports()?;
-        let registrations = self.ensure_internal_hooks(&exports)?;
+        let enabled = self.app.enabled_compiled_plugin_ids()?;
+        let registrations = self.ensure_internal_hooks(&exports, &enabled)?;
         let mut report = ChangeHookCycleReport::default();
         for registration in registrations {
             // One registration stuck on unfixable data (e.g. an artifact whose
@@ -59,10 +64,24 @@ impl PluginEndpoints<'_> {
                 let Some(vectorizer) = self.plugin_vectorizer()? else {
                     continue;
                 };
-                let hook_name = registration.hook_name.clone();
-                match self.run_vector_hook(registration, vectorizer.as_ref()) {
-                    Ok(run) => report.hooks.push(run),
-                    Err(error) => log_hook_error(&hook_name, &error.to_string()),
+                // Acknowledging changes while a disk is not mounted would lose their vectors.
+                let root = std::path::Path::new(&registration.scope.project_root);
+                if root.is_absolute() && std::fs::read_dir(root).is_err() {
+                    continue;
+                }
+                let started = std::time::Instant::now();
+                loop {
+                    match self.run_vector_hook(&registration, vectorizer.as_ref()) {
+                        Ok(run) => {
+                            let more = run.acknowledged && run.delivered > 0;
+                            report.hooks.push(run);
+                            if more && started.elapsed() < VECTOR_BACKLOG_TIME {
+                                continue;
+                            }
+                        }
+                        Err(error) => log_hook_error(&registration.hook_name, &error.to_string()),
+                    }
+                    break;
                 }
                 continue;
             }
@@ -84,6 +103,7 @@ impl PluginEndpoints<'_> {
     fn ensure_internal_hooks(
         &self,
         exports: &[PublishedBackgroundExport],
+        enabled_plugins: &[String],
     ) -> Result<Vec<ChangeHookRegistration>> {
         let roots = match self.app.semantic.execute(
             SemanticOperation::ProjectRoots,
@@ -92,15 +112,23 @@ impl PluginEndpoints<'_> {
             SemanticResult::ProjectRoots(roots) => roots,
             result => return Err(semantic_result_error("project roots", result)),
         };
+        let engine = self
+            .app
+            .active_vector_engine
+            .lock()
+            .map_err(|_| AppCoreError::poisoned_mutex("active_vector_engine"))?
+            .clone();
         let mut desired = Vec::new();
         for root in &roots {
-            desired.push((
-                format!("{VECTOR_HOOK_PREFIX}{root}"),
-                ChangeHookScope {
-                    project_root: root.clone(),
-                    entity_kinds: BTreeSet::new(),
-                },
-            ));
+            if let Some(engine) = &engine {
+                desired.push((
+                    vector_hook_name(engine, root),
+                    ChangeHookScope {
+                        project_root: root.clone(),
+                        entity_kinds: BTreeSet::new(),
+                    },
+                ));
+            }
             for export in exports.iter().filter(external_storage_export) {
                 let BackgroundExportKind::StorageTrigger { entity_kinds, .. } = &export.kind else {
                     continue;
@@ -137,7 +165,16 @@ impl PluginEndpoints<'_> {
             .map(|(hook_name, _)| hook_name.as_str())
             .collect::<HashSet<_>>();
         for registration in &registrations {
-            if !wanted.contains(registration.hook_name.as_str()) {
+            // Without a model, removing these would embed everything again once it is back.
+            let paused = engine.is_none() && registration.hook_name.starts_with(VECTOR_HOOK_PREFIX);
+            // An enabled plugin can start after this cycle or restart. Registering its hooks anew
+            // would deliver the whole history of every project again.
+            let starting = storage_hook_plugin(registration).is_some_and(|plugin| {
+                roots.contains(&registration.scope.project_root)
+                    && enabled_plugins.iter().any(|enabled| enabled == plugin)
+                    && !exports.iter().any(|export| export.plugin_id == plugin)
+            });
+            if !paused && !starting && !wanted.contains(registration.hook_name.as_str()) {
                 self.deregister_hook(registration.hook_name.clone())?;
                 changed = true;
             }
@@ -278,6 +315,15 @@ impl PluginEndpoints<'_> {
     }
 }
 
+/// A new recipe or model is a new hook, which starts from the first revision.
+fn vector_hook_name(engine: &super::VectorEngineIdentity, root: &str) -> String {
+    let model = engine.model.as_deref().unwrap_or_default();
+    format!(
+        "{VECTOR_HOOK_PREFIX}{VECTOR_RECIPE}:{}/{model}:{root}",
+        engine.engine_id
+    )
+}
+
 fn log_hook_error(hook_name: &str, message: &str) {
     error!(
         target: "app-core::plugin_background_driver",
@@ -289,6 +335,11 @@ fn log_hook_error(hook_name: &str, message: &str) {
 }
 fn external_storage_export(export: &&PublishedBackgroundExport) -> bool {
     matches!(export.kind, BackgroundExportKind::StorageTrigger { .. })
+}
+
+fn storage_hook_plugin(registration: &ChangeHookRegistration) -> Option<&str> {
+    let suffix = registration.hook_name.strip_prefix(STORAGE_HOOK_PREFIX)?;
+    suffix.split(':').next()
 }
 
 fn storage_hook_export<'a>(
