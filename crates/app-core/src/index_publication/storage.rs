@@ -10,6 +10,7 @@ use sha2::{Digest, Sha256};
 
 const OWNER: &str = "app.index-publication";
 const TABLE: &str = "source-publications";
+pub(crate) const PRODUCER_PREFIX: &str = "producer:";
 
 #[derive(Clone)]
 pub(super) struct CheckpointRows {
@@ -20,7 +21,7 @@ pub(super) struct CheckpointRows {
 
 impl CheckpointRows {
     pub(super) fn producer_selection_id(&self) -> String {
-        format!("producer:{}", self.prefix.trim_end_matches('/'))
+        format!("{PRODUCER_PREFIX}{}", self.prefix.trim_end_matches('/'))
     }
 
     pub(super) fn new(
@@ -205,6 +206,53 @@ impl CheckpointRows {
     fn key(&self, suffix: &str) -> String {
         format!("{}{suffix}", self.prefix)
     }
+}
+
+/// Forgets what the checkout behind an emptied producer pin published; its next import
+/// attaches like a new checkout.
+pub(crate) fn forget_checkout(
+    relational: Arc<dyn RelationalPersistence>,
+    producer_selection_id: &str,
+) -> Result<()> {
+    let control = InvocationControl::sixty_seconds();
+    let rows = CheckpointRows {
+        relational,
+        prefix: format!(
+            "{}/",
+            producer_selection_id.trim_start_matches(PRODUCER_PREFIX)
+        ),
+        invocations: IndexPublicationInvocations::AppOwned,
+    };
+    rows.ensure(&control)?;
+    let mut changes = Vec::new();
+    let mut after_key = None;
+    loop {
+        let result = rows.execute(
+            RelationalOperation::PagePluginData {
+                plugin_id: OWNER.into(),
+                table_name: TABLE.into(),
+                key_prefix: Some(rows.prefix.clone()),
+                after_key,
+                limit: 1000,
+            },
+            &control,
+        )?;
+        let RelationalResult::PluginDataPage(page) = result else {
+            return Err(invalid_checkpoint(TABLE, "a portable plugin row page"));
+        };
+        changes.extend(page.rows.into_iter().map(|row| PluginDataMutation::Delete {
+            table_name: TABLE.into(),
+            row_key: row.row_key,
+        }));
+        after_key = page.next_after_key;
+        if after_key.is_none() {
+            break;
+        }
+    }
+    if changes.is_empty() {
+        return Ok(());
+    }
+    rows.apply(changes, &control)
 }
 
 pub(super) fn path_key(path: &str) -> String {

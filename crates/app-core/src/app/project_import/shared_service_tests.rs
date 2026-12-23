@@ -382,6 +382,121 @@ fn shared_folder_import_merges_two_checkouts_and_keeps_their_own_pins() {
     assert_eq!(file_id(&base, "a.rs"), file_id(&original, "a.rs"));
 }
 
+fn remove_project(host: &SharedImportHost) -> (String, Value) {
+    host.app
+        .install_bridge_credential_store(Arc::default())
+        .unwrap();
+    host.app
+        .set_bridge_credential(Some("removal-test".into()), u64::MAX)
+        .unwrap();
+    let response = crate::app::http_router::route_http_request(
+        &host.app,
+        HttpRequest {
+            native_interaction: false,
+            method: "POST".into(),
+            path: crate::app::project_removal::PROJECT_REMOVAL_ENDPOINT.into(),
+            query: Default::default(),
+            authorization: Some("Bearer removal-test".into()),
+            body: serde_json::to_vec(&json!({"projectRoot": PROJECT})).unwrap(),
+        },
+    );
+    let body = serde_json::from_slice(response.buffered_bytes().unwrap()).unwrap();
+    (response.status.to_string(), body)
+}
+
+#[test]
+fn a_removed_project_is_empty_and_returns_completely_when_imported_again() {
+    let local = Arc::new(LocalPersistence::in_memory().unwrap());
+    let folder = checkout();
+    let host = SharedImportHost::new(local, "client-a");
+    host.import(folder.path()).unwrap();
+    let elements = host.selected().elements.len();
+    let (status, body) = remove_project(&host);
+    assert_eq!(status, "200 OK", "{body}");
+    assert_eq!(body["removedElements"], elements);
+    assert!(host.selected().elements.is_empty());
+    assert!(!project_is_indexed(&host.app, PROJECT).ok().unwrap());
+    let (_, body) = remove_project(&host);
+    assert_eq!(body["removedElements"], 0, "nothing is left to remove");
+
+    host.import(folder.path()).unwrap();
+    assert_eq!(host.selected().elements.len(), elements);
+    std::fs::remove_file(folder.path().join("b.rs")).unwrap();
+    host.import(folder.path()).unwrap();
+    assert_eq!(host.selected().elements.len(), elements / 2);
+}
+
+#[test]
+fn every_checkout_of_a_removed_project_can_import_again() {
+    let local = Arc::new(LocalPersistence::in_memory().unwrap());
+    let (first, second) = (checkout(), checkout());
+    let a = SharedImportHost::new(local.clone(), "client-a");
+    a.import(first.path()).unwrap();
+    SharedImportHost::new(local.clone(), "client-b")
+        .import(second.path())
+        .unwrap();
+    assert_eq!(remove_project(&a).0, "200 OK");
+
+    a.import(first.path()).unwrap();
+    let b = SharedImportHost::new(local, "client-b");
+    b.import(second.path()).unwrap();
+    let returned = a.selected();
+    std::fs::write(second.path().join("b.rs"), "fn b() { let value = 2; }\n").unwrap();
+    b.import(second.path()).unwrap();
+    assert_eq!(file_id(&a.selected(), "a.rs"), file_id(&returned, "a.rs"));
+    assert_ne!(file_id(&a.selected(), "b.rs"), file_id(&returned, "b.rs"));
+}
+
+struct FailingCheckpointDeletes {
+    local: Arc<LocalPersistence>,
+    enabled: AtomicBool,
+}
+
+impl RelationalPersistence for FailingCheckpointDeletes {
+    fn execute(
+        &self,
+        operation: RelationalOperation,
+        control: &InvocationControl,
+    ) -> PersistenceResult<RelationalResult> {
+        if self.enabled.load(Ordering::Acquire)
+            && matches!(&operation, RelationalOperation::ApplyMutations{plugin_id,..} if plugin_id=="app.index-publication")
+        {
+            return Err(lumvise_db_core::DbError::invalid_value(
+                "interrupted",
+                "available checkpoint storage",
+            ));
+        }
+        RelationalPersistence::execute(self.local.as_ref(), operation, control)
+    }
+
+    fn readiness(&self) -> PersistenceResult<RelationalReadiness> {
+        RelationalPersistence::readiness(self.local.as_ref())
+    }
+}
+
+#[test]
+fn an_interrupted_removal_keeps_the_project_listed_and_can_be_repeated() {
+    let local = Arc::new(LocalPersistence::in_memory().unwrap());
+    let relational = Arc::new(FailingCheckpointDeletes {
+        local: local.clone(),
+        enabled: AtomicBool::new(false),
+    });
+    let folder = checkout();
+    let host = SharedImportHost::with_relational(local, relational.clone(), "client-a");
+    host.import(folder.path()).unwrap();
+    let elements = host.selected().elements.len();
+
+    relational.enabled.store(true, Ordering::Release);
+    assert_eq!(remove_project(&host).0, "500 Internal Server Error");
+    assert!(project_is_indexed(&host.app, PROJECT).ok().unwrap());
+    relational.enabled.store(false, Ordering::Release);
+    let (status, body) = remove_project(&host);
+    assert_eq!(status, "200 OK", "{body}");
+    assert_eq!(body["removedElements"], elements);
+    host.import(folder.path()).unwrap();
+    assert_eq!(host.selected().elements.len(), elements);
+}
+
 #[test]
 fn shared_folder_import_replays_lost_acknowledgement_before_new_edits() {
     let root = checkout();
@@ -953,8 +1068,13 @@ fn an_explicit_import_that_joins_a_refresh_still_reads_every_file() {
             refresh_input(root.path(), PROJECT),
             false,
         )
-        .ok()
-        .expect("the joined import");
+        .unwrap_or_else(|error| {
+            let body = error.buffered_bytes().unwrap();
+            panic!(
+                "the joined import failed: {}",
+                String::from_utf8_lossy(body)
+            )
+        });
     assert_eq!(imported["filesScanned"], 2);
 }
 

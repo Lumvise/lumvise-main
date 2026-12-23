@@ -321,3 +321,46 @@ fn search_returns_one_hit_per_element_scored_by_its_best_chunk() {
     assert_eq!(search_hits(&persistence, vec![0.0, 1.0], 2).len(), 2);
     assert_eq!(search_hits(&persistence, vec![0.0, 1.0], 1)[0].0, "sec-a");
 }
+
+#[test]
+fn only_vectors_of_the_current_content_engine_and_model_count_as_embedded() {
+    let persistence = LocalPersistence::in_memory().unwrap();
+    let sections = |edited: &str| {
+        ["embedded", "edited", "missing"].map(|id| {
+            let fingerprint = if id == "edited" { edited } else { FP_A };
+            section(id, "function", Some(fingerprint))
+        })
+    };
+    sync(&persistence, sections(FP_OLD).to_vec());
+    store(
+        &persistence,
+        vec![
+            text_vector("embedded", FP_A, vec![1.0, 0.0]),
+            text_vector("edited", FP_OLD, vec![1.0, 0.0]),
+        ],
+    )
+    .unwrap();
+    sync(&persistence, sections(FP_B).to_vec());
+
+    let embedded = |root: &str, engine: &str, model: Option<&str>| {
+        let SemanticResult::ElementsWithCurrentTextVectors(ids) = execute_ok(
+            &persistence,
+            SemanticOperation::ElementsWithCurrentTextVectors {
+                project_root: root.into(),
+                semantic_element_ids: ["embedded", "edited", "missing", "unknown"]
+                    .map(String::from)
+                    .into(),
+                engine_id: engine.into(),
+                model: model.map(String::from),
+            },
+        ) else {
+            panic!("expected embedded elements");
+        };
+        ids.into_iter().collect::<Vec<_>>()
+    };
+    assert_eq!(embedded(ROOT, ENGINE, Some(MODEL)), ["embedded"]);
+    assert!(embedded("/other", ENGINE, Some(MODEL)).is_empty());
+    assert!(embedded(ROOT, "other-engine", Some(MODEL)).is_empty());
+    assert!(embedded(ROOT, ENGINE, Some("other-model")).is_empty());
+    assert!(embedded(ROOT, ENGINE, None).is_empty());
+}

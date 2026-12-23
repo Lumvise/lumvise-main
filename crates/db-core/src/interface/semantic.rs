@@ -151,6 +151,13 @@ pub enum SemanticOperation {
         project_root: String,
         vectors: Vec<StoredSemanticElementTextVector>,
     },
+    /// Which of these elements need no new text vector from this engine and model.
+    ElementsWithCurrentTextVectors {
+        project_root: String,
+        semantic_element_ids: HashSet<String>,
+        engine_id: String,
+        model: Option<String>,
+    },
     /// Starts or observes an idempotent local-only publication of a complete section.
     BeginElementTextVectorGeneration {
         spec: crate::ElementTextVectorGenerationSpec,
@@ -355,6 +362,7 @@ pub enum SemanticResult {
     StoredElementTextVectors {
         count: usize,
     },
+    ElementsWithCurrentTextVectors(HashSet<String>),
     ArtifactVectorSearch(Vec<VectorSearchResult>),
     StoredArtifactTextVectors {
         count: usize,

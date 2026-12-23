@@ -109,7 +109,7 @@ impl Project {
             SemanticOperation::SearchElementTextVectors {
                 project_root: self.root().into(),
                 query: vec![8.0, 1.0],
-                k: 100,
+                k: 1_000,
                 engine_id: "test-vectorizer".into(),
                 model: Some(model.into()),
             },
@@ -295,7 +295,8 @@ fn changes_while_embedding_are_embedded_again_without_failing_the_batch() {
         })),
     );
     let texts = project.cycle();
-    assert_eq!(texts.len(), 6, "the changed batch is embedded once more");
+    // Three texts at first, then only the edited function and the edited note.
+    assert_eq!(texts.len(), 5, "{texts:?}");
     assert!(texts.contains(&"edited text".to_string()));
     assert_eq!(
         project.content_vector_ids("model-a"),
@@ -345,4 +346,71 @@ fn one_cycle_works_off_a_backlog_of_several_batches() {
         project.sync(elements.clone());
     }
     assert_eq!(project.cycle().len(), names.len());
+}
+
+#[test]
+fn an_interrupted_batch_continues_after_its_last_stored_chunk() {
+    let project = Project::new();
+    let source = format!("fn big() {{\n    {}\n}}\n", "x".repeat(500));
+    std::fs::write(project.folder.path().join("a.rs"), source).unwrap();
+    let names = (0..300)
+        .map(|number| format!("e{number:03}"))
+        .collect::<Vec<_>>();
+    project.sync(
+        names
+            .iter()
+            .map(|name| project.element(name, "function", "a.rs", (1, 3)))
+            .collect(),
+    );
+    project
+        .app
+        .plugin_endpoints()
+        .set_plugin_vectorizer(Box::new(FailsAfterFirstChunk(Mutex::new(HOOK_BATCH_SIZE))))
+        .unwrap();
+    project
+        .app
+        .plugin_endpoints()
+        .run_change_hook_cycle(1)
+        .unwrap();
+    assert_eq!(
+        project.content_vector_ids("test-model").len(),
+        HOOK_BATCH_SIZE
+    );
+
+    project.use_model("test-model", None);
+    let texts = project.cycle();
+    assert_eq!(texts.len(), 300 - HOOK_BATCH_SIZE);
+    assert!(texts[0].starts_with("e128 "), "{}", texts[0]);
+    assert_eq!(
+        project.content_vector_ids("test-model"),
+        names.into_iter().collect()
+    );
+}
+
+/// Holds how many more texts it embeds.
+struct FailsAfterFirstChunk(Mutex<usize>);
+
+impl ArtifactTextVectorizer for FailsAfterFirstChunk {
+    fn vectorize_artifact_text(
+        &self,
+        text: &str,
+        task: lumvise_db_core::TextEmbeddingTask,
+    ) -> lumvise_db_core::Result<ArtifactTextVector> {
+        TestVectorizer.vectorize_artifact_text(text, task)
+    }
+
+    fn vectorize_artifact_texts(
+        &self,
+        texts: &[&str],
+        task: lumvise_db_core::TextEmbeddingTask,
+    ) -> lumvise_db_core::Result<Vec<ArtifactTextVector>> {
+        let mut left = self.0.lock().unwrap();
+        *left = left
+            .checked_sub(texts.len())
+            .ok_or_else(|| lumvise_db_core::DbError::vectorizer("stopped"))?;
+        texts
+            .iter()
+            .map(|text| self.vectorize_artifact_text(text, task))
+            .collect()
+    }
 }

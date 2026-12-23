@@ -220,6 +220,53 @@ fn assert_current_call_edges(upgrade: &ProjectionUpgrade) {
     }
 }
 
+fn empty_selection(upgrade: &ProjectionUpgrade, selection_id: &str) {
+    let execute = |operation| {
+        SemanticPersistence::execute(upgrade.fixture.store.local.as_ref(), operation, &control())
+            .unwrap()
+    };
+    let SemanticResult::RevisionSelection(Some(current)) =
+        execute(SemanticOperation::RevisionSelection {
+            project_root: ROOT.into(),
+            selection_id: selection_id.into(),
+        })
+    else {
+        panic!("expected selection {selection_id}")
+    };
+    let result = execute(SemanticOperation::SelectRevisions(
+        lumvise_db_core::SemanticRevisionSelectionUpdate {
+            operation_id: format!("empty-{selection_id}"),
+            project_root: ROOT.into(),
+            project_id: upgrade.journal().binding.project_id.clone(),
+            selection_id: selection_id.into(),
+            source_context: current.selection.source_context,
+            expected_generation: current.selection.generation,
+            artifact_edits: Default::default(),
+            mode: current.selection.mode,
+            records: vec![],
+            connection_ids: vec![],
+            source_anchor: None,
+        },
+    ));
+    let SemanticResult::RevisionPublication(outcome) = result else {
+        panic!("expected selection outcome")
+    };
+    accepted(outcome);
+}
+
+#[test]
+fn a_removed_large_project_returns_in_one_publication() {
+    let upgrade = ProjectionUpgrade::new();
+    upgrade.accept_base();
+    let pin = upgrade.journal().rows.producer_selection_id();
+    empty_selection(&upgrade, &pin);
+    empty_selection(&upgrade, "working");
+    forget_checkout(upgrade.fixture.store.local.clone(), &pin).unwrap();
+    // Chunks would call elements that no chunk has published yet.
+    upgrade.accept_base();
+    assert_current_call_edges(&upgrade);
+}
+
 #[test]
 fn oversized_unaccepted_pending_is_superseded_and_rescanned() {
     let upgrade = ProjectionUpgrade::new();

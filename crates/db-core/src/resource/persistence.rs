@@ -439,6 +439,9 @@ fn semantic_operation_name(operation: &SemanticOperation) -> &'static str {
         SemanticOperation::StoreElementNameVectors { .. } => "StoreElementNameVectors",
         SemanticOperation::SearchElementTextVectors { .. } => "SearchElementTextVectors",
         SemanticOperation::StoreElementTextVectors { .. } => "StoreElementTextVectors",
+        SemanticOperation::ElementsWithCurrentTextVectors { .. } => {
+            "ElementsWithCurrentTextVectors"
+        }
         SemanticOperation::BeginElementTextVectorGeneration { .. } => {
             "BeginElementTextVectorGeneration"
         }
@@ -513,6 +516,7 @@ fn semantic_result_name(result: &SemanticResult) -> &'static str {
         SemanticResult::ElementVectorSearch(_) => "ElementVectorSearch",
         SemanticResult::StoredElementNameVectors { .. } => "StoredElementNameVectors",
         SemanticResult::StoredElementTextVectors { .. } => "StoredElementTextVectors",
+        SemanticResult::ElementsWithCurrentTextVectors(_) => "ElementsWithCurrentTextVectors",
         SemanticResult::ArtifactVectorSearch(_) => "ArtifactVectorSearch",
         SemanticResult::StoredArtifactTextVectors { .. } => "StoredArtifactTextVectors",
         SemanticResult::Relationships(_) => "Relationships",

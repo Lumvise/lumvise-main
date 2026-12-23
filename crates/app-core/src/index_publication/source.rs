@@ -271,7 +271,9 @@ impl IndexSourceCheckout {
                 "a complete first acceptance to protect the verified source base",
             ));
         }
-        let mut changed = if initial || recovery.is_some() {
+        // Also after a removal: chunks may only reference files that are already published.
+        let whole = initial || (full && accepted.is_empty());
+        let mut changed = if whole || recovery.is_some() {
             inventory.iter().map(|entry| entry.path.clone()).collect()
         } else {
             changed_paths(&inventory, &accepted)
@@ -279,7 +281,7 @@ impl IndexSourceCheckout {
         changed.extend(successfully_projected_invalidations);
         changed.retain(|path| !protected.contains(path.as_str()));
         let mut callers = source_projection::affected_callers(&batch, &changed);
-        if !initial && before.invalidated_paths.is_empty() && recovery.is_none() {
+        if !whole && before.invalidated_paths.is_empty() && recovery.is_none() {
             callers.extend(self.outdated_callers(&batch, control)?);
             callers.retain(|path| !protected.contains(path.as_str()));
             changed = source_projection::bounded_changed_paths(&batch, &changed, &callers);

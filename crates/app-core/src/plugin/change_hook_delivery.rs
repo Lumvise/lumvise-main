@@ -25,7 +25,9 @@ mod vector;
 
 const STORAGE_HOOK_PREFIX: &str = "storage-trigger:";
 const VECTOR_HOOK_PREFIX: &str = "vector-reindex:";
-/// Change this when the embedded text changes: new hook names embed every project again.
+/// Change this when the embedded text changes: new hook names deliver every project again.
+/// shortcut: vectors do not record their recipe, so `embedded_elements` would skip the old ones;
+/// add the recipe to them and to `ElementsWithCurrentTextVectors` before the first change here.
 const VECTOR_RECIPE: &str = "content1";
 const HOOK_BATCH_SIZE: usize = 128;
 /// How long one project may work off its embedding backlog before the other hooks get their turn.
@@ -112,12 +114,7 @@ impl PluginEndpoints<'_> {
             SemanticResult::ProjectRoots(roots) => roots,
             result => return Err(semantic_result_error("project roots", result)),
         };
-        let engine = self
-            .app
-            .active_vector_engine
-            .lock()
-            .map_err(|_| AppCoreError::poisoned_mutex("active_vector_engine"))?
-            .clone();
+        let engine = self.plugin_vector_engine()?;
         let mut desired = Vec::new();
         for root in &roots {
             if let Some(engine) = &engine {

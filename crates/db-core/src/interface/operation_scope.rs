@@ -70,6 +70,7 @@ fn view_root(operation: &SemanticOperation) -> Option<&str> {
         | ElementsByIdsIncludingInactive { project_root, .. }
         | SearchElementNameVectors { project_root, .. }
         | SearchElementTextVectors { project_root, .. }
+        | ElementsWithCurrentTextVectors { project_root, .. }
         | SearchArtifactTextVectors { project_root, .. }
         | ProjectIdentity { project_root }
         | ProjectAccess { project_root }

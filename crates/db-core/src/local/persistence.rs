@@ -440,6 +440,19 @@ impl SemanticPersistence for LocalPersistence {
                     model.as_deref(),
                 )?,
             )),
+            SemanticOperation::ElementsWithCurrentTextVectors {
+                project_root,
+                semantic_element_ids,
+                engine_id,
+                model,
+            } => Ok(SemanticResult::ElementsWithCurrentTextVectors(
+                storage.elements_with_current_text_vectors(
+                    &project_root,
+                    semantic_element_ids,
+                    &engine_id,
+                    model.as_deref(),
+                )?,
+            )),
             SemanticOperation::BeginElementTextVectorGeneration { spec } => {
                 Ok(SemanticResult::ElementTextVectorGeneration(
                     storage.begin_text_vector_generation(&spec)?,

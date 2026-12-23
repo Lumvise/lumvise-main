@@ -2,7 +2,8 @@
 use super::*;
 use lumvise_contracts::SemanticIndexObservation;
 use lumvise_db_core::{
-    SemanticPartition, SemanticRecordRef, SemanticRevisionSelectionSnapshot,
+    SemanticPartition, SemanticRecordRef, SemanticRevisionPublicationOutcome,
+    SemanticRevisionSelectionSnapshot, SemanticRevisionSelectionUpdate,
     SemanticSelectionExpectation,
 };
 use std::collections::{BTreeMap, BTreeSet};
@@ -35,7 +36,7 @@ impl IndexPublicationJournal {
             generation: snapshot
                 .as_ref()
                 .map_or(0, |snapshot| snapshot.selection.generation),
-            producer_generation: 0,
+            producer_generation: self.align_producer_pin(&paths, control)?,
             last_acknowledged_operation: None,
             pending: None,
         };
@@ -44,6 +45,65 @@ impl IndexPublicationJournal {
             changes.extend(self.path_puts(&path)?);
         }
         self.rows.apply(changes, control)
+    }
+
+    /// A removed project leaves this checkout's pin behind; it must hold exactly the adopted
+    /// records, or every later publication conflicts with it. Returns the pin's generation.
+    fn align_producer_pin(
+        &self,
+        paths: &[CheckpointPath],
+        control: &InvocationControl,
+    ) -> Result<i64> {
+        let selection_id = self.rows.producer_selection_id();
+        let result = self.semantic(
+            SemanticOperation::RevisionSelection {
+                project_root: self.project_root.clone(),
+                selection_id: selection_id.clone(),
+            },
+            control,
+        )?;
+        let SemanticResult::RevisionSelection(pin) = result else {
+            return Err(invalid_checkpoint(
+                selection_id,
+                "an exact revision selection",
+            ));
+        };
+        let Some(pin) = pin else {
+            return Ok(0);
+        };
+        let records: BTreeSet<_> = paths
+            .iter()
+            .flat_map(|path| path.elements.values().map(SemanticRecordRef::element))
+            .collect();
+        let connection_ids: BTreeSet<_> = paths
+            .iter()
+            .flat_map(|path| path.connections.keys().cloned())
+            .collect();
+        if records.is_empty() && pin.elements.is_empty() && pin.artifacts.is_empty() {
+            return Ok(pin.selection.generation);
+        }
+        let update = SemanticRevisionSelectionUpdate {
+            operation_id: format!("source-attach-{}", uuid::Uuid::new_v4()),
+            project_root: self.project_root.clone(),
+            project_id: self.binding.project_id.clone(),
+            selection_id: selection_id.clone(),
+            source_context: self.binding.source_context.clone(),
+            expected_generation: pin.selection.generation,
+            artifact_edits: Default::default(),
+            mode: pin.selection.mode,
+            records: records.into_iter().collect(),
+            connection_ids: connection_ids.into_iter().collect(),
+            source_anchor: None,
+        };
+        match self.semantic(SemanticOperation::SelectRevisions(update), control)? {
+            SemanticResult::RevisionPublication(SemanticRevisionPublicationOutcome::Accepted(
+                receipt,
+            )) => Ok(receipt.selection.generation),
+            _ => Err(invalid_checkpoint(
+                selection_id,
+                "an unchanged producer pin while attaching this checkout",
+            )),
+        }
     }
 
     /// Supplies the checkout's composite observed scope without consulting a newer server head.

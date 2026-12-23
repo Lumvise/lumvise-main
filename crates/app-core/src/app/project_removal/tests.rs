@@ -64,13 +64,15 @@ fn remove(app: &AppCore, root: &str) -> HttpResponse {
 }
 
 #[test]
-fn project_cleanup_rejects_private_document_spaces() {
+fn project_cleanup_rejects_private_document_spaces_and_online_projects() {
     let persistence = Arc::new(LocalPersistence::in_memory().unwrap());
     let app = credentialed_app(persistence.clone(), persistence);
     for scheme in lumvise_contracts::KNOWLEDGE_SPACE_SCHEMES {
         let response = remove(&app, &format!("{scheme}owner"));
         assert_eq!(response.status, "400 Bad Request");
     }
+    let online = "lumvise://projects/22222222-2222-4222-8222-222222222222";
+    assert_eq!(remove(&app, online).status, "400 Bad Request");
 }
 
 fn response_body(response: &HttpResponse) -> Value {

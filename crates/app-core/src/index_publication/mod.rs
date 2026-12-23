@@ -26,6 +26,7 @@ use records::*;
 pub(crate) use records::{FrozenIndexPublication, IndexCheckoutBinding, IndexPathDigest};
 pub(crate) use source::{IndexSourceBase, IndexSourceCheckout};
 use storage::CheckpointRows;
+pub(crate) use storage::{PRODUCER_PREFIX, forget_checkout};
 
 use crate::{AppCoreError, Result};
 use lumvise_db_core::{SemanticOperation, SemanticPersistence, SemanticResult};

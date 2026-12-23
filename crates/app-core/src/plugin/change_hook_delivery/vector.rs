@@ -106,9 +106,13 @@ impl PluginEndpoints<'_> {
         root: &str,
         elements: Vec<SemanticElement>,
     ) -> Result<Vec<ElementText>> {
+        let embedded = self.embedded_elements(root, &elements)?;
         let project = FilesystemProjectSource::open(root).ok();
         let mut files = BTreeMap::<String, Vec<SemanticElement>>::new();
         for element in elements {
+            if embedded.contains(&element.semantic_element_id) {
+                continue;
+            }
             let extraction = &element.metadata["indexer_metadata"]["extraction"];
             if element.content_fingerprint.is_some() && extraction["status"] != "binary" {
                 files.entry(element.path.clone()).or_default().push(element);
@@ -130,6 +134,32 @@ impl PluginEndpoints<'_> {
             }
         }
         Ok(texts)
+    }
+
+    /// Elements embedded before a restart or failure interrupted their batch.
+    fn embedded_elements(
+        &self,
+        root: &str,
+        elements: &[SemanticElement],
+    ) -> Result<HashSet<String>> {
+        let Some(engine) = self.plugin_vector_engine()? else {
+            return Ok(HashSet::new());
+        };
+        match self.app.semantic.execute(
+            SemanticOperation::ElementsWithCurrentTextVectors {
+                project_root: root.into(),
+                semantic_element_ids: elements
+                    .iter()
+                    .map(|element| element.semantic_element_id.clone())
+                    .collect(),
+                engine_id: engine.engine_id,
+                model: engine.model,
+            },
+            &InvocationControl::sixty_seconds(),
+        )? {
+            SemanticResult::ElementsWithCurrentTextVectors(ids) => Ok(ids),
+            other => Err(semantic_result_error("embedded elements", other)),
+        }
     }
 
     /// What the indexer stored on the file element that contains `elements`.

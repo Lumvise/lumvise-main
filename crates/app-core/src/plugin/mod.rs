@@ -243,6 +243,16 @@ impl<'app> PluginEndpoints<'app> {
             .clone()
             .map(|service| service.vectorizer))
     }
+
+    /// Engine and model of the installed vectorizer.
+    pub(crate) fn plugin_vector_engine(&self) -> crate::Result<Option<VectorEngineIdentity>> {
+        Ok(self
+            .app
+            .active_vector_engine
+            .lock()
+            .map_err(|_| AppCoreError::poisoned_mutex("active_vector_engine"))?
+            .clone())
+    }
 }
 
 const VECTOR_ENGINE_IDENTITY_PROBE_TEXT: &str = "lumvise-vector-engine-identity-probe";

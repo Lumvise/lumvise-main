@@ -5,10 +5,12 @@ use crate::local::grafeo::committed_columns::CommittedPropertyRows;
 use crate::local::grafeo::graph_reads::{CommittedGraph, GrafeoResult, read_in_chunks};
 use crate::local::grafeo::graph_row_projection::expand_vector;
 use crate::local::grafeo::graph_rows::{
-    artifact_is_current_in_project, project_member_ids, semantic_element_by_id_selective,
+    artifact_is_current_in_project, nodes_by_label_and_property, project_member_ids,
+    semantic_element_by_id_selective, string_property,
 };
 use crate::local::grafeo::indexed_graph::IndexedGraph;
 use crate::local::grafeo::semantic_storage::SemanticStorage;
+use crate::local::sql::validation::require_non_empty;
 use crate::{Result, VectorSearchResult};
 use grafeo::{NodeId, Snapshot, Value as GrafeoValue};
 #[cfg(test)]
@@ -164,6 +166,45 @@ impl<'db> SemanticStorage<'db> {
                     }),
                 )
             })
+        })
+    }
+
+    /// Returns the given active elements whose stored text vector is from this engine and
+    /// model and has the element's current fingerprint, as search requires it.
+    pub fn elements_with_current_text_vectors(
+        &self,
+        project_root: &str,
+        mut semantic_element_ids: HashSet<String>,
+        engine_id: &str,
+        model: Option<&str>,
+    ) -> Result<HashSet<String>> {
+        require_non_empty(project_root, "non-empty project root")?;
+        self.graph.read(|graph| {
+            let mut current = HashSet::new();
+            for id in semantic_element_ids.drain() {
+                self.check_active()?;
+                let vectors = nodes_by_label_and_property(
+                    graph,
+                    ELEMENT_TEXT_VECTOR_LABEL,
+                    "semantic_element_id",
+                    &id,
+                )?;
+                let Some(vector) = vectors.iter().find(|vector| {
+                    string_property(vector, "engine_id").as_deref() == Some(engine_id)
+                        && string_property(vector, "model").as_deref() == model.or(Some(""))
+                }) else {
+                    continue;
+                };
+                let fingerprint = string_property(vector, "content_fingerprint");
+                if semantic_element_by_id_selective(graph, &id)?.is_some_and(|element| {
+                    element.project_root == project_root
+                        && element.lifecycle == "active"
+                        && element.content_fingerprint == fingerprint
+                }) {
+                    current.insert(id);
+                }
+            }
+            Ok(current)
         })
     }
 }
