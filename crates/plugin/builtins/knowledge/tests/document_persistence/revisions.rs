@@ -357,3 +357,57 @@ fn an_old_counter_cannot_overwrite_a_different_locator_after_explicit_selection_
         current
     );
 }
+
+#[test]
+fn documents_can_be_created_again_after_their_project_was_removed() {
+    let mut host = DocumentBoundaryHost::new();
+    host.knowledge("create_document", report()).unwrap();
+    let SemanticResult::RevisionHistory(history) =
+        host.execute(SemanticOperation::RevisionHistory {
+            project_root: "/project".into(),
+        })
+    else {
+        panic!("expected document history");
+    };
+    // Removing a project selects nothing and keeps its history, as the app does.
+    let removal = serde_json::from_value(json!({"operation_id":"project-removal", "project_root":"/project",
+        "project_id":history.project_id, "selection_id":"working", "source_context":"local", "mode":"follow_accepted",
+        "expected_generation":history.selection("working").unwrap().selection.generation,
+        "records":[], "connection_ids":[], "source_anchor":null})).unwrap();
+    host.execute(SemanticOperation::SelectRevisions(removal));
+
+    let mut next = report();
+    next["document_id"] = json!("report:after-reimport");
+    host.knowledge("create_document", next).unwrap();
+    assert_eq!(
+        host.knowledge("list_documents", json!({"project_root": "/project"}))
+            .unwrap()["documents"][0]["document_id"],
+        "report:after-reimport"
+    );
+}
+
+#[test]
+fn repeating_a_create_after_its_document_was_deleted_asks_for_a_new_operation_id() {
+    let mut host = DocumentBoundaryHost::new();
+    let first = host.knowledge("create_document", report()).unwrap();
+    let changed = host
+        .knowledge("update_document", edit(&first["document"], "second body"))
+        .unwrap()["document"]
+        .clone();
+    assert_eq!(host.knowledge("create_document", report()).unwrap(), first);
+    host.knowledge("delete_document", deletion(&changed))
+        .unwrap();
+
+    let error = host.knowledge("create_document", report()).unwrap_err();
+    assert_eq!(error.code, "knowledge_record_deleted");
+    assert!(error.message.contains("operation_id"), "{}", error.message);
+    assert!(host.knowledge("get_document", identity()).is_err());
+
+    let mut again = report();
+    again["operation_id"] = json!("create-again");
+    let recreated = host.knowledge("create_document", again).unwrap();
+    assert_eq!(
+        host.knowledge("get_document", identity()).unwrap(),
+        recreated
+    );
+}

@@ -1,6 +1,7 @@
 use crate::{DbError, Result, SemanticRecoveryStatus};
 use chrono::Utc;
 use rusqlite::{Connection, OptionalExtension, params};
+use serde::{Deserialize, Serialize};
 
 pub(crate) fn latest_published_commit_version(conn: &Connection) -> Result<i64> {
     let mut statement = conn.prepare_cached(
@@ -51,26 +52,132 @@ pub(crate) fn resolve_rolled_back_commit(conn: &Connection, commit_version: i64)
     Ok(())
 }
 
+/// Marks an unfinished commit whose graph transaction also writes the publication marker.
+/// Databases can still hold unfinished commits of older versions, which have no such proof.
+const GRAPH_EVIDENCE: &str = "publication marked in the graph";
+/// Optional second line in `failure_message` for archive restores that must update
+/// `semantic_project_lineages` only once the graph commit is confirmed.
+const RESTORE_IDENTITY_PREFIX: &str = "restore_project_identity=";
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) struct PendingProjectIdentityRestore {
+    pub(crate) project_root: String,
+    pub(crate) project_id: String,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct InterruptedPublication {
+    pub(crate) commit_version: i64,
+    pub(crate) restore_identity: Option<PendingProjectIdentityRestore>,
+}
+
+/// Returns the unfinished commit whose outcome the graph can prove.
+pub(crate) fn interrupted_publication(conn: &Connection) -> Result<Option<InterruptedPublication>> {
+    let row = conn
+        .query_row(
+            "SELECT commit_version, failure_message FROM semantic_commits
+             WHERE state IN ('pending', 'failed')
+               AND substr(failure_message, 1, length(?1)) = ?1",
+            [GRAPH_EVIDENCE],
+            |row| Ok((row.get::<_, i64>(0)?, row.get::<_, Option<String>>(1)?)),
+        )
+        .optional()?;
+    let Some((commit_version, message)) = row else {
+        return Ok(None);
+    };
+    let restore_identity = message
+        .as_deref()
+        .and_then(|text| text.lines().nth(1))
+        .and_then(|line| line.strip_prefix(RESTORE_IDENTITY_PREFIX))
+        .map(serde_json::from_str)
+        .transpose()?;
+    Ok(Some(InterruptedPublication {
+        commit_version,
+        restore_identity,
+    }))
+}
+
+/// Finishes or discards the commit named by `interrupted_publication`, as the graph proves.
+pub(crate) fn settle_interrupted_publication(
+    conn: &Connection,
+    interrupted: &InterruptedPublication,
+    in_graph: bool,
+) -> Result<()> {
+    let (state, published_at) = if in_graph {
+        ("published", Some(Utc::now().to_rfc3339()))
+    } else {
+        ("resolved", None)
+    };
+    let transaction = conn.unchecked_transaction()?;
+    if in_graph && let Some(restore) = &interrupted.restore_identity {
+        crate::local::sql::project_lineages::restore_project_identity(
+            &transaction,
+            &restore.project_root,
+            &restore.project_id,
+            true,
+        )?;
+    }
+    transaction.execute(
+        "UPDATE semantic_commits SET state = ?1, published_at = ?2, failure_message = NULL
+         WHERE commit_version = ?3 AND state IN ('pending', 'failed')",
+        params![state, published_at, interrupted.commit_version],
+    )?;
+    transaction.commit()?;
+    Ok(())
+}
+
 pub(crate) fn begin_semantic_commit(conn: &Connection) -> Result<i64> {
     begin_semantic_commit_after(conn, 0)
 }
 
 pub(crate) fn begin_semantic_commit_after(conn: &Connection, archived_version: i64) -> Result<i64> {
-    reject_unresolved_commit(conn)?;
-    let next = latest_commit_version(conn)?
-        .max(archived_version)
-        .checked_add(1)
-        .ok_or_else(|| {
-            DbError::invalid_value(
-                archived_version.to_string(),
-                "a semantic commit version with room for the next publication",
-            )
-        })?;
+    begin_semantic_commit_with_evidence(conn, archived_version, GRAPH_EVIDENCE)
+}
+
+pub(crate) fn begin_semantic_commit_for_restore(
+    conn: &Connection,
+    archived_version: i64,
+    restore: &PendingProjectIdentityRestore,
+) -> Result<i64> {
+    let evidence = format!(
+        "{GRAPH_EVIDENCE}\n{RESTORE_IDENTITY_PREFIX}{}",
+        serde_json::to_string(restore)?
+    );
+    begin_semantic_commit_with_evidence(conn, archived_version, &evidence)
+}
+
+fn begin_semantic_commit_with_evidence(
+    conn: &Connection,
+    archived_version: i64,
+    evidence: &str,
+) -> Result<i64> {
+    // Nothing can follow an unresolved commit, so the latest one tells for all.
+    let latest = conn
+        .query_row(
+            "SELECT commit_version, state FROM semantic_commits
+             ORDER BY commit_version DESC LIMIT 1",
+            [],
+            |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?)),
+        )
+        .optional()?;
+    let latest = match latest {
+        Some((version, state)) if matches!(state.as_str(), "pending" | "failed") => {
+            return Err(DbError::unresolved_commit(version, state));
+        }
+        Some((version, _)) => version,
+        None => 0,
+    };
+    let next = latest.max(archived_version).checked_add(1).ok_or_else(|| {
+        DbError::invalid_value(
+            archived_version.to_string(),
+            "a semantic commit version with room for the next publication",
+        )
+    })?;
     let mut statement = conn.prepare_cached(
-        "INSERT INTO semantic_commits(commit_version, state, created_at)
-         VALUES (?1, 'pending', ?2)",
+        "INSERT INTO semantic_commits(commit_version, state, failure_message, created_at)
+         VALUES (?1, 'pending', ?2, ?3)",
     )?;
-    statement.execute(params![next, Utc::now().to_rfc3339()])?;
+    statement.execute(params![next, evidence, Utc::now().to_rfc3339()])?;
     Ok(next)
 }
 
@@ -123,7 +230,7 @@ pub(crate) fn fail_semantic_commit(
 ) -> Result<()> {
     conn.execute(
         "UPDATE semantic_commits SET state = 'failed',
-         failure_message = COALESCE(failure_message || ': ', '') || ?1
+         failure_message = COALESCE(failure_message || char(10), '') || ?1
          WHERE commit_version = ?2 AND state = 'pending'",
         params![failure_message, commit_version],
     )?;
@@ -143,13 +250,4 @@ pub(crate) fn reject_unresolved_commit(conn: &Connection) -> Result<()> {
         Some((commit_version, state)) => Err(DbError::unresolved_commit(commit_version, state)),
         None => Ok(()),
     }
-}
-
-fn latest_commit_version(conn: &Connection) -> Result<i64> {
-    let version = conn.query_row(
-        "SELECT COALESCE(MAX(commit_version), 0) FROM semantic_commits",
-        [],
-        |row| row.get(0),
-    )?;
-    Ok(version)
 }

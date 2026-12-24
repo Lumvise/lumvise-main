@@ -333,7 +333,7 @@ async fn serve_controlled_invocation(
     route: String,
 ) {
     let started = Instant::now();
-    let (request_id, handle) =
+    let (call, handle) =
         match crate::plugin::mcp_http_bridge::start_controlled_invoke(&app, &request) {
             Ok(started) => started,
             Err(response) => {
@@ -357,7 +357,7 @@ async fn serve_controlled_invocation(
             let _ = handle.await;
         }
         result = &mut handle => {
-            let response = crate::plugin::mcp_http_bridge::controlled_invoke_result(request_id, result);
+            let response = crate::plugin::mcp_http_bridge::controlled_invoke_result(call, result);
             crate::observability::record_http_request(
                 &method,
                 &route,

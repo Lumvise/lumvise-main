@@ -30,6 +30,26 @@ pub(super) fn read_in_chunks<I, T>(
     read_in_chunks_of(READ_BATCH_CHUNK, ids, read)
 }
 
+/// Fails once the invocation that wants a long read has expired or was cancelled.
+pub(crate) type ActiveCheck<'a> = &'a dyn Fn() -> Result<()>;
+
+/// For reads small enough to finish regardless of their invocation.
+pub(crate) const UNCHECKED: ActiveCheck<'static> = &|| Ok(());
+
+/// `read_in_chunks` for long reads: stops before the next chunk when `check` fails.
+pub(super) fn read_in_active_chunks<I, T>(
+    ids: &[I],
+    check: ActiveCheck<'_>,
+    mut read: impl FnMut(&[I]) -> grafeo::Result<Vec<T>>,
+) -> Result<Vec<T>> {
+    let mut rows = Vec::with_capacity(ids.len());
+    for part in ids.chunks(READ_BATCH_CHUNK) {
+        check()?;
+        rows.extend(read(part).db()?);
+    }
+    Ok(rows)
+}
+
 fn read_in_chunks_of<I, T>(
     chunk: usize,
     ids: &[I],

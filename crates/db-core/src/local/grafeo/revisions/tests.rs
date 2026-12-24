@@ -1,6 +1,7 @@
 //! Real graph/SQL collection with the runtime's injected clock; no sleeps or public test hooks.
 use super::*;
 use crate::local::clock::Clock;
+use crate::local::grafeo::graph_reads::UNCHECKED;
 use crate::local::runtime::DbCore;
 use crate::local::sql::artifact_blobs::ArtifactBlobRepository;
 use chrono::{DateTime, Utc};
@@ -88,6 +89,44 @@ fn request(
         removed_artifact_ids: vec![],
         source_anchor: None,
     }
+}
+
+#[test]
+fn a_document_saved_during_an_interruption_is_complete_after_the_next_start() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("interrupted.db");
+    let db = DbCore::open(&path).unwrap();
+    let storage = db.storage_manager().semantic_storage();
+    let publication = request(&storage, "interrupted", 1, note("note", "the only copy"));
+    let content = publication.artifacts[0]
+        .stored_artifact(&publication.project_id)
+        .unwrap()
+        .content_ref
+        .unwrap();
+    // As when the disk fills up after the graph commit: SQL cannot record the publication.
+    db.conn
+        .write_conn()
+        .execute_batch(
+            "CREATE TEMP TRIGGER full_disk BEFORE UPDATE OF state ON semantic_commits
+             WHEN new.state = 'published' BEGIN SELECT RAISE(ABORT, 'disk full'); END",
+        )
+        .unwrap();
+    let error = storage.publish_revisions(&publication).unwrap_err();
+    assert!(error.to_string().contains("disk full"), "{error}");
+    drop(db);
+
+    let db = DbCore::open(&path).unwrap();
+    let storage = db.storage_manager().semantic_storage();
+    let selection = storage.revision_selection("/revisions", "working").unwrap();
+    assert_eq!(selection.unwrap().expectation.generation, 1);
+    let blobs = ArtifactBlobRepository::with_clock(storage.conn, storage.clock.clone());
+    let stored = blobs.blob(&content).unwrap().unwrap();
+    assert_eq!(stored.content, b"the only copy");
+    // The caller got an error, so it repeats the same request.
+    assert!(matches!(
+        storage.publish_revisions(&publication).unwrap(),
+        SemanticRevisionPublicationOutcome::Accepted(_)
+    ));
 }
 
 #[test]
@@ -606,6 +645,72 @@ fn selection_reads_hydrate_each_required_body_once() {
     );
 }
 
+/// More rows than one thread reads, and more than one step.
+#[test]
+fn a_large_selection_equals_the_complete_history_and_stops_with_its_caller() {
+    let db = DbCore::in_memory().unwrap();
+    let storage = db.storage_manager().semantic_storage();
+    let mut publication = request(&storage, "first", 0, note("note", "exact evidence"));
+    let structure = publication.structure.as_mut().unwrap();
+    let source = structure.elements[0].clone();
+    for index in 0..2_500 {
+        let id = format!("source-{index}");
+        structure.elements.push(SemanticElement {
+            semantic_element_id: id.clone(),
+            path: format!("{index}.rs"),
+            ..source.clone()
+        });
+        structure.relationships.push(SemanticRelationship {
+            project_root: "/revisions".into(),
+            source_element_id: id,
+            target_element_id: "source-0".into(),
+            relationship_kind: "calls".into(),
+            label: "calls".into(),
+            metadata: json!({}),
+        });
+    }
+    // The note keeps the first revision of what it depends on, which is no longer selected.
+    publication.artifacts[0].artifact.semantic_element_id = "source-7".into();
+    publication.artifacts[0].artifact.dependencies = serde_json::from_value(
+        json!([{"target":{"target_kind":"semantic_element","semantic_element_id":"source"}}]),
+    )
+    .unwrap();
+    storage.publish_revisions(&publication).unwrap();
+    let mut edited = request(&storage, "second", 1, note("unused", "unused"));
+    edited.artifacts.clear();
+    edited.structure.as_mut().unwrap().partition = Some(SemanticPartition {
+        project_root: "/revisions".into(),
+        provider_instance_id: None,
+        replace_paths: vec!["main.rs".into()],
+    });
+    storage.publish_revisions(&edited).unwrap();
+
+    let complete = storage.revision_history("/revisions").unwrap();
+    let (selected, _) = selected_state_body_reads(&db, complete.commit_version);
+    let snapshot = selected.snapshot("working", "now").unwrap().unwrap();
+    assert_eq!(snapshot.elements.len(), 2_501);
+    assert_eq!(snapshot.required_records.len(), 1);
+    assert_eq!(Some(snapshot), complete.snapshot("working", "now").unwrap());
+
+    let checks = std::cell::Cell::new(0);
+    let stopped = db.graph.stable_read(|graph| {
+        super::super::revision_basis::load_selected_revision_state(
+            graph,
+            "/revisions",
+            "working",
+            complete.commit_version,
+            &|| {
+                checks.set(checks.get() + 1);
+                (checks.get() < 3)
+                    .then_some(())
+                    .ok_or_else(|| DbError::invalid_value("read", "a waiting caller"))
+            },
+        )
+    });
+    assert!(stopped.is_err());
+    assert_eq!(checks.get(), 3);
+}
+
 fn selected_state_body_reads(db: &DbCore, commit_version: i64) -> (SemanticRevisionState, usize) {
     super::super::revision_rows::take_revision_body_reads();
     let state = db
@@ -616,6 +721,7 @@ fn selected_state_body_reads(db: &DbCore, commit_version: i64) -> (SemanticRevis
                 "/revisions",
                 "working",
                 commit_version,
+                UNCHECKED,
             )
         })
         .unwrap();
@@ -716,6 +822,7 @@ fn assert_scoped_source_basis(
             storage.graph,
             &query,
             complete.commit_version,
+            UNCHECKED,
         )
         .unwrap();
         assert_eq!(
@@ -776,6 +883,7 @@ fn scoped_membership_still_loads_the_exact_older_revision_of_a_pin() {
             storage.graph,
             &query,
             0,
+            UNCHECKED,
         )
         .unwrap();
         assert_eq!(state.records.len(), 1);
@@ -849,6 +957,7 @@ fn scoped_membership_keeps_older_endpoints_of_a_selected_connection() {
             storage.graph,
             &query,
             0,
+            UNCHECKED,
         )
         .unwrap();
         assert_eq!(state.records.len(), 2);
@@ -936,3 +1045,5 @@ fn artifact_basis_size(unrelated: usize) -> (usize, usize) {
         .unwrap();
     (delta.added_records.len(), delta.removed_records.len())
 }
+
+mod selection_basis;

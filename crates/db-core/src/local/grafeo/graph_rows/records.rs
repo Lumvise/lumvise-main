@@ -130,16 +130,33 @@ const COMPLETE_EDGE_PROPERTIES: &[&str] = &[
     "metadata_json",
 ];
 
+#[cfg(test)]
 pub(crate) fn complete_project_rows(
     database: &IndexedGraph,
     project_root: &str,
 ) -> Result<CompleteProjectRows> {
+    checked_project_rows(database, project_root, UNCHECKED)
+}
+
+pub(crate) fn checked_project_rows(
+    database: &IndexedGraph,
+    project_root: &str,
+    check: ActiveCheck<'_>,
+) -> Result<CompleteProjectRows> {
     let element_ids = database
         .find_nodes_by_property(PROJECT_ROOT_PROPERTY, &GrafeoValue::from(project_root))
         .db()?;
-    let elements = selective_elements(database, &element_ids, Some(project_root), true)?;
-    let (relationships, artifact_ids) = selective_adjacency(database, &element_ids, project_root)?;
-    let artifacts = selective_artifacts(database, &elements, &artifact_ids, None)?;
+    let elements = selective_elements_in_view(
+        database,
+        &element_ids,
+        Some(project_root),
+        true,
+        ElementReadView::Retained,
+        check,
+    )?;
+    let (relationships, artifact_ids) =
+        selective_adjacency(database, &element_ids, project_root, check)?;
+    let artifacts = selective_artifacts(database, &elements, &artifact_ids, None, check)?;
     Ok(CompleteProjectRows {
         elements,
         relationships,
@@ -165,7 +182,7 @@ pub(crate) fn project_artifacts_selective(
         }
     }
     if !managed.is_empty() {
-        return selective_artifacts(database, &[], &managed, artifact_namespace);
+        return selective_artifacts(database, &[], &managed, artifact_namespace, UNCHECKED);
     }
     // Artifact search needs only owners of existing artifacts, not every source
     // element in a large project. Keep the same project-membership predicate.
@@ -204,7 +221,7 @@ pub(crate) fn artifacts_by_ids_selective(
                 .db()?,
         );
     }
-    selective_artifacts(database, &[], &node_ids, None)
+    selective_artifacts(database, &[], &node_ids, None, UNCHECKED)
 }
 pub(super) fn selective_node_property_batch(
     snapshot: &Snapshot,
@@ -298,6 +315,7 @@ pub(crate) fn selective_elements(
         project_root,
         include_inactive,
         ElementReadView::Retained,
+        UNCHECKED,
     )
 }
 
@@ -313,6 +331,7 @@ pub(crate) fn selective_current_elements(
         project_root,
         include_inactive,
         ElementReadView::Current,
+        UNCHECKED,
     )
 }
 
@@ -327,6 +346,7 @@ fn selective_elements_in_view(
     project_root: Option<&str>,
     include_inactive: bool,
     view: ElementReadView,
+    check: ActiveCheck<'_>,
 ) -> Result<Vec<SemanticElement>> {
     let snapshot = database.committed_snapshot()?;
     let keys = COMPLETE_ELEMENT_PROPERTIES
@@ -336,10 +356,9 @@ fn selective_elements_in_view(
     #[cfg(test)]
     record_selective_node_batch_call();
     // GRAFEO06-REVIEW(4): committed ReadView batch; 0.5 read live columns then masked by epoch.
-    let rows = read_in_chunks(node_ids, |chunk| {
+    let rows = read_in_active_chunks(node_ids, check, |chunk| {
         snapshot.node_properties_selective_batch(chunk, &keys, snapshot.view())
-    })
-    .db()?
+    })?
     .committed_nodes(&snapshot, node_ids)?;
     Ok(node_ids
         .iter()
@@ -407,11 +426,13 @@ pub(super) fn selective_adjacency(
     database: &IndexedGraph,
     element_nodes: &[NodeId],
     project_root: &str,
+    check: ActiveCheck<'_>,
 ) -> Result<(Vec<SemanticRelationship>, Vec<NodeId>)> {
     let snapshot = database.committed_snapshot()?;
     let view = snapshot.view();
     let mut adjacency = Vec::new();
     for source in element_nodes {
+        check()?;
         // GRAFEO06-REVIEW(5): committed adjacency; 0.5 edges_from listed the live store's edges.
         for (target, edge) in snapshot
             .edges(*source, Direction::Outgoing, &[], view)
@@ -430,10 +451,9 @@ pub(super) fn selective_adjacency(
         .collect::<Vec<_>>();
     #[cfg(test)]
     record_selective_edge_batch_call();
-    let properties = read_in_chunks(&edge_ids, |chunk| {
+    let properties = read_in_active_chunks(&edge_ids, check, |chunk| {
         snapshot.edge_properties_selective_batch(chunk, &edge_keys, view)
-    })
-    .db()?
+    })?
     .committed_edges(&snapshot, &edge_ids)?;
     let mut relationships = Vec::new();
     let mut artifact_nodes = Vec::new();
@@ -570,6 +590,7 @@ pub(super) fn selective_artifacts(
     elements: &[SemanticElement],
     edge_artifact_nodes: &[NodeId],
     artifact_namespace: Option<&str>,
+    check: ActiveCheck<'_>,
 ) -> Result<Vec<SemanticArtifact>> {
     let owner_ids = elements
         .iter()
@@ -577,6 +598,7 @@ pub(super) fn selective_artifacts(
         .collect::<HashSet<_>>();
     let mut node_ids = edge_artifact_nodes.to_vec();
     for element_id in &owner_ids {
+        check()?;
         node_ids.extend(
             database
                 .find_nodes_by_property(
@@ -595,10 +617,9 @@ pub(super) fn selective_artifacts(
         .collect::<Vec<_>>();
     #[cfg(test)]
     record_selective_node_batch_call();
-    let rows = read_in_chunks(&node_ids, |chunk| {
+    let rows = read_in_active_chunks(&node_ids, check, |chunk| {
         snapshot.node_properties_selective_batch(chunk, &keys, snapshot.view())
-    })
-    .db()?
+    })?
     .committed_nodes(&snapshot, &node_ids)?;
     let mut seen = HashSet::new();
     Ok(node_ids

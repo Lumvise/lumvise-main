@@ -41,7 +41,7 @@ fn resolve_snippet_element(
     )?;
     let element = active_element(&structure.elements, request)?;
     let (start_line, end_line) = source_range(&element)?;
-    check_expected_revision(request, structure.commit_version)?;
+    check_expected_revision(context, request, structure.commit_version)?;
     Ok(IndexedSnippetElement {
         element,
         start_line,
@@ -115,7 +115,12 @@ fn read_snippet_location(
         indexed.start_line,
         false,
     )?;
-    check_matching_revision(request, indexed.commit_version, location.commit_version)?;
+    check_matching_revision(
+        context,
+        request,
+        indexed.commit_version,
+        location.commit_version,
+    )?;
     require_project_root(
         &location.project_root,
         &request.project_root,
@@ -203,25 +208,34 @@ fn add_snippet_metadata(
     result["published_at"] = json!(location.published_at);
 }
 
-fn check_expected_revision(request: &Request, revision: i64) -> Result<(), PluginError> {
-    if request
-        .expected_commit_version
-        .is_some_and(|expected| expected != revision)
+/// Search results keep their version while the project is unchanged, so an older one still matches.
+fn check_expected_revision(
+    context: &mut PluginContext<'_>,
+    request: &Request,
+    revision: i64,
+) -> Result<(), PluginError> {
+    let Some(expected) = request.expected_commit_version else {
+        return Ok(());
+    };
+    if expected == revision
+        || expected < revision
+            && storage::project_structure_revision(context, &request.project_root)? <= expected
     {
-        return Err(invalid(
-            &format!("{:?}", request.expected_commit_version),
-            "current commit_version; restart pagination after index changes",
-        ));
+        return Ok(());
     }
-    Ok(())
+    Err(invalid(
+        &format!("{:?}", request.expected_commit_version),
+        "current commit_version; restart pagination after index changes",
+    ))
 }
 
 fn check_matching_revision(
+    context: &mut PluginContext<'_>,
     request: &Request,
     structure_revision: i64,
     location_revision: i64,
 ) -> Result<(), PluginError> {
-    check_expected_revision(request, location_revision)?;
+    check_expected_revision(context, request, location_revision)?;
     if structure_revision != location_revision {
         return Err(invalid(
             &format!("{structure_revision} -> {location_revision}"),

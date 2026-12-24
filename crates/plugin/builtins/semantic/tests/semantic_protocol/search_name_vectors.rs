@@ -120,3 +120,33 @@ fn rebuild_of_a_local_project_counts_names_without_embedding_them() {
     assert!(broker.element_name_vectors("/work/demo").is_empty());
     runtime.stop(PLUGIN_ID).expect("stop");
 }
+
+#[test]
+fn a_failed_rebuild_of_an_online_project_disables_its_name_vectors() {
+    let workspace = tempfile::tempdir().expect("workspace");
+    let (_, installed) = signed_install(workspace.path(), &SigningKey::from_bytes(&[77; 32]));
+    let broker = Arc::new(MemoryCapabilityBroker::default());
+    let runtime = system(Arc::clone(&broker));
+    runtime.install(&installed).expect("install");
+    runtime.start(PLUGIN_ID).expect("start");
+    let batch = broker.observe_fixture(online_index_batch());
+    success(
+        runtime
+            .invoke(PLUGIN_ID, INGEST_EXPORT_ID, batch)
+            .expect("ingest"),
+    );
+    index_render_name(&runtime, &broker);
+    broker.fail_store_operation("store_element_name_vectors");
+    let rebuilt = success(support::run_rebuild(
+        &runtime,
+        json!({"action": "start", "project_root": ONLINE_ROOT, "operation_id": "names", "mode": "names"}),
+    ));
+    assert_eq!(rebuilt["status"], "failed");
+    let response = search_project(
+        &runtime,
+        json!({"query": "render", "project_root": ONLINE_ROOT}),
+    );
+    assert_eq!(response["mode"], "lexical_fallback");
+    assert_eq!(response["index_state"], "failed");
+    runtime.stop(PLUGIN_ID).expect("stop");
+}

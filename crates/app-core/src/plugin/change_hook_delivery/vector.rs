@@ -12,10 +12,78 @@ use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::io::Read;
 use std::path::Path;
+use std::sync::{Mutex, MutexGuard};
+use tracing::warn;
 
+/// The first retry of a skipped element comes in the next cycle, then the wait doubles.
+const FIRST_RETRY_SECONDS: i64 = 10;
+const MAX_RETRY_SECONDS: i64 = 3_600;
 const PROGRESS_GROUP_SIZE: usize = 16;
 /// The indexer extracts nothing from larger files either.
 const MAX_SOURCE_BYTES: u64 = 32 * 1024 * 1024;
+
+/// Elements acknowledged without a vector because their file could not be read as indexed, by hook.
+/// The file may return to its indexed content, which is no change and is not delivered again.
+/// shortcut: a restart forgets them; find active elements without a vector if that matters.
+#[derive(Default)]
+pub(in crate::plugin) struct SkippedVectors(Mutex<HashMap<String, HashMap<String, Retry>>>);
+
+struct Retry {
+    due: i64,
+    wait: i64,
+}
+
+impl SkippedVectors {
+    fn lock(&self) -> MutexGuard<'_, HashMap<String, HashMap<String, Retry>>> {
+        self.0.lock().unwrap_or_else(|error| error.into_inner())
+    }
+
+    pub(super) fn keep_only(&self, registrations: &[ChangeHookRegistration]) {
+        self.lock().retain(|hook, _| {
+            registrations
+                .iter()
+                .any(|registration| &registration.hook_name == hook)
+        });
+    }
+
+    fn add(&self, hook: &str, ids: Vec<String>, now: i64) {
+        if ids.is_empty() {
+            return;
+        }
+        let retries = ids.into_iter().map(|id| {
+            let wait = FIRST_RETRY_SECONDS;
+            (id, Retry { due: now, wait })
+        });
+        self.lock().entry(hook.into()).or_default().extend(retries);
+    }
+
+    /// One batch of elements to try again, longest due first.
+    fn due(&self, hook: &str, now: i64) -> HashSet<String> {
+        let skipped = self.lock();
+        let mut due = skipped
+            .get(hook)
+            .into_iter()
+            .flatten()
+            .filter(|(_, retry)| retry.due <= now)
+            .collect::<Vec<_>>();
+        due.sort_by_key(|(id, retry)| (retry.due, *id));
+        due.truncate(HOOK_BATCH_SIZE);
+        due.into_iter().map(|(id, _)| id.clone()).collect()
+    }
+
+    /// Forgets the tried elements except those skipped again.
+    fn tried(&self, hook: &str, tried: &HashSet<String>, skipped: &HashSet<String>, now: i64) {
+        if let Some(retries) = self.lock().get_mut(hook) {
+            retries.retain(|id, retry| {
+                if skipped.contains(id) {
+                    retry.due = now + retry.wait;
+                    retry.wait = (retry.wait * 2).min(MAX_RETRY_SECONDS);
+                }
+                skipped.contains(id) || !tried.contains(id)
+            });
+        }
+    }
+}
 
 struct VectorWork {
     elements: Vec<ElementText>,
@@ -35,13 +103,19 @@ impl PluginEndpoints<'_> {
         &self,
         registration: &ChangeHookRegistration,
         vectorizer: &(dyn ArtifactTextVectorizer + Send + Sync),
+        now_unix_seconds: i64,
     ) -> Result<ChangeHookRun> {
         let batch = self.vector_dirty_batch(&registration.hook_name)?;
-        let work = self.vector_work(registration, &batch)?;
+        let (work, skipped) = self.vector_work(registration, &batch)?;
         let mut run = vector_run(&registration.hook_name, &batch);
         let progress =
             self.compute_and_store_vectors(&registration.scope.project_root, work, vectorizer)?;
         run.delivered = batch.changed.len();
+        self.app.plugin_host_services.skipped_vectors.add(
+            &registration.hook_name,
+            skipped,
+            now_unix_seconds,
+        );
         run.acknowledged = self.acknowledge_change_hook(batch)?;
         if run.acknowledged {
             if let Some(progress) = &progress {
@@ -49,6 +123,35 @@ impl PluginEndpoints<'_> {
             }
         }
         Ok(run)
+    }
+
+    /// Embeds elements whose file can be read as indexed again.
+    pub(super) fn retry_skipped_vectors(
+        &self,
+        registration: &ChangeHookRegistration,
+        vectorizer: &(dyn ArtifactTextVectorizer + Send + Sync),
+        now_unix_seconds: i64,
+    ) -> Result<()> {
+        let hook = &registration.hook_name;
+        let root = &registration.scope.project_root;
+        let retries = &self.app.plugin_host_services.skipped_vectors;
+        let due = retries.due(hook, now_unix_seconds);
+        if due.is_empty() {
+            return Ok(());
+        }
+        let mut elements = self.vector_elements(root, due.clone())?;
+        elements.retain(|element| element.lifecycle == "active");
+        let (elements, skipped) = self.content_texts(root, elements)?;
+        let work = VectorWork {
+            elements,
+            artifacts: Vec::new(),
+        };
+        if let Some(progress) = self.compute_and_store_vectors(root, work, vectorizer)? {
+            progress.succeeded();
+        }
+        let skipped = skipped.into_iter().collect();
+        retries.tried(hook, &due, &skipped, now_unix_seconds);
+        Ok(())
     }
 
     fn vector_dirty_batch(&self, hook_name: &str) -> Result<ChangeBatch> {
@@ -67,16 +170,18 @@ impl PluginEndpoints<'_> {
         }
     }
 
+    /// Returns the texts to embed and the skipped elements of `content_texts`.
     fn vector_work(
         &self,
         registration: &ChangeHookRegistration,
         batch: &ChangeBatch,
-    ) -> Result<VectorWork> {
+    ) -> Result<(VectorWork, Vec<String>)> {
         if batch.changed.is_empty() {
-            return Ok(VectorWork {
+            let work = VectorWork {
                 elements: Vec::new(),
                 artifacts: Vec::new(),
-            });
+            };
+            return Ok((work, Vec::new()));
         }
         let ids = batch
             .changed
@@ -90,24 +195,26 @@ impl PluginEndpoints<'_> {
             .filter(|element| element.lifecycle == "active" && !element.name.trim().is_empty())
             .collect();
         let root = registration.scope.project_root.as_str();
-        let elements = if Path::new(root).is_absolute() {
+        let (elements, skipped) = if Path::new(root).is_absolute() {
             self.content_texts(root, elements)?
         } else {
-            elements.into_iter().map(name_text).collect()
+            (elements.into_iter().map(name_text).collect(), Vec::new())
         };
-        Ok(VectorWork {
+        let work = VectorWork {
             elements,
             artifacts,
-        })
+        };
+        Ok((work, skipped))
     }
 
+    /// Returns the texts to embed and the elements whose file could not be read as indexed.
     fn content_texts(
         &self,
         root: &str,
         elements: Vec<SemanticElement>,
-    ) -> Result<Vec<ElementText>> {
+    ) -> Result<(Vec<ElementText>, Vec<String>)> {
         let embedded = self.embedded_elements(root, &elements)?;
-        let project = FilesystemProjectSource::open(root).ok();
+        let project = FilesystemProjectSource::open(root);
         let mut files = BTreeMap::<String, Vec<SemanticElement>>::new();
         for element in elements {
             if embedded.contains(&element.semantic_element_id) {
@@ -119,21 +226,38 @@ impl PluginEndpoints<'_> {
             }
         }
         let mut texts = Vec::new();
+        let mut skipped = Vec::new();
         for (path, elements) in files {
             let file = self.file_metadata(root, &elements)?;
             let source = match file["markdown_alias"]["content"].as_str() {
                 // Text of a converted document; converting again is slow.
-                Some(markdown) => Some(markdown.into()),
+                Some(markdown) => Ok(Some(markdown.into())),
                 None => project
                     .as_ref()
-                    .and_then(|project| read_source(project, &path).ok().flatten())
-                    .filter(|source| is_indexed_version(source, &file)),
+                    .map_err(ToString::to_string)
+                    .and_then(|project| indexed_source(project, &path, &file)),
             };
-            if let Some(source) = source {
-                texts.extend(file_texts(&source, elements));
+            match source {
+                Ok(Some(source)) => texts.extend(file_texts(&source, elements)),
+                Ok(None) => {}
+                Err(reason) => {
+                    warn!(
+                        target: "app-core::plugin_background_driver",
+                        project_root = root,
+                        path = path,
+                        reason = reason,
+                        elements = elements.len(),
+                        "content vectors wait for the file"
+                    );
+                    skipped.extend(
+                        elements
+                            .into_iter()
+                            .map(|element| element.semantic_element_id),
+                    );
+                }
             }
         }
-        Ok(texts)
+        Ok((texts, skipped))
     }
 
     /// Elements embedded before a restart or failure interrupted their batch.
@@ -416,11 +540,28 @@ fn name_text(element: SemanticElement) -> ElementText {
     }
 }
 
-/// Reads through the indexer's own project boundary; `None` for too large or non-text files.
+/// The file's indexed text, `None` if that version has none, or why it cannot be read now.
+fn indexed_source(
+    project: &FilesystemProjectSource,
+    path: &str,
+    file: &Value,
+) -> std::result::Result<Option<String>, String> {
+    let bytes = read_source(project, path).map_err(|error| error.reason)?;
+    if bytes.len() as u64 > MAX_SOURCE_BYTES {
+        return Ok(None);
+    }
+    if !is_indexed_version(&bytes, file) {
+        return Err("differs from the indexed version".into());
+    }
+    // For example a PDF that could not be converted; reading it again would not help.
+    Ok(String::from_utf8(bytes).ok())
+}
+
+/// Reads through the indexer's own project boundary, at most one byte over the limit.
 fn read_source(
     project: &FilesystemProjectSource,
     path: &str,
-) -> std::result::Result<Option<String>, ScanError> {
+) -> std::result::Result<Vec<u8>, ScanError> {
     let mut bytes = Vec::new();
     project.with_file_reader(path, &mut |reader| {
         reader
@@ -432,14 +573,11 @@ fn read_source(
                 reason: error.to_string(),
             })
     })?;
-    if bytes.len() as u64 > MAX_SOURCE_BYTES {
-        return Ok(None);
-    }
-    Ok(String::from_utf8(bytes).ok())
+    Ok(bytes)
 }
 
 /// Line numbers fit only the version that was indexed; a changed file is indexed again anyway.
-fn is_indexed_version(source: &str, file: &Value) -> bool {
+fn is_indexed_version(source: &[u8], file: &Value) -> bool {
     file["source_digest_sha256"]
         .as_str()
         .is_none_or(|digest| digest == hex::encode(Sha256::digest(source)))

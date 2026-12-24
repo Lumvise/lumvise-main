@@ -176,10 +176,6 @@ fn a_concurrent_edit_cannot_attach_its_new_token_to_an_older_listed_body() {
     let original = working_evidence(&mut host);
     host.before_list_versions = Some(json!({"project_root":"/project","artifact_id":"evidence",
         "expected_revision":original["revision"],"content":"New evidence"}));
-    assert!(
-        host.knowledge("list_knowledge", json!({"project_root":"/project"}))
-            .is_err()
-    );
     let listed = host
         .knowledge("list_knowledge", json!({"project_root":"/project"}))
         .unwrap();

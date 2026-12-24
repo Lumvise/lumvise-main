@@ -86,7 +86,7 @@ fn configure_writer_connection(conn: &Connection) -> Result<()> {
          PRAGMA journal_mode = WAL;
          PRAGMA synchronous = FULL;",
     )?;
-    Ok(())
+    flush_drive_cache(conn)
 }
 
 fn configure_reader_connection(conn: &Connection) -> Result<()> {
@@ -95,6 +95,13 @@ fn configure_reader_connection(conn: &Connection) -> Result<()> {
         "PRAGMA foreign_keys = ON;
          PRAGMA query_only = ON;",
     )?;
+    flush_drive_cache(conn)
+}
+
+/// On macOS a plain fsync leaves data in the drive's cache, while Grafeo flushes it. Without
+/// this, a power loss can lose the SQL half of a saved write. No effect on other systems.
+fn flush_drive_cache(conn: &Connection) -> Result<()> {
+    conn.execute_batch("PRAGMA fullfsync = ON; PRAGMA checkpoint_fullfsync = ON;")?;
     Ok(())
 }
 
@@ -134,5 +141,15 @@ mod durability_tests {
             sync, 2,
             "SQLite FULL must synchronize both intent and publication commits"
         );
+        drop(writer);
+        // The last connection to close checkpoints, so readers need the setting as well.
+        for connection in [connections.write_conn(), connections.read_conn()] {
+            for pragma in ["fullfsync", "checkpoint_fullfsync"] {
+                let enabled: i64 = connection
+                    .pragma_query_value(None, pragma, |row| row.get(0))
+                    .unwrap();
+                assert_eq!(enabled, 1, "{pragma}");
+            }
+        }
     }
 }

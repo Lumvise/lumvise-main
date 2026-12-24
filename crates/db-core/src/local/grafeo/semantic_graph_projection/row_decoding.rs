@@ -1,13 +1,15 @@
 use super::*;
 use crate::local::grafeo::committed_columns::CommittedPropertyRows;
-use crate::local::grafeo::graph_reads::{CommittedGraph, GrafeoResult, read_in_chunks};
+use crate::local::grafeo::graph_reads::{
+    ActiveCheck, CommittedGraph, GrafeoResult, read_in_active_chunks,
+};
 use crate::local::grafeo::indexed_graph::IndexedGraph;
 struct NodePropertyColumns {
     rows: Vec<HashMap<String, GrafeoValue>>,
 }
 
 impl NodePropertyColumns {
-    fn for_elements(snapshot: &Snapshot, ids: &[NodeId]) -> Result<Self> {
+    fn for_elements(snapshot: &Snapshot, ids: &[NodeId], check: ActiveCheck<'_>) -> Result<Self> {
         Self::selected(
             snapshot,
             ids,
@@ -21,10 +23,11 @@ impl NodePropertyColumns {
                 "lifecycle",
                 "metadata_json",
             ],
+            check,
         )
     }
 
-    fn for_artifacts(snapshot: &Snapshot, ids: &[NodeId]) -> Result<Self> {
+    fn for_artifacts(snapshot: &Snapshot, ids: &[NodeId], check: ActiveCheck<'_>) -> Result<Self> {
         Self::selected(
             snapshot,
             ids,
@@ -39,15 +42,20 @@ impl NodePropertyColumns {
                 "content_size_bytes",
                 "metadata_json",
             ],
+            check,
         )
     }
 
-    fn selected(snapshot: &Snapshot, ids: &[NodeId], keys: &[&str]) -> Result<Self> {
+    fn selected(
+        snapshot: &Snapshot,
+        ids: &[NodeId],
+        keys: &[&str],
+        check: ActiveCheck<'_>,
+    ) -> Result<Self> {
         let keys = keys.iter().map(|key| (*key).into()).collect::<Vec<_>>();
-        let rows = read_in_chunks(ids, |chunk| {
+        let rows = read_in_active_chunks(ids, check, |chunk| {
             snapshot.node_properties_selective_batch(chunk, &keys, snapshot.view())
-        })
-        .db()?
+        })?
         .committed_nodes(snapshot, ids)?
         .into_iter()
         .map(|row| {
@@ -70,6 +78,7 @@ impl NodePropertyColumns {
 pub(super) fn read_batched_rows(
     graph: &IndexedGraph,
     project_root: &str,
+    check: ActiveCheck<'_>,
 ) -> Result<BatchedGraphRows> {
     let snapshot = graph.committed_snapshot()?;
     let view = snapshot.view();
@@ -80,10 +89,9 @@ pub(super) fn read_batched_rows(
         .iter()
         .copied()
         .zip(
-            read_in_chunks(&semantic_label_ids, |chunk| {
+            read_in_active_chunks(&semantic_label_ids, check, |chunk| {
                 snapshot.node_property_batch(chunk, &semantic_id_key, view)
-            })
-            .db()?
+            })?
             .committed_nodes(&snapshot, &semantic_label_ids)?,
         )
         .filter_map(|(node_id, value)| {
@@ -105,7 +113,7 @@ pub(super) fn read_batched_rows(
         .into_iter()
         .filter(|node_id| semantic_node_ids.contains(node_id))
         .collect::<Vec<_>>();
-    let element_columns = NodePropertyColumns::for_elements(&snapshot, &candidate_ids)?;
+    let element_columns = NodePropertyColumns::for_elements(&snapshot, &candidate_ids, check)?;
     let mut all = Vec::with_capacity(candidate_ids.len());
     let mut node_ids = HashMap::with_capacity(candidate_ids.len());
     let mut semantic_ids_by_node = HashMap::with_capacity(candidate_ids.len());
@@ -128,6 +136,7 @@ pub(super) fn read_batched_rows(
     let mut adjacency = Vec::<(NodeId, NodeId, EdgeId)>::new();
     let mut seen_edges = HashSet::new();
     for source_id in node_ids.values().copied() {
+        check()?;
         // GRAFEO06-REVIEW(24): committed adjacency; 0.5 edges_from read the live store.
         for (target_id, edge_id) in snapshot
             .edges(source_id, Direction::Outgoing, &[], view)
@@ -146,10 +155,9 @@ pub(super) fn read_batched_rows(
         .iter()
         .map(|key| (*key).into())
         .collect::<Vec<_>>();
-    let edge_properties = read_in_chunks(&edge_ids, |chunk| {
+    let edge_properties = read_in_active_chunks(&edge_ids, check, |chunk| {
         snapshot.edge_properties_selective_batch(chunk, &edge_keys, view)
-    })
-    .db()?
+    })?
     .committed_edges(&snapshot, &edge_ids)?;
     let mut relationships = Vec::new();
     let mut artifact_nodes = HashMap::<NodeId, String>::new();
@@ -188,7 +196,8 @@ pub(super) fn read_batched_rows(
     let artifact_node_ids = artifact_nodes.keys().copied().collect::<Vec<_>>();
     if !artifact_node_ids.is_empty() {
         let mut seen_artifacts = HashSet::<(String, String)>::new();
-        let artifact_columns = NodePropertyColumns::for_artifacts(&snapshot, &artifact_node_ids)?;
+        let artifact_columns =
+            NodePropertyColumns::for_artifacts(&snapshot, &artifact_node_ids, check)?;
         for (row, node_id) in artifact_node_ids.iter().copied().enumerate() {
             let artifact = projection_artifact_from_properties(|key| {
                 artifact_columns.artifact_property(row, key)

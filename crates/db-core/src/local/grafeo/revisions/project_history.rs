@@ -89,16 +89,13 @@ impl SemanticStorage<'_> {
             prepare,
             // Contents go before the graph rows that name them: the other way round, a crash
             // in between would leave contents that nothing can find any more.
-            |connection, batch| {
-                let transaction = connection.unchecked_transaction()?;
-                contents::remove_revision_contents(&transaction, &batch.released_contents)?;
+            |transaction, batch| {
+                contents::remove_revision_contents(transaction, &batch.released_contents)?;
                 transaction.execute(
                     "DELETE FROM semantic_graph_projections WHERE project_root = ?1",
                     [project_root],
                 )?;
-                let version = begin_history_deletion(&transaction)?;
-                transaction.commit()?;
-                Ok(version)
+                begin_history_deletion(transaction)
             },
             |_, _| Ok(()),
             |graph, _commit, _collector, batch| {

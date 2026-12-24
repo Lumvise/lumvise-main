@@ -5,10 +5,18 @@ use lumvise_semantic_revisions::{
 };
 
 /// Lists bodies and their working versions at one commit without a per-artifact read.
+/// Any project's commit interrupts the view, so an interrupted read is recaptured.
 /// Example: observe_knowledge(context, |context| list_project_knowledge(context, root)).
 pub(crate) fn observe_knowledge(
     context: &mut PluginContext<'_>,
-    read: impl FnOnce(&mut PluginContext<'_>) -> Result<Vec<KnowledgeArtifact>, PluginError>,
+    mut read: impl FnMut(&mut PluginContext<'_>) -> Result<Vec<KnowledgeArtifact>, PluginError>,
+) -> Result<Vec<KnowledgeArtifact>, PluginError> {
+    crate::source_revisions::read_view(context, |context| observe_once(context, &mut read))
+}
+
+fn observe_once(
+    context: &mut PluginContext<'_>,
+    read: &mut impl FnMut(&mut PluginContext<'_>) -> Result<Vec<KnowledgeArtifact>, PluginError>,
 ) -> Result<Vec<KnowledgeArtifact>, PluginError> {
     let before = crate::semantic_context::current_revision(context)?;
     let mut artifacts = read(context)?;

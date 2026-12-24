@@ -1,4 +1,5 @@
 use super::*;
+use crate::local::grafeo::graph_reads::ActiveCheck;
 use crate::local::grafeo::indexed_graph::IndexedGraph;
 
 pub(crate) struct PzSnapshotData {
@@ -9,7 +10,7 @@ pub(crate) struct PzSnapshotData {
     pub(crate) element_name_vectors: Vec<StoredSemanticElementNameVector>,
 }
 impl<'db> SemanticStorage<'db> {
-    /// Extracts one complete published project graph under the graph writer gate.
+    /// Extracts one complete project graph from a single published commit.
     pub fn project_snapshot(
         &self,
         scope: &ProjectSnapshotScope,
@@ -23,7 +24,7 @@ impl<'db> SemanticStorage<'db> {
                 require_non_empty(element_id, "non-empty semantic element id")?
             }
         }
-        self.graph.stable_read(|graph| {
+        self.whole_project_read(|graph, check| {
             let commit_version = latest_published_commit_version(&self.conn.read_conn())?;
             let published_at = published_commit_timestamp(&self.conn.read_conn(), commit_version)?;
             let mut snapshot = project_snapshot(
@@ -32,6 +33,7 @@ impl<'db> SemanticStorage<'db> {
                 artifact_namespace,
                 commit_version,
                 published_at,
+                check,
             )?;
             self.hydrate_artifact_contents(&mut snapshot.artifacts)?;
             Ok(snapshot)
@@ -78,6 +80,7 @@ impl<'db> SemanticStorage<'db> {
                         commit_version,
                         self.clock.now().timestamp_millis(),
                         None,
+                        &|| self.check_active(),
                     )?
                     .state,
                 )
@@ -92,6 +95,7 @@ impl<'db> SemanticStorage<'db> {
                     None,
                     commit_version,
                     published_at,
+                    &|| self.check_active(),
                 )?,
             };
             let available_elements = match &revision_state {
@@ -250,10 +254,9 @@ impl<'db> SemanticStorage<'db> {
             }))
         })
     }
-    /// Projects one renderer graph view. The graph read gate is held only for
-    /// graph-derived work: the SQL projection-cache write happens after the gate
-    /// is released, so a blocked SQL writer can never stall graph writers that
-    /// wait on this reader.
+    /// Projects one renderer graph view. The SQL projection-cache write happens after the
+    /// graph read, so a blocked SQL writer can never stall graph writers that wait on this
+    /// reader.
     pub fn project_renderer_graph(
         &self,
         request: &crate::SemanticGraphProjectionRequest,
@@ -263,11 +266,11 @@ impl<'db> SemanticStorage<'db> {
             "non-empty project root",
         )?;
         let started = Instant::now();
-        let (projection, pending_persist) = self.graph.stable_read(|graph| {
+        let (projection, pending_persist) = self.whole_project_read(|graph, check| {
             let (commit_version, published_at) = self.latest_graph_publication()?;
             let projection_started = Instant::now();
             let (mut projection, pending_persist) =
-                self.renderer_projection(graph, request, commit_version, published_at)?;
+                self.renderer_projection(graph, request, commit_version, published_at, check)?;
             metrics::histogram!("lumvise_db_renderer_graph_stage_seconds", "stage" => "projection")
                 .record(projection_started.elapsed().as_secs_f64());
             let hydration_started = Instant::now();
@@ -300,12 +303,13 @@ impl<'db> SemanticStorage<'db> {
         request: &crate::SemanticGraphProjectionRequest,
         commit_version: i64,
         published_at: String,
+        check: ActiveCheck<'_>,
     ) -> Result<RendererProjectionOutcome> {
         if request.granularity == crate::SemanticGraphGranularity::File {
-            return self.file_projection(graph, request, commit_version, published_at);
+            return self.file_projection(graph, request, commit_version, published_at, check);
         }
         Ok((
-            project_renderer_graph(graph, request, commit_version, published_at)?,
+            project_renderer_graph(graph, request, commit_version, published_at, check)?,
             None,
         ))
     }
@@ -319,6 +323,7 @@ impl<'db> SemanticStorage<'db> {
         request: &crate::SemanticGraphProjectionRequest,
         commit_version: i64,
         published_at: String,
+        check: ActiveCheck<'_>,
     ) -> Result<RendererProjectionOutcome> {
         if let Some(projection) = self.graph.cached_projection(commit_version, request) {
             return Ok((projection, None));
@@ -329,6 +334,7 @@ impl<'db> SemanticStorage<'db> {
             &canonical_request,
             commit_version,
             published_at,
+            check,
         )?;
         if request == &canonical_request {
             return Ok((canonical, pending_persist));
@@ -345,6 +351,7 @@ impl<'db> SemanticStorage<'db> {
         request: &crate::SemanticGraphProjectionRequest,
         commit_version: i64,
         published_at: String,
+        check: ActiveCheck<'_>,
     ) -> Result<RendererProjectionOutcome> {
         if let Some(projection) = self.graph.cached_projection(commit_version, request) {
             return Ok((projection, None));
@@ -361,15 +368,24 @@ impl<'db> SemanticStorage<'db> {
                 Ok((projection, None))
             }
             None => {
-                // Computed purely from the gated graph snapshot; the caller
-                // persists this exact unhydrated copy outside the gate.
+                // Computed purely from the graph; the caller persists this exact
+                // unhydrated copy after the read.
                 let projection =
-                    project_renderer_graph(graph, request, commit_version, published_at)?;
+                    project_renderer_graph(graph, request, commit_version, published_at, check)?;
+                // Other readers trust the cache, so nothing from an overtaken read may enter it.
+                check()?;
                 self.graph
                     .cache_projection(commit_version, request.clone(), projection.clone());
                 Ok((projection.clone(), Some(projection)))
             }
         }
+    }
+
+    fn whole_project_read<R>(
+        &self,
+        read: impl Fn(&IndexedGraph, ActiveCheck<'_>) -> Result<R>,
+    ) -> Result<R> {
+        self.graph.whole_project_read(&|| self.check_active(), read)
     }
 
     pub(crate) fn latest_graph_publication(&self) -> Result<(i64, String)> {

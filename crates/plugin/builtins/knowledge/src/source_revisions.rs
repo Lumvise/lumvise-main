@@ -5,7 +5,7 @@ use lumvise_contracts::{
 use lumvise_plugin_sdk::{PluginContext, PluginError};
 use lumvise_semantic_revisions::SemanticRevisionRemap;
 use serde_json::json;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 const MAX_READ_VIEW_RETRIES: usize = 3;
 
@@ -33,16 +33,17 @@ pub(crate) fn read_view<T>(
 }
 
 fn stale_read_view(error: &PluginError) -> bool {
-    error.code == "host_capability_execution_failed"
-        && error
-            .message
-            .starts_with("storage.semantic operation failed: invalid value ")
-        && error
-            .message
-            .contains("; expected the captured read commit Some(")
-        && error
-            .message
-            .ends_with("); reload the read view without changing a write base")
+    error.code == "knowledge_read_conflict"
+        || error.code == "host_capability_execution_failed"
+            && error
+                .message
+                .starts_with("storage.semantic operation failed: invalid value ")
+            && error
+                .message
+                .contains("; expected the captured read commit Some(")
+            && error
+                .message
+                .ends_with("); reload the read view without changing a write base")
 }
 
 /// Filesystem producer IDs follow the working family; exact revisions keep their historical body.
@@ -63,6 +64,40 @@ pub(crate) fn read_element(
         false,
     ))?;
     crate::storage::required_semantic_element(context, selected)
+}
+
+/// Adds the selected revision of each element, where current notes are attached. An element
+/// without one (removed, or never revision-managed) keeps only its own ID.
+/// Example: `with_selected_revisions(context, &ids, Some(root))` before an owner lookup.
+pub(crate) fn with_selected_revisions(
+    context: &mut PluginContext<'_>,
+    ids: &HashSet<String>,
+    project_root: Option<&str>,
+) -> Result<HashSet<String>, PluginError> {
+    let mut projects = BTreeMap::<String, BTreeSet<String>>::new();
+    if let Some(root) = project_root {
+        for element in crate::storage::elements_by_ids(context, root, ids)? {
+            projects
+                .entry(root.to_owned())
+                .or_default()
+                .insert(element.semantic_element_id);
+        }
+    } else {
+        for id in ids {
+            if let Some(element) = crate::storage::semantic_element(context, id)? {
+                projects
+                    .entry(crate::required_input(&element, "project_root")?)
+                    .or_default()
+                    .insert(id.clone());
+            }
+        }
+    }
+    let mut owners = ids.clone();
+    for (root, requested) in projects {
+        let sources = SelectedSources::load(context, &root, requested, None)?;
+        owners.extend(sources.remaps.into_values());
+    }
+    Ok(owners)
 }
 
 #[derive(Default)]

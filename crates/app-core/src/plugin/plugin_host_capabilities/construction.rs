@@ -32,6 +32,7 @@ impl PluginHostServices {
             assistant_llm_executors: Arc::clone(&assistant_llm_executors),
             workspace_llm_executors: Arc::clone(&workspace_llm_executors),
             activity: Arc::clone(&activity),
+            skipped_vectors: Default::default(),
             frontend_actions: Arc::new(Mutex::new(Vec::new())),
             frontend_action_ids: Mutex::new(HashSet::new()),
             scoped_mcp_base_url: Arc::new(Mutex::new(None)),

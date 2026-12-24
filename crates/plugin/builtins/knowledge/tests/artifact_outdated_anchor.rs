@@ -316,3 +316,74 @@ fn reads_return_the_note_unmarked_when_its_anchor_lookup_fails() {
     host.fault = None;
     assert_eq!(current_note(&mut host)["outdated"], rewritten);
 }
+
+/// Sorted titles of the notes one read returned; publication can move a note off its original ID.
+fn titles(notes: &Value) -> Vec<&str> {
+    let mut titles = notes
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|note| note["title"].as_str().unwrap())
+        .collect::<Vec<_>>();
+    titles.sort_unstable();
+    titles
+}
+
+#[test]
+fn every_revision_id_of_an_element_finds_all_its_notes() {
+    let mut host = OutdatedBoundaryHost::new();
+    host.sync_structure(vec![owner(BASELINE)]);
+    create_note(&mut host);
+    let second = host.publish_structure(vec![owner(DRIFT)]).unwrap();
+    let third = host.publish_structure(vec![owner(REWRITTEN)]).unwrap();
+    // The write follows the stale ID to the current revision and stores the note there.
+    host.knowledge(
+        "create_knowledge",
+        json!({"artifact_id":"late", "semantic_element_id":"owner", "project_root":PROJECT,
+            "knowledge_type":"requirements", "title":"Owner requirement", "content":"Added later."}),
+    );
+    let both = ["Owner requirement", "Owner specification"];
+    for id in ["owner", second.as_str(), third.as_str()] {
+        for (export, field, input) in [
+            (
+                "list_knowledge_for_element",
+                "artifacts",
+                json!({"semantic_element_id":id}),
+            ),
+            (
+                "list_knowledge",
+                "artifacts",
+                json!({"semantic_element_ids":[id]}),
+            ),
+            (
+                "list_knowledge",
+                "artifacts",
+                json!({"semantic_element_ids":[id], "project_root":PROJECT}),
+            ),
+            (
+                "search_knowledge",
+                "results",
+                json!({"semantic_element_id":id, "query":"Owner"}),
+            ),
+        ] {
+            let found = host.knowledge(export, input.clone());
+            assert_eq!(titles(&found[field]), both, "{export} {input}");
+        }
+    }
+
+    // A removed element has no current revision; its notes stay readable by their stored owner.
+    host.publish_structure(vec![]);
+    for (id, title) in [
+        ("owner", "Owner specification"),
+        (third.as_str(), "Owner requirement"),
+    ] {
+        let found = host.knowledge(
+            "list_knowledge_for_element",
+            json!({"semantic_element_id":id}),
+        );
+        assert!(
+            titles(&found["artifacts"]).contains(&title),
+            "{id}: {found}"
+        );
+    }
+}

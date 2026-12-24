@@ -36,7 +36,7 @@ const COMPACT_PROPERTIES: [&str; 11] = [
 ];
 
 const SCAN_CHUNK: usize = 16_384;
-const SCAN_THREADS: usize = 4;
+const SCAN_THREADS: usize = 8;
 
 /// `(hash of property and value, node id)`.
 type Entries = BTreeSet<(u64, u64)>;

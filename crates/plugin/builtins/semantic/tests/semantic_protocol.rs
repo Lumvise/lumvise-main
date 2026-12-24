@@ -20,6 +20,8 @@ mod partition_replacement;
 mod provider_refresh;
 #[path = "semantic_protocol/revision_staging.rs"]
 mod revision_staging;
+#[path = "semantic_protocol/search_completeness.rs"]
+mod search_completeness;
 #[path = "semantic_protocol/search_name_vectors.rs"]
 mod search_name_vectors;
 #[path = "semantic_protocol/snapshot_project.rs"]

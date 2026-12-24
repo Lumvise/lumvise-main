@@ -1,5 +1,5 @@
 use interprocess::local_socket::{
-    GenericFilePath, ListenerNonblockingMode, ListenerOptions,
+    GenericFilePath, ListenerOptions,
     prelude::{LocalSocketListener, LocalSocketStream, *},
 };
 use prost::Message;
@@ -34,7 +34,9 @@ pub(super) fn bind(root: &Path, generation_nonce: &str) -> io::Result<(ControlLi
 
 pub(super) fn connect(endpoint: &str) -> io::Result<ControlStream> {
     let name = Path::new(endpoint).to_fs_name::<GenericFilePath>()?;
-    LocalSocketStream::connect(name)
+    let stream = LocalSocketStream::connect(name)?;
+    limit_waits(&stream, Duration::from_secs(10));
+    Ok(stream)
 }
 
 pub(super) fn accept(listener: &ControlListener) -> io::Result<ControlStream> {
@@ -43,8 +45,12 @@ pub(super) fn accept(listener: &ControlListener) -> io::Result<ControlStream> {
 
 pub(super) fn configure_stream(stream: &ControlStream) {
     let _ = stream.set_nonblocking(false);
-    let _ = stream.set_recv_timeout(Some(Duration::from_secs(2)));
-    let _ = stream.set_send_timeout(Some(Duration::from_secs(2)));
+    limit_waits(stream, Duration::from_secs(2));
+}
+
+fn limit_waits(stream: &ControlStream, limit: Duration) {
+    let _ = stream.set_recv_timeout(Some(limit));
+    let _ = stream.set_send_timeout(Some(limit));
 }
 
 pub(super) fn read_frame<M: Message + Default>(stream: &mut ControlStream) -> io::Result<M> {
@@ -117,7 +123,6 @@ fn restrict_endpoint(_endpoint: &str) -> io::Result<()> {
 #[cfg(target_os = "linux")]
 fn listener_options(options: ListenerOptions<'_>) -> io::Result<ListenerOptions<'_>> {
     Ok(options
-        .nonblocking(ListenerNonblockingMode::Accept)
         .try_overwrite(true)
         .max_spin_time(Duration::from_millis(100))
         .mode(0o600))
@@ -126,7 +131,6 @@ fn listener_options(options: ListenerOptions<'_>) -> io::Result<ListenerOptions<
 #[cfg(all(unix, not(target_os = "linux")))]
 fn listener_options(options: ListenerOptions<'_>) -> io::Result<ListenerOptions<'_>> {
     Ok(options
-        .nonblocking(ListenerNonblockingMode::Accept)
         .try_overwrite(true)
         .max_spin_time(Duration::from_millis(100)))
 }
@@ -136,7 +140,5 @@ fn listener_options(options: ListenerOptions<'_>) -> io::Result<ListenerOptions<
     let sddl = U16CString::from_str("D:P(A;;GA;;;OW)(A;;GA;;;SY)")
         .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error.to_string()))?;
     let descriptor = SecurityDescriptor::deserialize(&sddl)?;
-    Ok(options
-        .nonblocking(ListenerNonblockingMode::Accept)
-        .security_descriptor(descriptor))
+    Ok(options.security_descriptor(descriptor))
 }

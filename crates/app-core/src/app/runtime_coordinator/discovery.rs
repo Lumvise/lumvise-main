@@ -22,6 +22,9 @@ pub(crate) struct RuntimeDiscovery {
     pub(crate) pid: u32,
     #[serde(rename = "processStart")]
     pub(crate) process_start: String,
+    /// Why startup failed; set only with the state `failed`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) failure: Option<String>,
 }
 
 pub(crate) fn default_root() -> PathBuf {
@@ -60,7 +63,7 @@ pub(crate) fn read(path: &Path) -> Option<RuntimeDiscovery> {
         || record.pid == 0
         || !matches!(
             record.state.as_str(),
-            "starting" | "ready" | "quitting" | "exited"
+            "starting" | "ready" | "failed" | "quitting" | "exited"
         )
     {
         return None;

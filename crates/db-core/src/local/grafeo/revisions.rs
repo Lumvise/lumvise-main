@@ -1,7 +1,9 @@
 //! Native adapter for the shared revision policy. Existing graph/SQL publication owns atomicity.
-use super::graph_rows::RevisionProjection;
+use super::graph_rows::{RevisionProjection, StructureChange};
+use super::revision_basis::SelectionChange;
 use super::revision_rows::{
-    LoadedRevisionState, PreparedRevisionRows, load_revision_state, require_no_history_deletion,
+    DEFAULT_SELECTION, LoadedRevisionState, PreparedRevisionRows, load_revision_state,
+    require_no_history_deletion,
 };
 use super::semantic_storage::SemanticStorage;
 use crate::local::grafeo::indexed_graph::IndexedGraph;
@@ -15,6 +17,7 @@ mod integrity;
 mod project_history;
 
 struct PreparedRevisionPublication {
+    structure: StructureChange,
     plan: SemanticRevisionPublicationPlan,
     rows: PreparedRevisionRows,
     projection: RevisionProjection,
@@ -75,14 +78,22 @@ impl<'db> SemanticStorage<'db> {
         &self,
         request: &SemanticRevisionSelectionUpdate,
     ) -> Result<SemanticRevisionPublicationOutcome> {
-        self.commit_selection_plan(&request.project_root, |state, timestamp, commit| {
+        let change = SelectionChange {
+            project_root: &request.project_root,
+            selection_id: &request.selection_id,
+            source_context: &request.source_context,
+            operation_ids: vec![&request.operation_id],
+            records: &request.records,
+            connection_ids: &request.connection_ids,
+        };
+        self.commit_selection_plan(&change, |state, timestamp, commit| {
             state.plan_selection(request, timestamp, commit)
         })
     }
 
     fn commit_selection_plan(
         &self,
-        root: &str,
+        change: &SelectionChange<'_>,
         plan: impl Fn(
             &SemanticRevisionState,
             &SemanticRevisionTimestamp,
@@ -93,8 +104,8 @@ impl<'db> SemanticStorage<'db> {
     ) -> Result<SemanticRevisionPublicationOutcome> {
         let timestamp = self.revision_clock();
         let prepare = |graph: &IndexedGraph| {
-            require_no_history_deletion(graph, root)?;
-            let loaded = self.load_revisions(graph, root)?;
+            require_no_history_deletion(graph, change.project_root)?;
+            let loaded = self.load_selection_basis(graph, change)?;
             let plan = plan(&loaded.state, &timestamp, loaded.state.commit_version + 1)?;
             self.prepare_revision_publication(graph, loaded, plan, vec![])
         };
@@ -108,10 +119,16 @@ impl<'db> SemanticStorage<'db> {
         plan: SemanticRevisionPublicationPlan,
         contents: Vec<ArtifactBlob>,
     ) -> Result<PreparedRevisionPublication> {
+        let structure = if loaded.adopted || changes_structure(&plan) {
+            StructureChange::Project(loaded.state.project_root.clone())
+        } else {
+            StructureChange::Nothing
+        };
         let projection = RevisionProjection::prepare(graph, &loaded.state, &plan, loaded.adopted)?;
         let rows = loaded.prepare_publication(&plan)?;
         let released_contents = contents::released_revision_contents(graph, &loaded.state, &plan)?;
         Ok(PreparedRevisionPublication {
+            structure,
             plan,
             rows,
             projection,
@@ -140,6 +157,7 @@ impl<'db> SemanticStorage<'db> {
                 )
             },
             |graph, commit_version, collector, mut prepared| {
+                collector.structure = prepared.structure;
                 retarget_publication(&mut prepared.plan, commit_version);
                 prepared
                     .projection
@@ -241,6 +259,29 @@ impl<'db> SemanticStorage<'db> {
         })
     }
 
+    fn load_selection_basis(
+        &self,
+        graph: &IndexedGraph,
+        change: &SelectionChange<'_>,
+    ) -> Result<LoadedRevisionState> {
+        require_non_empty(change.project_root, "non-empty revision project root")?;
+        let identity =
+            crate::local::sql::project_lineages::ProjectLineageRepository::new(self.conn)
+                .get_or_create(change.project_root)?;
+        let commit_version = latest_published_commit_version(&self.conn.read_conn())?;
+        let scoped = super::revision_basis::load_selection_basis(
+            graph,
+            change,
+            commit_version,
+            (&identity.project_id, self.clock.now().timestamp_millis()),
+            &|| self.check_active(),
+        )?;
+        match scoped {
+            Some(loaded) => Ok(loaded),
+            None => self.load_revisions(graph, change.project_root),
+        }
+    }
+
     pub(super) fn load_revisions(
         &self,
         graph: &IndexedGraph,
@@ -257,6 +298,7 @@ impl<'db> SemanticStorage<'db> {
             commit_version,
             self.clock.now().timestamp_millis(),
             Some(&identity.project_id),
+            &|| self.check_active(),
         )
     }
 
@@ -316,6 +358,20 @@ impl<'db> SemanticStorage<'db> {
             Ok(Some(state.plan_publication(request, timestamp, 1)?.outcome))
         })
     }
+}
+
+/// Whether readers of the current selection see other elements or relationships afterwards.
+fn changes_structure(plan: &SemanticRevisionPublicationPlan) -> bool {
+    let element = |record: &SemanticRecordRef| record.kind == SemanticRecordKind::Element;
+    !plan.connections.is_empty()
+        || plan.records.iter().any(|stored| element(&stored.record))
+        || plan.selection_deltas.iter().any(|delta| {
+            delta.selection.selection_id == DEFAULT_SELECTION
+                && (!delta.added_connection_ids.is_empty()
+                    || !delta.removed_connection_ids.is_empty()
+                    || delta.added_records.iter().any(element)
+                    || delta.removed_records.iter().any(element))
+        })
 }
 
 fn retarget_publication(plan: &mut SemanticRevisionPublicationPlan, commit_version: i64) {

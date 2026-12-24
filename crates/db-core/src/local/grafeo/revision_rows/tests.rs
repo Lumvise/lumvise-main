@@ -34,12 +34,12 @@ fn batched_revision_payloads_reject_uncommitted_rows_without_losing_id_alignment
     let rolled_back = rolled_back_metadata_node(&store);
     store
         .stable_read(|graph| {
-            let rows = revision_rows_from_nodes(graph, &[committed])?;
+            let rows = revision_rows_from_nodes(graph, &[committed], UNCHECKED)?;
             assert!(
                 matches!(rows.as_slice(), [RevisionRow::Project(lineage)] if lineage == "lineage")
             );
             for ids in [[committed, rolled_back], [rolled_back, committed]] {
-                let error = revision_rows_from_nodes(graph, &ids).unwrap_err();
+                let error = revision_rows_from_nodes(graph, &ids, UNCHECKED).unwrap_err();
                 assert!(error.to_string().contains(&rolled_back.to_string()));
             }
             assert!(revision_row_from_node(graph, rolled_back).is_err());

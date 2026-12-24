@@ -360,3 +360,5 @@ mod tests {
 
 #[cfg(test)]
 mod duplicate_identities;
+#[cfg(test)]
+mod whole_project_read_tests;

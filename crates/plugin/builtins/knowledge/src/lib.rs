@@ -126,12 +126,9 @@ fn list(input: Value, context: &mut PluginContext<'_>) -> Result<Value, PluginEr
     let semantic_element_id = required_input(&input, "semantic_element_id")?;
     let include_inactive = input["include_inactive"].as_bool();
     storage::required_semantic_element(context, &semantic_element_id)?;
+    let ids = std::collections::HashSet::from([semantic_element_id]);
     let mut artifacts = storage::observe_knowledge(context, |context| {
-        storage::artifacts_for_elements(
-            context,
-            &std::collections::HashSet::from([semantic_element_id]),
-            None,
-        )
+        storage::artifacts_for_elements(context, &ids, None)
     })?;
     artifacts.retain(|artifact| artifact::is_discoverable(artifact, include_inactive));
     artifacts.sort_by(|left, right| left.artifact_id.cmp(&right.artifact_id));

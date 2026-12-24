@@ -275,6 +275,48 @@ fn post_rename_failure_restores_original_before_returning() {
     fixture.assert_no_staging_files();
 }
 
+/// Finds the running swap's folder and takes its original away, so that the rollback fails.
+struct FailSwapAndRollback<'a>(&'a Path);
+
+impl StartupCheckpointEnvironment for FailSwapAndRollback<'_> {
+    fn available_bytes(&self, _directory: &Path) -> Result<u64> {
+        Ok(u64::MAX)
+    }
+
+    fn after_swap(&self) -> Result<()> {
+        let folder = staging_folder(self.0);
+        assert!(folder.join(SWAP_IN_PROGRESS).exists());
+        fs::rename(folder.join(ORIGINAL_BACKUP), folder.join("moved.grafeo"))?;
+        Err(DbError::invalid_value("forced failure", "successful swap"))
+    }
+}
+
+fn staging_folder(graph_path: &Path) -> std::path::PathBuf {
+    let prefix = staging_prefix(graph_path);
+    fs::read_dir(parent_directory(graph_path))
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .find(|path| {
+            path.file_name()
+                .unwrap()
+                .to_string_lossy()
+                .starts_with(&prefix)
+        })
+        .expect("a staging folder")
+}
+
+#[test]
+fn a_failed_rollback_is_not_mistaken_for_a_killed_start() {
+    let fixture = CompactionFixture::new();
+    fixture.churn();
+    let config = fixture.graph_config();
+    let graph = GrafeoDB::with_config(config.clone()).unwrap();
+    let environment = FailSwapAndRollback(&fixture.graph_path);
+    drop(compact_graph_on_startup(graph, &config, &environment).unwrap());
+    let kept = staging_folder(&fixture.graph_path);
+    assert!(!kept.join(SWAP_IN_PROGRESS).exists());
+}
+
 #[test]
 fn startup_removes_only_its_own_interrupted_copies() {
     let fixture = CompactionFixture::new();
@@ -287,6 +329,8 @@ fn startup_removes_only_its_own_interrupted_copies() {
     let own = staging_prefix(&fixture.graph_path);
     let interrupted = staging(&format!("{own}a"), "packed.grafeo");
     let backup = staging(&format!("{own}b"), ORIGINAL_BACKUP);
+    let killed_swap = staging(&format!("{own}d"), ORIGINAL_BACKUP);
+    fs::write(killed_swap.join(SWAP_IN_PROGRESS), "").unwrap();
     let other = staging(
         &format!("{}c", staging_prefix(Path::new("other.grafeo"))),
         "packed.grafeo",
@@ -299,6 +343,7 @@ fn startup_removes_only_its_own_interrupted_copies() {
 
     assert!(!interrupted.exists());
     assert!(backup.join(ORIGINAL_BACKUP).exists());
+    assert!(!killed_swap.exists());
     assert!(other.exists());
 }
 

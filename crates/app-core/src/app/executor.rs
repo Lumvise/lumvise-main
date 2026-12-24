@@ -86,8 +86,9 @@ pub fn run_lumvise_app_with_resource_selection(
     let _startup_thread = std::thread::Builder::new()
         .name("lumvise-desktop-startup".to_string())
         .spawn(move || {
-            if let Err(error) = select().and_then(|selection| initialize_desktop_app(startup_bridge.clone(), owner_cell, selection)) {
+            if let Err(error) = select().and_then(|selection| initialize_desktop_app(startup_bridge.clone(), Arc::clone(&owner_cell), selection)) {
                 let message = format!("desktop startup failed: {error}");
+                report_startup_failure(&owner_cell, &error);
                 error!(target: "app-core::desktop", event = "startup_failed", error = %error, "{message}");
                 if let Err(action_error) = startup_bridge
                     .record_startup_phase("failed", Some(&message))
@@ -101,6 +102,22 @@ pub fn run_lumvise_app_with_resource_selection(
     launch(config)?;
     Ok(())
 }
+
+/// The window stays open to show the failure, so agents that wait for the app need the reason too.
+fn report_startup_failure(owner_cell: &Mutex<Option<OwnerLease>>, reason: &str) {
+    let reported = owner_cell
+        .lock()
+        .map_err(|_| "runtime owner lock poisoned".to_string())
+        .and_then(|owner| {
+            owner.as_ref().map_or(Ok(()), |owner| {
+                owner.mark_failed(reason).map_err(|error| error.to_string())
+            })
+        });
+    if let Err(error) = reported {
+        error!(target: "app-core::desktop", event = "startup_failure_not_published", %error, "failed to publish the startup failure");
+    }
+}
+
 fn initialize_desktop_app(
     startup_bridge: Arc<PendingDesktopBridge>,
     owner_cell: Arc<Mutex<Option<OwnerLease>>>,

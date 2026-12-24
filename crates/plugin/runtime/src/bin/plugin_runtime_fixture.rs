@@ -411,7 +411,10 @@ fn respond_to_invocation(
             session_id: session_id.to_owned(),
             invocation_id,
             outcome: WireOutcome::Succeeded {
-                value: json!({"capability_id": capability_id, "input": input}),
+                value: match input.get("fixture_reply") {
+                    Some(reply) => reply.clone(),
+                    None => json!({"capability_id": capability_id, "input": input}),
+                },
             },
         },
     };

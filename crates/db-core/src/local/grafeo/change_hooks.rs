@@ -10,8 +10,8 @@ use crate::local::grafeo::graph_row_projection::{
 #[cfg(test)]
 use crate::local::grafeo::graph_rows::DELETED_AT_PROPERTY_FOR_HOOKS;
 use crate::local::grafeo::graph_rows::{
-    ACTIVE_PROPERTY_FOR_HOOKS, LAST_CHANGED_REVISION_PROPERTY_FOR_HOOKS,
-    SEMANTIC_ELEMENT_ID_PROPERTY_FOR_HOOKS,
+    ACTIVE_PROPERTY_FOR_HOOKS, ChangeCollector, LAST_CHANGED_REVISION_PROPERTY_FOR_HOOKS,
+    SEMANTIC_ELEMENT_ID_PROPERTY_FOR_HOOKS, StructureChange,
 };
 use crate::local::runtime::DbCore;
 use crate::{DbError, Result};
@@ -42,6 +42,10 @@ pub(crate) struct ChangeBuffer {
     complete_after: i64,
     head_revision: i64,
     entries: BTreeMap<String, DirtyElement>,
+    /// Last commit that may have changed the structure of every project, for example an older one
+    /// from before this start.
+    every_structure_revision: i64,
+    structure_revisions: BTreeMap<String, i64>,
 }
 
 impl ChangeBuffer {
@@ -55,7 +59,32 @@ impl ChangeBuffer {
             complete_after: head_revision,
             head_revision,
             entries: BTreeMap::new(),
+            every_structure_revision: head_revision,
+            structure_revisions: BTreeMap::new(),
         }
+    }
+
+    pub(crate) fn publish_commit(&mut self, commit_version: i64, changes: &ChangeCollector) {
+        match &changes.structure {
+            StructureChange::EveryProject => {
+                self.every_structure_revision = commit_version;
+                self.structure_revisions.clear();
+            }
+            StructureChange::Project(root) => {
+                self.structure_revisions
+                    .insert(root.clone(), commit_version);
+            }
+            StructureChange::Nothing => {}
+        }
+        self.publish(commit_version, changes.dirty_elements().cloned().collect());
+    }
+
+    /// The project's elements and relationships are the same in every commit since this one.
+    pub(crate) fn structure_revision(&self, project_root: &str) -> i64 {
+        self.structure_revisions
+            .get(project_root)
+            .copied()
+            .unwrap_or(self.every_structure_revision)
     }
 
     pub(crate) fn publish(&mut self, commit_version: i64, changes: Vec<DirtyElement>) {

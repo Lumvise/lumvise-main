@@ -592,7 +592,8 @@ fn mutate_rows(
     fields: &Map<String, Value>,
 ) -> Result<Value, HostCapabilityError> {
     require_fields(fields, &["operation", "mutations"])?;
-    let mutations = parse_mutations(fields, MAX_STAGED_CHANGES, MAX_STAGED_BYTES)?;
+    // One conditional write carries whole documents and cannot be split into staged chunks.
+    let mutations = parse_mutations(fields, MAX_STAGED_CHANGES, MAX_PLUGIN_DATA_MUTATION_BYTES)?;
     mutation_result_value(relational_execute(
         relational,
         RelationalOperation::ApplyMutations {

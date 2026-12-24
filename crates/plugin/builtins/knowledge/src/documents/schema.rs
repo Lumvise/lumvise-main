@@ -55,10 +55,10 @@ pub(crate) fn description(id: &str) -> Option<&'static str> {
             "Update supplied document fields after a fresh get_document. Pass expected_revision and expected_semantic_element_id from that read; stale revisions fail without writing. Unspecified fields remain. Organization path changes do not move source files. Preserve human edits and references; read back to verify a save. Keep each artifact reference edit_version from the originally read body; never refresh it silently while saving. Write links as Markdown so readers can open them: [label](lumvise://element/ENCODED_ID) for source files and code (resolve the ID with get_element_at_location or search_semantic_elements), [label](lumvise://document/ENCODED_ID), [label](lumvise://artifact/ENCODED_ID?edit_version=N), [label](lumvise://canvas/ENCODED_ID) and [label](https://...) for web pages. ENCODED_ID is the percent-encoded ID. Plain `code` paths and bare URLs are not clickable.",
         ),
         "list_documents" | "document.list" => Some(
-            "List independent documents in an exact project, optionally filtered by document_kind, query and include_inactive. Without a project, list accessible source projects and exclude private document spaces. Reports do not need source anchors; private spaces require an explicit authorized scope.",
+            "List independent documents in an exact project, optionally filtered by document_kind, query and include_inactive. Without a project, list accessible source projects and exclude private document spaces. Reports do not need source anchors; private spaces require an explicit authorized scope. Agents receive at most the first 1,000 characters of each content: content_truncated marks a cut text and content_length its full length. Read the whole document with get_document before you quote or edit it.",
         ),
         "search_documents" | "document.search" => Some(
-            "Search up to 10 independent documents by ID, title, content, path or tags. Each result includes its numeric score. Use project_root and document_id together to identify a document across projects. Inspect mode to distinguish lexical and vector retrieval. Use list_documents for a complete inventory.",
+            "Search up to 10 independent documents by ID, title, content, path or tags. Each result includes its numeric score. Use project_root and document_id together to identify a document across projects. Inspect mode to distinguish lexical and vector retrieval. Use list_documents for a complete inventory. Agents receive at most the first 1,000 characters of each content: content_truncated marks a cut text and content_length its full length. Read the whole document with get_document before you quote or edit it.",
         ),
         "delete_document" | "document.delete" => Some(
             "Remove the document revision you read in its exact project scope. Pass expected_revision and expected_semantic_element_id from that read; stale deletion fails. Reuse operation_id only for an identical retry. A minimal deletion identity remains; wanted historical content follows retention and pins. Removing a citation target never implicitly deletes another report.",
@@ -231,8 +231,16 @@ pub(crate) fn record() -> Value {
     )
 }
 
-fn scored_record() -> Value {
+/// A listed document; the host shortens `content` for agents.
+fn listed_record() -> Value {
     let mut schema = record();
+    schema["properties"]["content_truncated"] = json!({"type": "boolean"});
+    schema["properties"]["content_length"] = json!({"type": "integer"});
+    schema
+}
+
+fn scored_record() -> Value {
+    let mut schema = listed_record();
     schema["properties"]["score"] = json!({"type": "number"});
     schema["required"]
         .as_array_mut()
@@ -258,7 +266,7 @@ pub(crate) fn output_schema(id: &str) -> Option<Value> {
         }
         "list_documents" | "document.list" => Some(object(
             &["documents", "total"],
-            json!({"documents": {"type": "array", "items": record()}, "total": {"type": "integer"}}),
+            json!({"documents": {"type": "array", "items": listed_record()}, "total": {"type": "integer"}}),
         )),
         "search_documents" | "document.search" => Some(object(
             &["documents", "total", "mode"],

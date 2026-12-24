@@ -10,6 +10,9 @@ struct Projects {
     unreadable: Vec<&'static str>,
     /// The roots whose listing was requested, in order.
     listed: Vec<String>,
+    commit: i64,
+    /// Commits another project publishes before each revision read.
+    commits_per_read: i64,
 }
 
 impl HostCallTransport for Projects {
@@ -31,7 +34,10 @@ impl HostCallTransport for Projects {
                 }
                 Ok(json!({"artifacts":[note(&root)]}))
             }
-            "semantic_revision" => Ok(json!({"commit_version": 7})),
+            "semantic_revision" => {
+                self.commit += self.commits_per_read;
+                Ok(json!({"commit_version": self.commit}))
+            }
             "revision_selection_members" => Ok(json!({"membership": null})),
             "elements_by_ids_including_inactive" => Ok(json!({"elements": []})),
             other => panic!("unexpected read {other}; expected a project listing"),
@@ -58,6 +64,8 @@ fn an_unreadable_online_project_is_skipped_and_the_local_knowledge_is_listed() {
     let mut host = Projects {
         unreadable: vec![ONLINE],
         listed: vec![],
+        commit: 7,
+        commits_per_read: 0,
     };
     let output = list_everything(&mut host).unwrap();
     host.listed.sort();
@@ -76,6 +84,8 @@ fn a_readable_online_project_is_listed_with_the_local_ones() {
     let mut host = Projects {
         unreadable: vec![],
         listed: vec![],
+        commit: 7,
+        commits_per_read: 0,
     };
     let output = list_everything(&mut host).unwrap();
     let mut roots = output["artifacts"]
@@ -93,6 +103,8 @@ fn an_unreadable_local_project_still_fails_the_listing() {
     let mut host = Projects {
         unreadable: vec!["/local"],
         listed: vec![],
+        commit: 7,
+        commits_per_read: 0,
     };
     let error = list_everything(&mut host).unwrap_err();
     assert_eq!(error.code, "host_capability_execution_failed");
@@ -100,5 +112,23 @@ fn an_unreadable_local_project_still_fails_the_listing() {
         host.listed,
         ["/local"],
         "a local failure stops before the next project"
+    );
+}
+
+#[test]
+fn a_listing_gives_up_with_a_retryable_conflict_when_commits_never_stop() {
+    let mut host = Projects {
+        unreadable: vec![],
+        listed: vec![],
+        commit: 7,
+        commits_per_read: 1,
+    };
+    let error = list_everything(&mut host).unwrap_err();
+    assert_eq!(error.code, "knowledge_read_conflict");
+    assert!(error.retryable);
+    assert_eq!(
+        host.listed.len(),
+        2 * 4,
+        "both projects are read once and retried three times"
     );
 }

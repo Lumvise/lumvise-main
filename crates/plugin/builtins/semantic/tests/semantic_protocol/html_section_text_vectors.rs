@@ -441,3 +441,27 @@ fn rejected_chunk_stops_run_without_hiding_uncovered_section() {
             .contains(support::EMBED_REJECTED_MARKER)
     );
 }
+
+#[test]
+fn a_failed_rebuild_keeps_the_vector_search_of_a_local_project() {
+    let workspace = tempfile::tempdir().expect("workspace");
+    let broker = Arc::new(MemoryCapabilityBroker::default());
+    let runtime = start_plugin(workspace.path(), &broker);
+    let project = tempfile::tempdir().expect("project");
+    let page = format!(
+        "<html><body><h2>Good</h2><p>parser text.</p><h2>Bad</h2><p>{}</p></body></html>",
+        support::EMBED_REJECTED_MARKER
+    );
+    let pages = [("wiki/Mixed.html", page.as_str())];
+    let root_text = write_project(project.path(), &pages);
+    ingest_pages(&runtime, &broker, &root_text, &pages);
+    *broker.embed_available.lock().expect("embed switch") = true;
+    let rebuilt = success(rebuild(&runtime, &root_text));
+    assert_eq!(rebuilt["index_state"], "failed");
+
+    let found = search(&runtime, &root_text, "parser");
+
+    assert_eq!(found["mode"], "vector", "{found}");
+    assert_eq!(found["index_state"], "ready");
+    assert!(score_of(&found, "sec:wiki/Mixed.html#0") > 0.0);
+}

@@ -131,6 +131,18 @@ pub(crate) fn execute(
     journal.publish(context, saved)
 }
 
+/// Refuses to replay a create whose record no longer exists.
+/// Example: `create_document` without an operation ID, repeated after `delete_document`.
+pub(crate) fn deleted_since(record_id: &str, remedy: &str) -> PluginError {
+    PluginError::new(
+        "knowledge_record_deleted",
+        format!(
+            "`{record_id}` was already created by this same request and has been deleted since; nothing was saved now. To create it again, repeat the request with {remedy}"
+        ),
+        false,
+    )
+}
+
 impl KnowledgePublicationJournal {
     fn new(
         action: &str,
@@ -325,6 +337,23 @@ impl KnowledgePublicationJournal {
             ));
         }
         Ok(())
+    }
+
+    /// Returns the row now stored: `next`, or what another invocation stored meanwhile.
+    /// An unchanged row returns the write error, so callers that loop always progress or stop.
+    fn advance(
+        &self,
+        context: &mut PluginContext<'_>,
+        saved: &KnowledgeWriteRecord,
+        next: KnowledgeWriteRecord,
+    ) -> Result<KnowledgeWriteRecord, PluginError> {
+        match self.replace(context, Some(saved), &next) {
+            Ok(()) => Ok(next),
+            Err(error) => self
+                .read(context)?
+                .filter(|current| current != saved)
+                .ok_or(error),
+        }
     }
 }
 

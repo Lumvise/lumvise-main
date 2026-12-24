@@ -474,6 +474,7 @@ fn semantic_operation_name(operation: &SemanticOperation) -> &'static str {
         SemanticOperation::ProjectAccess { .. } => "ProjectAccess",
         SemanticOperation::ProjectArtifacts { .. } => "ProjectArtifacts",
         SemanticOperation::SemanticRevision => "SemanticRevision",
+        SemanticOperation::ProjectStructureRevision { .. } => "ProjectStructureRevision",
         SemanticOperation::ScopedRead(_) => "ScopedRead",
         SemanticOperation::ProjectElementCounts { .. } => "ProjectElementCounts",
         SemanticOperation::ImportPzSnapshot { .. } => "ImportPzSnapshot",

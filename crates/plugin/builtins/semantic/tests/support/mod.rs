@@ -18,8 +18,9 @@ use std::{
 use ed25519_dalek::SigningKey;
 use lumvise_app_core::AppCoreHostCapabilityBroker;
 use lumvise_db_core::{
-    LocalPersistence, ProjectSnapshotScope, RelationalPersistence, SemanticOperation,
-    SemanticPersistence, SemanticResult, StoredArtifactTextVector, StoredSemanticElementNameVector,
+    LocalPersistence, ProjectSnapshotScope, RelationalPersistence, SemanticElement,
+    SemanticOperation, SemanticPersistence, SemanticResult, StoredArtifactTextVector,
+    StoredSemanticElementNameVector,
 };
 use lumvise_plugin_package::{
     BuildPackageRequest, HostCompatibility, InstalledPlugin, build_package,
@@ -88,6 +89,8 @@ pub struct MemoryCapabilityBroker {
     project_snapshot_calls: AtomicUsize,
     semantic_operation_counts: Mutex<BTreeMap<String, usize>>,
     renderer_graph_calls: AtomicUsize,
+    /// Runs after a full project read, before the plugin receives the result.
+    pub after_project_read: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
 }
 
 impl Default for MemoryCapabilityBroker {
@@ -120,11 +123,16 @@ impl MemoryCapabilityBroker {
             project_snapshot_calls: AtomicUsize::default(),
             semantic_operation_counts: Mutex::default(),
             renderer_graph_calls: AtomicUsize::default(),
+            after_project_read: Mutex::default(),
         }
     }
 }
 
 impl MemoryCapabilityBroker {
+    /// The storage behind the host capabilities, for writes that do not come from the plugin.
+    pub fn persistence(&self) -> Arc<LocalPersistence> {
+        Arc::clone(&self.persistence)
+    }
     pub fn fail_next_commit(&self) {
         *self.fail_next_commit.lock().expect("commit failure switch") = true;
     }
@@ -415,8 +423,7 @@ impl HostCapabilityBroker for MemoryCapabilityBroker {
                 if request.input["operation"] == "project_renderer_graph" {
                     self.renderer_graph_calls.fetch_add(1, Ordering::Relaxed);
                 }
-                let mut fail = self.fail_next_commit.lock().expect("fail switch");
-                if std::mem::take(&mut *fail) {
+                if std::mem::take(&mut *self.fail_next_commit.lock().expect("fail switch")) {
                     return Err(host_error("storage.semantic", "injected_commit_failure"));
                 }
                 let operation = request.input["operation"].as_str().unwrap_or_default();
@@ -464,7 +471,15 @@ impl HostCapabilityBroker for MemoryCapabilityBroker {
                 if request.input["operation"] == "store_artifact_text_vectors" {
                     return self.invoke_store_artifact_text_vectors(request);
                 }
-                self.semantic.invoke(request)
+                let project_read =
+                    matches!(operation, "project_snapshot" | "search_project_structure")
+                        .then(|| self.after_project_read.lock().unwrap().clone())
+                        .flatten();
+                let result = self.semantic.invoke(request);
+                if let Some(after_project_read) = project_read {
+                    after_project_read();
+                }
+                result
             }
             "semantic.snapshot" | "project.source" => self.semantic.invoke(request),
             "neural.embed" => self.invoke_embed(request),
@@ -596,6 +611,38 @@ pub fn signed_install(workspace: &Path, signing_key: &SigningKey) -> (PathBuf, I
     let installed = install_verified_package(&verified, &workspace.join("installed"))
         .expect("install Semantic package");
     (archive, installed)
+}
+
+pub fn element(root: &str, id: &str, kind: &str) -> SemanticElement {
+    SemanticElement {
+        project_root: root.into(),
+        semantic_element_id: id.into(),
+        semantic_source_id: "source".into(),
+        path: "src/lib.rs".into(),
+        element_kind: kind.into(),
+        name: id.into(),
+        parent_element_id: None,
+        content_fingerprint: Some(format!("fp1:0000000000000000:{id}")),
+        start_line: Some(1),
+        end_line: Some(1),
+        lifecycle: "active".into(),
+        match_evidence: None,
+        metadata: serde_json::json!({}),
+        revision_dependencies: Vec::new(),
+    }
+}
+
+pub fn sync_elements(persistence: &LocalPersistence, root: &str, elements: Vec<SemanticElement>) {
+    SemanticPersistence::execute(
+        persistence,
+        SemanticOperation::SyncStructure {
+            project_root: root.into(),
+            elements,
+            relationships: Vec::new(),
+        },
+        &InvocationControl::sixty_seconds(),
+    )
+    .expect("sync elements");
 }
 
 pub fn runtime_config() -> PluginRuntimeConfig {

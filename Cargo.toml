@@ -120,6 +120,16 @@ opt-level = 2
 [profile.dev.package.lumvise-db-core]
 opt-level = 2
 
+# Whole projects cross the plugin boundary as JSON of more than 100 MB.
+[profile.dev.package.serde_json]
+opt-level = 2
+
+[profile.dev.package.serde_core]
+opt-level = 2
+
+[profile.dev.package.memchr]
+opt-level = 2
+
 # Large revision metadata preparation must also fit each publication invocation.
 [profile.dev.package.lumvise-semantic-revisions]
 opt-level = 2

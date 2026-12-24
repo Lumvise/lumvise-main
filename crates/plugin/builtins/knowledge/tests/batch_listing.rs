@@ -18,6 +18,7 @@ impl HostCallTransport for ScopedArtifactStorage {
         let operation = request["operation"].as_str().unwrap_or_default().to_owned();
         let asked = match operation.as_str() {
             "revision_selection_members" => request["query"]["artifact_ids"].clone(),
+            "revision_families" => request["query"]["records"].clone(),
             _ => json!(ids),
         };
         self.calls.push((operation, asked));
@@ -26,6 +27,10 @@ impl HostCallTransport for ScopedArtifactStorage {
             Some("revision_selection_members") => {
                 assert_eq!(request["query"]["project_root"], "/demo");
                 Ok(json!({"membership": null}))
+            }
+            Some("revision_families") => {
+                assert_eq!(request["query"]["project_root"], "/demo");
+                Ok(json!({"remaps": []}))
             }
             Some("artifacts_for_elements") => {
                 Ok(json!({"artifacts": [record("child", "/old-route"), record("file", "/demo")]}))
@@ -62,12 +67,21 @@ fn scoped_listing_batches_deduplicated_owners_and_retains_project_filter() {
             &mut PluginContext::for_test(&mut storage),
         )
         .unwrap();
-    // One batched read per kind for the deduplicated owners, then one staleness
+    // One batched read per kind for the deduplicated owners (only the project's own element
+    // can have a selected revision), then one staleness
     // pass (selection probe + exact anchor lookup) for the single returned note.
     assert_eq!(
         storage.calls,
         [
             ("semantic_revision", json!([])),
+            (
+                "elements_by_ids_including_inactive",
+                json!(["child", "file"])
+            ),
+            (
+                "revision_families",
+                json!([{"kind":"element", "record_id":"child"}])
+            ),
             ("artifacts_for_elements", json!(["child", "file"])),
             (
                 "elements_by_ids_including_inactive",

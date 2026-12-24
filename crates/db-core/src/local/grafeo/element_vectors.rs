@@ -2,6 +2,7 @@
 use crate::{ArtifactTextVectorizer, TextEmbeddingTask};
 use std::collections::{BTreeMap, HashSet};
 
+use crate::local::grafeo::graph_rows::StructureChange;
 use crate::local::grafeo::graph_rows::{
     apply_element_name_vector_replace, apply_element_text_vector_replace,
     prepare_element_name_vector_replace, prepare_element_text_vector_replace,
@@ -136,7 +137,8 @@ impl<'db> SemanticStorage<'db> {
                     })
                     .collect::<Result<Vec<_>>>()
             },
-            |graph, _commit_version, _collector, plans| {
+            |graph, _commit_version, collector, plans| {
+                collector.structure = StructureChange::Nothing;
                 for plan in plans {
                     apply_element_name_vector_replace(graph, plan)?;
                 }
@@ -214,7 +216,8 @@ impl<'db> SemanticStorage<'db> {
                     })
                     .collect::<Result<Vec<_>>>()
             },
-            |graph, _commit_version, _collector, plans| {
+            |graph, _commit_version, collector, plans| {
+                collector.structure = StructureChange::Nothing;
                 for plan in plans {
                     apply_element_text_vector_replace(graph, plan)?;
                 }

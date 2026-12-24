@@ -22,6 +22,7 @@ use tracing::error;
 
 use crate::{AppCoreError, PluginEndpoints, Result};
 mod vector;
+pub(super) use vector::SkippedVectors;
 
 const STORAGE_HOOK_PREFIX: &str = "storage-trigger:";
 const VECTOR_HOOK_PREFIX: &str = "vector-reindex:";
@@ -56,6 +57,10 @@ impl PluginEndpoints<'_> {
         let exports = self.app.plugin_system().background_exports()?;
         let enabled = self.app.enabled_compiled_plugin_ids()?;
         let registrations = self.ensure_internal_hooks(&exports, &enabled)?;
+        self.app
+            .plugin_host_services
+            .skipped_vectors
+            .keep_only(&registrations);
         let mut report = ChangeHookCycleReport::default();
         for registration in registrations {
             // One registration stuck on unfixable data (e.g. an artifact whose
@@ -71,9 +76,15 @@ impl PluginEndpoints<'_> {
                 if root.is_absolute() && std::fs::read_dir(root).is_err() {
                     continue;
                 }
+                if let Err(error) =
+                    self.retry_skipped_vectors(&registration, vectorizer.as_ref(), now_unix_seconds)
+                {
+                    log_hook_error(&registration.hook_name, &error.to_string());
+                }
                 let started = std::time::Instant::now();
                 loop {
-                    match self.run_vector_hook(&registration, vectorizer.as_ref()) {
+                    match self.run_vector_hook(&registration, vectorizer.as_ref(), now_unix_seconds)
+                    {
                         Ok(run) => {
                             let more = run.acknowledged && run.delivered > 0;
                             report.hooks.push(run);

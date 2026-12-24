@@ -9,13 +9,14 @@ use crate::local::grafeo::compaction::{
     parent_directory,
 };
 use crate::local::grafeo::graph_rows::configure_semantic_indexes;
-use crate::local::grafeo::graph_store::{GraphInitializer, GraphStore};
+use crate::local::grafeo::graph_store::{GraphInitializer, GraphStore, publication_marker};
 use crate::local::grafeo::indexed_graph::{IndexedGraph, ScannedEntries};
 use crate::local::grafeo::storage_manager::StorageManager;
 use crate::local::sql::artifact_blobs::ArtifactBlobRepository;
 use crate::local::sql::commits::{
-    latest_published_commit_version, published_commit_timestamp, reject_unresolved_commit,
-    resolve_interrupted_history_deletions, semantic_recovery_status,
+    interrupted_publication, latest_published_commit_version, published_commit_timestamp,
+    reject_unresolved_commit, resolve_interrupted_history_deletions, semantic_recovery_status,
+    settle_interrupted_publication,
 };
 use crate::local::sql::connections::SqlConnections;
 #[cfg(test)]
@@ -118,8 +119,9 @@ impl DbCore {
             SqlConnections::open(&path, graph_path.try_exists()?)
         })?);
         resolve_interrupted_history_deletions(&conn.write_conn())?;
+        let graph = finish_interrupted_publication(&conn, &graph_path, &*checkpoint_environment)?;
         reject_unresolved_commit(&conn.read_conn())?;
-        Self::compose(conn, graph_path, clock, checkpoint_environment, None)
+        Self::compose(conn, graph_path, clock, checkpoint_environment, graph, None)
     }
 
     /// Wires SQL to a lazily opened graph. The graph file is not touched here: the
@@ -130,6 +132,7 @@ impl DbCore {
         graph_path: PathBuf,
         clock: Arc<dyn Clock>,
         checkpoint_environment: Arc<E>,
+        opened_graph: Option<IndexedGraph>,
         temporary_graph: Option<TemporaryGraphFiles>,
     ) -> Result<Self>
     where
@@ -149,7 +152,17 @@ impl DbCore {
             open: Box::new({
                 let graph_path = graph_path.clone();
                 let environment = Arc::clone(&checkpoint_environment);
-                move || open_graph_database(&graph_path, environment.as_ref())
+                let opened = Mutex::new(opened_graph);
+                move || {
+                    let opened = opened
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner())
+                        .take();
+                    opened.map_or_else(
+                        || open_graph_database(&graph_path, environment.as_ref()),
+                        Ok,
+                    )
+                }
             }),
             after_open: Box::new({
                 let conn = Arc::clone(&conn);
@@ -219,6 +232,7 @@ impl DbCore {
             graph_path,
             clock,
             Arc::new(SystemStartupCheckpointEnvironment),
+            None,
             Some(temporary_graph),
         )
     }
@@ -442,6 +456,13 @@ impl DbCore {
         latest_published_commit_version(&conn)
     }
 
+    pub(crate) fn structure_revision(&self, project_root: &str) -> i64 {
+        self.change_buffer
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .structure_revision(project_root)
+    }
+
     /// Reports unresolved semantic commits that require recovery before writes.
     ///
     /// Callers observe semantic readiness through `SemanticPersistence`; detailed
@@ -584,6 +605,55 @@ fn verify_recovered_graph_readable(graph: &GraphStore) -> Result<()> {
         .and_then(|_| snapshot.edge_count(snapshot.view()))
         .map(drop)
         .map_err(|error| DbError::Grafeo(error.to_string()))
+}
+
+/// Settles a publication that a crash, power loss or full disk interrupted, and returns the graph
+/// it opened for that. Without proof in the graph the commit stays unresolved and stops the start.
+fn finish_interrupted_publication(
+    conn: &SqlConnections,
+    graph_path: &Path,
+    environment: &impl StartupCheckpointEnvironment,
+) -> Result<Option<IndexedGraph>> {
+    let Some(interrupted) = interrupted_publication(&conn.read_conn())? else {
+        return Ok(None);
+    };
+    let commit_version = interrupted.commit_version;
+    // Opening fails while another process still publishes, so its commit is never settled here.
+    let graph = open_graph_database(graph_path, environment)?;
+    // SQL must not record an outcome that a power loss could still take back from the graph.
+    if let Some(file) = graph.file_manager() {
+        flush_files(&file.sidecar_wal_path())?;
+    }
+    let marked = publication_marker(&graph)?.map_or(0, |(_, version)| version);
+    if marked > commit_version {
+        return Err(DbError::invalid_value(
+            marked.to_string(),
+            format!("a graph no newer than its interrupted commit {commit_version}"),
+        ));
+    }
+    let in_graph = marked == commit_version;
+    settle_interrupted_publication(&conn.write_conn(), &interrupted, in_graph)?;
+    tracing::warn!(target: "db-core::startup", event = "interrupted_publication_settled",
+        commit_version, in_graph);
+    Ok(Some(graph))
+}
+
+/// Flushes a file, or every file below a directory, to the drive.
+fn flush_files(path: &Path) -> Result<()> {
+    if !path.try_exists()? {
+        return Ok(());
+    }
+    if !path.is_dir() {
+        // Windows flushes only through a writable handle.
+        let file = std::fs::OpenOptions::new().write(true).open(path)?;
+        return Ok(file.sync_all()?);
+    }
+    for entry in std::fs::read_dir(path)? {
+        flush_files(&entry?.path())?;
+    }
+    #[cfg(unix)]
+    std::fs::File::open(path)?.sync_all()?;
+    Ok(())
 }
 
 fn open_graph_database(

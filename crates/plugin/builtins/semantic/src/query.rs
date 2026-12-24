@@ -22,6 +22,8 @@ use serde_json::{Value, json};
 const MAX_STRUCTURAL_DEPTH: usize = 128;
 const DEFAULT_SEMANTIC_TREE_DEPTH: usize = 3;
 const EXACT_NAME_SCORE: f32 = 1.0;
+/// Bounds the second look for a rare kind.
+const MAX_KIND_CANDIDATES: usize = 10_240;
 /// Tests repeat the words of the code they cover, so they would outrank it.
 const TEST_FILE_WEIGHT: f32 = 0.93;
 
@@ -151,22 +153,15 @@ pub(crate) fn search(input: Value, context: &mut PluginContext<'_>) -> Result<Va
         // Storage cuts before `keeps` drops the other kinds.
         candidate_limit = candidate_limit.saturating_mul(8);
     }
-    let mut elements: Vec<SemanticElement> = storage::graph_search_element_candidates(
-        context,
-        request.project_root.as_deref(),
-        &request.query,
-        candidate_limit,
-    )?;
-    elements.retain(|element| keeps(&request, element));
-    let vector_search = declared_index_state(context, request.project_root.as_deref())
-        .filter(|state| state == "rebuilding" || state == "failed")
-        .map_or_else(
-            || vector_results(context, &request, &elements, candidate_limit),
-            |state| VectorSearch {
-                index_state: state,
-                results: None,
-            },
-        );
+    let (mut elements, mut vector_search, cut) =
+        search_candidates(context, &request, limit, candidate_limit)?;
+    if cut && request.element_kind.is_some() && searches_one_local_project(context, &request) {
+        // shortcut: a kind whose matches all rank below this limit is still missed, and online or
+        // several projects get no second look; pass the kind to the storage searches when their
+        // contract may change.
+        (elements, vector_search, _) =
+            search_candidates(context, &request, limit, MAX_KIND_CANDIDATES)?;
+    }
     let mode = if vector_search.results.is_some() {
         "vector"
     } else {
@@ -185,6 +180,54 @@ pub(crate) fn search(input: Value, context: &mut PluginContext<'_>) -> Result<Va
         candidate_count: elements.len(),
         results,
     })
+}
+
+/// Reads up to `candidate_limit` name matches and vector hits. The last value tells whether storage
+/// had more of them while fewer than `limit` were kept, so results can be missing.
+fn search_candidates(
+    context: &mut PluginContext<'_>,
+    request: &SearchContextRequestV2,
+    limit: usize,
+    candidate_limit: usize,
+) -> Result<(Vec<SemanticElement>, VectorSearch, bool), PluginError> {
+    let mut elements: Vec<SemanticElement> = storage::graph_search_element_candidates(
+        context,
+        request.project_root.as_deref(),
+        &request.query,
+        candidate_limit,
+    )?;
+    let names_full = elements.len() >= candidate_limit;
+    elements.retain(|element| keeps(request, element));
+    // The rebuild state is about name vectors, which searches of local projects do not use.
+    let rebuilt_root = request
+        .project_root
+        .as_deref()
+        .filter(|root| !is_local(root));
+    let vector_search = declared_index_state(context, rebuilt_root)
+        .filter(|state| state == "rebuilding" || state == "failed")
+        .map_or_else(
+            || vector_results(context, request, &elements, limit, candidate_limit),
+            |state| VectorSearch {
+                index_state: state,
+                results: None,
+                cut: false,
+            },
+        );
+    let cut = (names_full && elements.len() < limit) || vector_search.cut;
+    Ok((elements, vector_search, cut))
+}
+
+/// The second look reads up to `MAX_KIND_CANDIDATES` elements per project: too many for an online
+/// project's gateway, and for the deadline of a search through many projects.
+fn searches_one_local_project(
+    context: &mut PluginContext<'_>,
+    request: &SearchContextRequestV2,
+) -> bool {
+    match &request.project_root {
+        Some(root) => is_local(root),
+        None => storage::graph_project_roots(context)
+            .is_ok_and(|roots| matches!(roots.as_slice(), [root] if is_local(root))),
+    }
 }
 
 /// Exact names first, then vector hits, then the other lexical matches below every vector hit.
@@ -262,6 +305,13 @@ fn keeps(request: &SearchContextRequestV2, element: &SemanticElement) -> bool {
 struct VectorSearch {
     index_state: String,
     results: Option<Vec<SemanticSearchResultV2>>,
+    /// Whether a project had more hits than were read, but fewer than the limit were kept.
+    cut: bool,
+}
+
+/// Local projects have content vectors only; online projects also have name vectors.
+fn is_local(project_root: &str) -> bool {
+    std::path::Path::new(project_root).is_absolute()
 }
 
 /// Scores elements by content vector, in online projects by the better of name and content vector.
@@ -271,21 +321,21 @@ fn vector_results(
     context: &mut PluginContext<'_>,
     request: &SearchContextRequestV2,
     candidates: &[SemanticElement],
+    limit: usize,
     text_limit: usize,
 ) -> VectorSearch {
-    let candidate_roots = candidates
-        .iter()
-        .map(|element| element.project_root.as_str())
-        .collect::<BTreeSet<_>>();
-    let text_roots = candidate_roots
-        .iter()
-        .copied()
-        .chain(request.project_root.as_deref())
-        .collect::<BTreeSet<_>>();
+    let text_roots = match &request.project_root {
+        Some(root) => vec![root.clone()],
+        None => match storage::graph_project_roots(context) {
+            Ok(roots) => roots,
+            Err(_) => return failed_vector_search(),
+        },
+    };
     if text_roots.is_empty() {
         return VectorSearch {
             index_state: "ready".into(),
             results: Some(Vec::new()),
+            cut: false,
         };
     }
     let embedded = match embed_texts(context, &[request.query.as_str()], EmbedTask::Query) {
@@ -302,9 +352,10 @@ fn vector_results(
     let mut best: HashMap<String, (f32, SemanticElement)> = HashMap::new();
     let mut unlisted: BTreeMap<&str, Vec<(String, f32)>> = BTreeMap::new();
     let mut has_vector_hits = false;
+    let mut full_roots = BTreeSet::new();
     for root in &text_roots {
         // Older databases still hold name vectors of local projects; short names outrank content.
-        if std::path::Path::new(root).is_absolute() {
+        if is_local(root) {
             continue;
         }
         let Some(hits) = vector_hits(
@@ -318,6 +369,9 @@ fn vector_results(
             return failed_vector_search();
         };
         has_vector_hits |= !hits.is_empty();
+        if hits.len() >= text_limit {
+            full_roots.insert(root);
+        }
         for (id, score) in hits {
             match elements_by_id.get(id.as_str()) {
                 Some(element) => keep_best(&mut best, score, element),
@@ -336,6 +390,9 @@ fn vector_results(
         ) else {
             return failed_vector_search();
         };
+        if hits.len() >= text_limit {
+            full_roots.insert(root);
+        }
         for (id, score) in hits {
             match elements_by_id.get(id.as_str()) {
                 Some(element) => keep_best(&mut best, score, element),
@@ -360,6 +417,12 @@ fn vector_results(
             }
         }
     }
+    let cut = full_roots.into_iter().any(|root| {
+        let kept = best
+            .values()
+            .filter(|(_, element)| &element.project_root == root);
+        kept.count() < limit
+    });
     let demote_tests = !mentions_tests(&request.query);
     let results = best
         .into_values()
@@ -377,11 +440,13 @@ fn vector_results(
         return VectorSearch {
             index_state: if has_vector_hits { "ready" } else { "missing" }.into(),
             results: None,
+            cut,
         };
     }
     VectorSearch {
         index_state: "ready".into(),
         results: Some(results),
+        cut,
     }
 }
 
@@ -457,6 +522,7 @@ fn failed_vector_search() -> VectorSearch {
     VectorSearch {
         index_state: "failed".into(),
         results: None,
+        cut: false,
     }
 }
 
@@ -466,6 +532,7 @@ fn unavailable_vector_search(error: &PluginError) -> VectorSearch {
         return VectorSearch {
             index_state: "missing".into(),
             results: None,
+            cut: false,
         };
     }
     failed_vector_search()

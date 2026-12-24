@@ -258,12 +258,19 @@ pub(crate) fn get_knowledge(
     get_graph_artifact(context, artifact_id)
 }
 
+/// Artifacts of the requested elements; an ID from before an edit also finds the current ones.
+/// Example: `artifacts_for_elements(context, &HashSet::from([element_id]), None)`.
 pub(crate) fn artifacts_for_elements(
     context: &mut PluginContext<'_>,
     semantic_element_ids: &HashSet<String>,
     project_root: Option<&str>,
 ) -> Result<Vec<KnowledgeArtifact>, PluginError> {
-    let rows = artifact_rows_for_elements(context, semantic_element_ids)?;
+    let owners = crate::source_revisions::with_selected_revisions(
+        context,
+        semantic_element_ids,
+        project_root,
+    )?;
+    let rows = artifact_rows_for_elements(context, &owners)?;
     match project_root {
         Some(root) => artifact_routes::project_rows(context, root, rows),
         None => artifact_routes::routed_rows(context, &rows, BTreeMap::new()),

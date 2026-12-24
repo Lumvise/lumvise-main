@@ -96,10 +96,25 @@ pub(crate) fn semantic_revision(
     context: &mut PluginContext<'_>,
     project_root: &str,
 ) -> Result<i64, PluginError> {
-    let output = context.host_call(
-        SEMANTIC_CAPABILITY,
+    revision(
+        context,
         json!({"operation": "semantic_revision", "project_root": project_root}),
-    )?;
+    )
+}
+
+/// The project's elements and relationships are the same in every commit since this one.
+pub(crate) fn project_structure_revision(
+    context: &mut PluginContext<'_>,
+    project_root: &str,
+) -> Result<i64, PluginError> {
+    revision(
+        context,
+        json!({"operation": "project_structure_revision", "project_root": project_root}),
+    )
+}
+
+fn revision(context: &mut PluginContext<'_>, request: Value) -> Result<i64, PluginError> {
+    let output = context.host_call(SEMANTIC_CAPABILITY, request)?;
     output["commit_version"].as_i64().ok_or_else(|| {
         PluginError::new(
             "invalid_semantic_storage",

@@ -26,6 +26,8 @@ const RUNTIME_NAME: &str = "lumvise";
 const EXPLICIT_QUIT_MARKER_PREFIX: &str = "explicit-quit-";
 const BRIDGE_CREDENTIAL_TTL_MS: u64 = 60_000;
 const POLL_INTERVAL: Duration = Duration::from_millis(40);
+/// Longer than the 2 s a control client may take to send or read.
+const CONTROL_STOP_LIMIT: Duration = Duration::from_secs(3);
 
 /// Request used when the desktop is activated or a broker asks it to start.
 #[derive(Clone, Debug, Default)]
@@ -181,6 +183,10 @@ pub enum RuntimeCoordinatorError {
     Cancelled,
     #[error("runtime is quitting")]
     Quitting,
+    #[error("Lumvise is running but does not respond; restart it if this continues")]
+    NotResponding,
+    #[error("Lumvise could not start: {0}")]
+    StartupFailed(String),
     #[error("runtime control failed: {0}")]
     Control(String),
     #[error("runtime filesystem operation failed: {0}")]
@@ -266,6 +272,7 @@ impl AppRuntimeCoordinator {
             state: "starting".into(),
             pid: std::process::id(),
             process_start: now_string(),
+            failure: None,
         };
         let discovery_file = discovery_path(self.runtime_root());
         discovery::publish(&discovery_file, &record)?;
@@ -309,7 +316,7 @@ impl AppRuntimeCoordinator {
         let mut observed = self.observed_generation.lock().map_err(|_| {
             RuntimeCoordinatorError::Control("observed generation lock poisoned".into())
         })?;
-        let connection = self.ready_connection();
+        let connection = self.ready_connection()?;
         if self.rejects_quit_generation(observed.as_deref(), connection.as_ref()) {
             return Err(RuntimeCoordinatorError::Quitting);
         }
@@ -328,7 +335,10 @@ impl AppRuntimeCoordinator {
         if let Some(connection) = self.try_ready_connection()? {
             return Ok(connection);
         }
-        self.launcher.launch(request)?;
+        // An app that is already starting needs no second process, only time.
+        if !(request.background && self.owner_is_starting()) {
+            self.launcher.launch(request)?;
+        }
         while Instant::now() < deadline {
             if cancelled.load(Ordering::Acquire) {
                 return Err(RuntimeCoordinatorError::Cancelled);
@@ -341,16 +351,32 @@ impl AppRuntimeCoordinator {
         Err(RuntimeCoordinatorError::DeadlineElapsed)
     }
 
-    fn ready_connection(&self) -> Option<RuntimeConnection> {
-        let path = discovery_path(self.runtime_root());
-        let record = discovery::read(&path)?;
-        if record.state != "ready" {
-            return None;
+    fn owner_is_starting(&self) -> bool {
+        discovery::read(&discovery_path(self.runtime_root())).is_some_and(|record| {
+            record.state == "starting" && control::connect(&record.control_endpoint).is_ok()
+        })
+    }
+
+    /// Returns `None` when no app is ready. An app that runs but failed to start, or does not
+    /// answer, is an error: starting another process would not help.
+    fn ready_connection(&self) -> Result<Option<RuntimeConnection>, RuntimeCoordinatorError> {
+        let Some(record) = discovery::read(&discovery_path(self.runtime_root()))
+            .filter(|record| matches!(record.state.as_str(), "ready" | "failed"))
+        else {
+            return Ok(None);
+        };
+        let Some(owner_credential) =
+            read_owner_credential(self.runtime_root(), &record.generation_nonce)
+        else {
+            return Ok(None);
+        };
+        let Ok(mut stream) = control::connect(&record.control_endpoint) else {
+            return Ok(None);
+        };
+        if let Some(failure) = &record.failure {
+            return Err(RuntimeCoordinatorError::StartupFailed(failure.clone()));
         }
-        let owner_credential =
-            read_owner_credential(self.runtime_root(), &record.generation_nonce)?;
-        let mut stream = control::connect(&record.control_endpoint).ok()?;
-        let response = send_control(
+        let response = match send_control(
             &mut stream,
             authenticated_request(
                 &record,
@@ -358,8 +384,25 @@ impl AppRuntimeCoordinator {
                 RuntimeControlKindV1::Handshake,
                 Vec::new(),
             ),
-        )
-        .ok()?;
+        ) {
+            Ok(response) => response,
+            Err(RuntimeCoordinatorError::Io(error))
+                if matches!(
+                    error.kind(),
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                ) =>
+            {
+                return Err(RuntimeCoordinatorError::NotResponding);
+            }
+            Err(_) => return Ok(None),
+        };
+        Ok(Self::accepted_connection(record, response))
+    }
+
+    fn accepted_connection(
+        record: RuntimeDiscovery,
+        response: RuntimeControlResponseV1,
+    ) -> Option<RuntimeConnection> {
         if !response.accepted
             || response.protocol_major != APP_RUNTIME_CONTROL_PROTOCOL_MAJOR
             || response.generation_nonce != record.generation_nonce
@@ -432,7 +475,7 @@ impl AppRuntimeCoordinator {
             }
         }
         while Instant::now() < activation_deadline {
-            if let Some(connection) = self.ready_connection()
+            if let Some(connection) = self.ready_connection()?
                 && connection.generation_nonce == record.generation_nonce
             {
                 return Ok(connection);
@@ -522,6 +565,20 @@ impl OwnerLease {
         })
     }
 
+    /// Tells waiting clients why this app will not become ready while it stays open to show it.
+    pub(crate) fn mark_failed(&self, reason: &str) -> Result<(), RuntimeCoordinatorError> {
+        let path = discovery_path(self.coordinator.runtime_root());
+        let mut record = discovery::read(&path).ok_or(RuntimeCoordinatorError::InvalidDiscovery)?;
+        if record.generation_nonce != self.generation_nonce {
+            return Err(RuntimeCoordinatorError::InvalidDiscovery);
+        }
+        record.state = "failed".into();
+        record.failure = Some(reason.into());
+        discovery::publish(&path, &record)?;
+        restrict_discovery_access(&path)?;
+        Ok(())
+    }
+
     /// Begins the explicit ordered quit sequence.
     pub fn begin_quit(&mut self, _request: QuitRequest) -> Result<(), RuntimeCoordinatorError> {
         if self.quit_started {
@@ -541,14 +598,7 @@ impl OwnerLease {
             discovery::publish(&path, &record)?;
             restrict_discovery_access(&path)?;
         }
-        self.shutdown.store(true, Ordering::Release);
-        if let Some(thread) = self.control_thread.take() {
-            if thread.thread().id() != thread::current().id() {
-                let _ = thread.join();
-            } else {
-                std::mem::forget(thread);
-            }
-        }
+        self.stop_control_thread();
         if let Ok(mut credentials) = self.bridge_credentials.lock() {
             credentials.clear();
         }
@@ -562,6 +612,24 @@ impl OwnerLease {
             .store(RuntimeControlStateV1::Exited as i32, Ordering::Release);
         self.lease_file.take();
         Ok(())
+    }
+
+    fn stop_control_thread(&mut self) {
+        self.shutdown.store(true, Ordering::Release);
+        let Some(thread) = self.control_thread.take() else {
+            return;
+        };
+        // A Quit request runs on the control thread itself, which ends after this returns.
+        if thread.thread().id() == thread::current().id() {
+            return;
+        }
+        // The thread waits for a connection. Without its endpoint it cannot be woken, so the
+        // wait is bounded and the process ends the thread.
+        let _ = control::connect(&self.control_endpoint);
+        let deadline = Instant::now() + CONTROL_STOP_LIMIT;
+        while !thread.is_finished() && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(5));
+        }
     }
 
     /// Returns the generation metadata used to correlate control and bridge sessions.
@@ -580,10 +648,7 @@ impl Drop for OwnerLease {
         if self.quit_started {
             return;
         }
-        self.shutdown.store(true, Ordering::Release);
-        if let Some(thread) = self.control_thread.take() {
-            let _ = thread.join();
-        }
+        self.stop_control_thread();
         if let Ok(mut credentials) = self.bridge_credentials.lock() {
             credentials.clear();
         }
@@ -618,9 +683,6 @@ fn spawn_control_thread(
                     &bridge_credentials,
                     &control_events,
                 ),
-                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
-                    thread::sleep(POLL_INTERVAL);
-                }
                 Err(_) => thread::sleep(POLL_INTERVAL),
             }
         }
@@ -966,6 +1028,127 @@ mod tests {
         );
         assert!(!response.accepted);
         assert_eq!(response.error_code, "auth_failed");
+    }
+
+    fn ready_owner(root: &Path) -> (AppRuntimeCoordinator, OwnerLease) {
+        let coordinator = AppRuntimeCoordinator::new(root, |_| Ok(()));
+        let AcquireResult::Owner(mut lease) = coordinator
+            .acquire_or_forward(ActivationRequest::default())
+            .unwrap()
+        else {
+            panic!("expected the only owner")
+        };
+        lease.mark_ready("http://127.0.0.1:1").unwrap();
+        (coordinator, lease)
+    }
+
+    #[test]
+    fn a_ready_check_does_not_wait_for_a_polling_tick() {
+        let root = tempfile::tempdir().unwrap();
+        let (coordinator, _lease) = ready_owner(root.path());
+        let mut waits: Vec<_> = (0..21)
+            .map(|_| {
+                let started = Instant::now();
+                assert!(coordinator.try_ready_connection().unwrap().is_some());
+                started.elapsed()
+            })
+            .collect();
+        waits.sort();
+        assert!(waits[10] < Duration::from_millis(15), "{waits:?}");
+    }
+
+    fn counting_client(root: &Path) -> (AppRuntimeCoordinator, Arc<AtomicI32>) {
+        let launches = Arc::new(AtomicI32::new(0));
+        let counted = Arc::clone(&launches);
+        let client = AppRuntimeCoordinator::new(root, move |_| {
+            counted.fetch_add(1, Ordering::Relaxed);
+            Ok(())
+        });
+        (client, launches)
+    }
+
+    fn connect_in_background(
+        client: &AppRuntimeCoordinator,
+        limit: Duration,
+    ) -> Result<RuntimeConnection, RuntimeCoordinatorError> {
+        client.ensure_ready(
+            ActivationRequest {
+                background: true,
+                ..Default::default()
+            },
+            Instant::now() + limit,
+            &AtomicBool::new(false),
+        )
+    }
+
+    #[test]
+    fn clients_learn_why_startup_failed_and_start_no_second_app() {
+        let root = tempfile::tempdir().unwrap();
+        let (_, lease) = ready_owner(root.path());
+        lease.mark_failed("unresolved semantic commit 7").unwrap();
+        let (client, launches) = counting_client(root.path());
+        let started = Instant::now();
+        let error = connect_in_background(&client, Duration::from_secs(30)).unwrap_err();
+        assert!(error.to_string().contains("unresolved semantic commit 7"));
+        assert!(started.elapsed() < Duration::from_secs(5));
+        assert_eq!(launches.load(Ordering::Relaxed), 0);
+
+        // Once that app is gone, its old reason must not stop a new start.
+        let record = std::fs::read(discovery_path(root.path())).unwrap();
+        drop(lease);
+        std::fs::write(discovery_path(root.path()), record).unwrap();
+        let _ = connect_in_background(&client, Duration::from_millis(100));
+        assert_eq!(launches.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn a_starting_app_is_awaited_without_another_process() {
+        let root = tempfile::tempdir().unwrap();
+        let owner = AppRuntimeCoordinator::new(root.path(), |_| Ok(()));
+        let AcquireResult::Owner(_lease) = owner
+            .acquire_or_forward(ActivationRequest::default())
+            .unwrap()
+        else {
+            panic!("expected the only owner")
+        };
+        let (client, launches) = counting_client(root.path());
+        let error = connect_in_background(&client, Duration::from_millis(100)).unwrap_err();
+        assert!(matches!(error, RuntimeCoordinatorError::DeadlineElapsed));
+        assert_eq!(launches.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn a_frozen_app_is_reported_instead_of_blocking_its_clients() {
+        let root = tempfile::tempdir().unwrap();
+        let (_, mut lease) = ready_owner(root.path());
+        let record = std::fs::read(discovery_path(root.path())).unwrap();
+        let credential = std::fs::read(owner_credential_path(root.path())).unwrap();
+        lease.begin_quit(QuitRequest::default()).unwrap();
+        // A stopped process still accepts connections in the kernel but never answers.
+        let (_listener, _) = control::bind(root.path(), lease.generation_nonce()).unwrap();
+        std::fs::write(discovery_path(root.path()), record).unwrap();
+        std::fs::write(owner_credential_path(root.path()), credential).unwrap();
+        let (client, launches) = counting_client(root.path());
+        let (done, result) = std::sync::mpsc::channel();
+        thread::spawn(move || {
+            let _ = done.send(connect_in_background(&client, Duration::from_secs(60)));
+        });
+        let error = result
+            .recv_timeout(Duration::from_secs(20))
+            .expect("a frozen app must not hang its clients")
+            .unwrap_err();
+        assert!(matches!(error, RuntimeCoordinatorError::NotResponding));
+        assert_eq!(launches.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn the_owner_stops_even_when_its_control_endpoint_is_gone() {
+        let root = tempfile::tempdir().unwrap();
+        let (_, lease) = ready_owner(root.path());
+        control::remove_endpoint(&lease.control_endpoint);
+        let started = Instant::now();
+        drop(lease);
+        assert!(started.elapsed() < CONTROL_STOP_LIMIT * 2);
     }
 
     #[test]

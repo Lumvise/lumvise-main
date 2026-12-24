@@ -1,7 +1,9 @@
 use crate::ChangeDisposition;
 use crate::local::grafeo::change_hooks::DirtyElement;
 use crate::local::grafeo::committed_columns::CommittedPropertyRows;
-use crate::local::grafeo::graph_reads::{CommittedGraph, GrafeoResult, read_in_chunks};
+use crate::local::grafeo::graph_reads::{
+    ActiveCheck, CommittedGraph, GrafeoResult, UNCHECKED, read_in_active_chunks, read_in_chunks,
+};
 #[cfg(test)]
 use crate::local::grafeo::graph_row_projection::bool_property;
 pub(crate) use crate::local::grafeo::graph_row_projection::{

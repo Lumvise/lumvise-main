@@ -1,5 +1,6 @@
 //! Metadata-only recovery stays inside the existing graph/SQL publication owner.
 use super::*;
+use crate::local::grafeo::graph_store::ConditionalGraphWrite;
 use crate::local::grafeo::indexed_graph::IndexedGraph;
 use crate::local::grafeo::revision_rows::{
     RevisionRow, inspect_revision_integrity, prepare_recovery_rows, revision_row_from_node,
@@ -43,33 +44,41 @@ impl SemanticStorage<'_> {
         &self,
         request: &SemanticRevisionRecoveryRequest,
     ) -> Result<SemanticRevisionRecoveryReceipt> {
+        const MAX_STALE_PLAN_RETRIES: usize = 8;
         let prepare = |graph: &IndexedGraph| {
             require_no_history_deletion(graph, &request.project_root)?;
             self.prepare_integrity_recovery(graph, request)
         };
-        let initial = self.graph.plan(&prepare)?;
-        if initial.value().rows.is_none() {
-            return Ok(initial.into_parts().1.receipt);
-        }
-        self.commit_prepared_graph_write_with_sql_start(
-            initial,
-            prepare,
-            |transaction, prepared| {
-                if prepared.rows.is_none() {
-                    return latest_published_commit_version(transaction);
-                }
-                begin_semantic_commit(transaction)
-            },
-            |_, _| Ok(()),
-            |graph, commit, _collector, mut prepared| {
-                if let Some(rows) = prepared.rows {
-                    rows.apply(graph, commit)?;
+        let mut pending_plan = Some(self.graph.plan(&prepare)?);
+        for _ in 0..MAX_STALE_PLAN_RETRIES {
+            self.check_active()?;
+            let plan = pending_plan
+                .take()
+                .map_or_else(|| self.graph.plan(&prepare), Ok)?;
+            if plan.value().rows.is_none() {
+                return Ok(plan.into_parts().1.receipt);
+            }
+            let outcome = self.commit_prepared_graph_attempt(
+                plan,
+                &|transaction, _| begin_semantic_commit(transaction),
+                &|_, _| Ok(()),
+                &|graph, commit, _collector, mut prepared| {
+                    prepared
+                        .rows
+                        .expect("non-empty recovery rows were checked before commit")
+                        .apply(graph, commit)?;
                     prepared.receipt.commit_version = commit;
-                }
-                Ok(prepared.receipt)
-            },
-            |_, _| Ok(()),
-        )
+                    Ok(prepared.receipt)
+                },
+                &|_, _| Ok(()),
+            )?;
+            if let ConditionalGraphWrite::Applied(publication) = outcome {
+                return self.complete_graph_publication(publication);
+            }
+        }
+        Err(DbError::Grafeo(
+            "semantic graph write remained stale after bounded retries".to_string(),
+        ))
     }
 
     fn inspect_integrity_at(

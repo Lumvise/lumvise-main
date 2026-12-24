@@ -1,4 +1,6 @@
 //! Local section-vector attempts. Only committed vectors use the searchable/exported label.
+use super::graph_reads::{CommittedGraph, GrafeoResult};
+use super::graph_rows::StructureChange;
 use super::graph_rows::{
     apply_element_text_vector_replace, nodes_by_label_and_property,
     prepare_element_text_vector_replace, semantic_element_by_id_selective, string_property,
@@ -129,12 +131,17 @@ impl SemanticStorage<'_> {
         if !initial.value().0.terminal_transition {
             return Ok(initial.value().0.receipt.status());
         }
-        self.commit_prepared_graph_write(initial, prepare, |graph, _, _, (plan, replacement)| {
-            if let Some(replacement) = replacement {
-                apply_element_text_vector_replace(graph, replacement)?;
-            }
-            apply_receipt(graph, plan)
-        })
+        self.commit_prepared_graph_write(
+            initial,
+            prepare,
+            |graph, _, collector, (plan, replacement)| {
+                collector.structure = StructureChange::Nothing;
+                if let Some(replacement) = replacement {
+                    apply_element_text_vector_replace(graph, replacement)?;
+                }
+                apply_receipt(graph, plan)
+            },
+        )
     }
 
     pub(crate) fn abort_text_vector_generation(&self, key: &Key) -> Result<Status> {
@@ -157,7 +164,8 @@ impl SemanticStorage<'_> {
         if initial.value().receipt.state != State::Open && !initial.value().terminal_transition {
             return Ok(initial.value().receipt.status());
         }
-        self.commit_prepared_graph_write(initial, prepare, |graph, _, _, plan| {
+        self.commit_prepared_graph_write(initial, prepare, |graph, _, collector, plan| {
+            collector.structure = StructureChange::Nothing;
             apply_receipt(graph, plan)
         })
     }
@@ -169,7 +177,8 @@ impl SemanticStorage<'_> {
         if initial.value().is_empty() {
             return Ok(());
         }
-        self.commit_prepared_graph_write(initial, inspect, |graph, _, _, plans| {
+        self.commit_prepared_graph_write(initial, inspect, |graph, _, collector, plans| {
+            collector.structure = StructureChange::Nothing;
             for plan in plans {
                 apply_receipt(graph, plan)?;
             }
@@ -648,8 +657,16 @@ fn receipt_properties(
 }
 
 fn expired_receipts(graph: &IndexedGraph, now: i64) -> Result<Vec<ReceiptWrite>> {
+    let snapshot = graph.committed_snapshot()?;
+    let view = snapshot.view();
     let mut expired = Vec::new();
-    for node in nodes_by_label_and_property(graph, RECEIPT, "generation_state", "open")? {
+    for id in snapshot.nodes_by_label(RECEIPT, view).db()? {
+        let Some(node) = snapshot.node(id, view).db()? else {
+            continue;
+        };
+        if string_property(&node, "generation_state").as_deref() != Some("open") {
+            continue;
+        }
         if let Some(plan) = expired_receipt(graph, &node, now)? {
             expired.push(plan);
         }

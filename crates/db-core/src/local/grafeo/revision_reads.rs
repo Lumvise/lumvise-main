@@ -78,6 +78,7 @@ impl SemanticStorage<'_> {
                     project_root,
                     selection_id,
                     commit_version,
+                    &|| self.check_active(),
                 )?
             } else {
                 self.load_revisions(graph, project_root)?.state
@@ -161,7 +162,11 @@ impl SemanticStorage<'_> {
             let state =
                 if super::revision_rows::revision_project_managed(graph, &query.project_root)? {
                     super::revision_basis::load_revision_membership_state(
-                        graph, self.graph, query, commit,
+                        graph,
+                        self.graph,
+                        query,
+                        commit,
+                        &|| self.check_active(),
                     )?
                 } else {
                     self.load_revisions(graph, &query.project_root)?.state

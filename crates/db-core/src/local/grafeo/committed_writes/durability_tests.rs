@@ -29,6 +29,15 @@ fn sql_publication_failure_cannot_be_cleared_by_an_unrelated_write() {
     let local = LocalPersistence::in_memory().unwrap();
     fail_sql_publication(&local);
     assert!(!SemanticPersistence::readiness(&local).unwrap().ready);
+    let recovery = local.core.semantic_recovery_status().unwrap().unwrap();
+    assert_eq!(recovery.state, "failed");
+    assert!(
+        recovery
+            .failure_message
+            .as_deref()
+            .is_some_and(|message| message.contains("forced SQL publication failure")),
+        "{recovery:?}"
+    );
     let error = local
         .core
         .storage_manager()
@@ -40,16 +49,138 @@ fn sql_publication_failure_cannot_be_cleared_by_an_unrelated_write() {
 }
 
 #[test]
-fn reopening_does_not_guess_the_outcome_of_a_failed_publication() {
+fn reopening_finishes_a_publication_that_the_graph_contains() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("publication.db");
+    let local = LocalPersistence::open(&path).unwrap();
+    publish_probe(&local).unwrap();
+    fail_sql_publication(&local);
+    drop(local);
+    let local = LocalPersistence::open(&path).unwrap();
+    assert!(SemanticPersistence::readiness(&local).unwrap().ready);
+    assert_eq!(local.core.latest_published_commit_version().unwrap(), 2);
+    assert_eq!(nodes_labelled(&local, "UnpublishedGraph"), 1);
+    publish_probe(&local).unwrap();
+    assert_eq!(local.core.latest_published_commit_version().unwrap(), 3);
+}
+
+#[test]
+fn reopening_discards_a_publication_that_the_graph_does_not_contain() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("publication.db");
+    let local = LocalPersistence::open(&path).unwrap();
+    publish_probe(&local).unwrap();
+    {
+        use crate::local::sql::commits::begin_semantic_commit;
+        let sql = local.core.conn.write_conn();
+        begin_semantic_commit(&sql).unwrap();
+        // Nothing may follow it while its outcome is open.
+        assert!(matches!(
+            begin_semantic_commit(&sql),
+            Err(DbError::UnresolvedCommit { .. })
+        ));
+    }
+    drop(local);
+    let local = LocalPersistence::open(&path).unwrap();
+    assert!(SemanticPersistence::readiness(&local).unwrap().ready);
+    assert_eq!(local.core.latest_published_commit_version().unwrap(), 1);
+    publish_probe(&local).unwrap();
+    assert_publication_probe_count(&local, 2);
+}
+
+#[test]
+fn an_unfinished_commit_of_an_older_version_still_stops_the_start() {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("publication.db");
     let local = LocalPersistence::open(&path).unwrap();
     fail_sql_publication(&local);
     drop(local);
-    let error = LocalPersistence::open(&path)
-        .err()
-        .expect("an unresolved publication must prevent reopening as a healthy database");
-    assert!(error.to_string().contains("unresolved"), "{error}");
+    forget_graph_evidence(&path);
+    assert!(matches!(
+        LocalPersistence::open(&path),
+        Err(DbError::UnresolvedCommit { .. })
+    ));
+}
+
+/// Leaves the unfinished commit as versions without a publication marker wrote it.
+fn forget_graph_evidence(path: &std::path::Path) {
+    let changed = rusqlite::Connection::open(path)
+        .unwrap()
+        .execute(
+            "UPDATE semantic_commits SET failure_message = NULL WHERE state IN ('pending', 'failed')",
+            [],
+        )
+        .unwrap();
+    assert_eq!(changed, 1);
+}
+
+#[test]
+fn a_rolled_back_publication_leaves_no_contents_of_its_own() {
+    let local = LocalPersistence::in_memory().unwrap();
+    let put = |sql: &rusqlite::Connection, name: &str| {
+        sql.execute(
+            "INSERT INTO artifact_blobs VALUES (?1, 'artifact', 'text/plain', x'00', '', '')",
+            [name],
+        )
+        .unwrap()
+    };
+    put(&local.core.conn.write_conn(), "earlier");
+    let storage = local.core.storage_manager().semantic_storage();
+    let result: crate::Result<()> = storage.commit_prepared_graph_write_with_sql_start(
+        storage.graph.plan(|_| Ok(())).unwrap(),
+        |_| Ok(()),
+        |sql, _| crate::local::sql::commits::begin_semantic_commit(sql),
+        |sql, _| {
+            put(sql, "staged");
+            Ok(())
+        },
+        |_, _, _, ()| Err(DbError::Grafeo("forced graph failure".into())),
+        |_, _| Ok(()),
+    );
+    assert!(
+        result
+            .unwrap_err()
+            .to_string()
+            .contains("forced graph failure")
+    );
+    assert!(SemanticPersistence::readiness(&local).unwrap().ready);
+    let stored: Vec<String> = local
+        .core
+        .conn
+        .read_conn()
+        .prepare("SELECT content_ref FROM artifact_blobs")
+        .unwrap()
+        .query_map([], |row| row.get(0))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    assert_eq!(stored, ["earlier"]);
+}
+
+#[test]
+fn a_commit_reaches_change_hooks_before_the_next_commit_can_start() {
+    let local = std::sync::Arc::new(LocalPersistence::in_memory().unwrap());
+    local.core.maintenance().unwrap();
+    let publish = || {
+        let local = std::sync::Arc::clone(&local);
+        std::thread::spawn(move || publish_probe(&local).unwrap())
+    };
+    let published = || local.core.latest_published_commit_version().unwrap();
+    let changes = local.core.change_buffer.lock().unwrap();
+    let first = publish();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    // The in-memory fixture shares one connection, so wait for the published watermark instead.
+    while local.core.graph.published_graph_watermark().unwrap().0 == 0 {
+        assert!(std::time::Instant::now() < deadline);
+        std::thread::yield_now();
+    }
+    let second = publish();
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    assert_eq!(local.core.graph.published_graph_watermark().unwrap().0, 1);
+    drop(changes);
+    first.join().unwrap();
+    second.join().unwrap();
+    assert_eq!(published(), 2);
 }
 
 fn fail_sql_publication(local: &LocalPersistence) {
@@ -84,6 +215,7 @@ fn a_matched_backup_opens_separately_while_the_interrupted_store_stays_fenced() 
     let interrupted = LocalPersistence::open(&path).unwrap();
     fail_sql_publication(&interrupted);
     drop(interrupted);
+    forget_graph_evidence(&path);
     copy_stopped_instance(&backup, &recovery);
     let restored = LocalPersistence::open(recovery.join("publication.db")).unwrap();
     assert_publication_probe_count(&restored, 1);
@@ -162,13 +294,10 @@ fn returned_wal_errors_never_acknowledge_a_durable_publication() {
             "{point}: {unrelated}"
         );
         drop(local);
-        let reopen = LocalPersistence::open(&path)
-            .err()
-            .unwrap_or_else(|| panic!("{point}: uncertainty must survive reopen"));
-        assert!(
-            reopen.to_string().contains("unresolved"),
-            "{point}: {reopen}"
-        );
+        // Whether the unsynced publication survived is open; both halves must agree on it.
+        let reopened = LocalPersistence::open(&path).unwrap();
+        assert_graph_matches_published_commits(&reopened, point);
+        publish_probe(&reopened).unwrap();
     }
     assert_eq!(hit_points, ["wal:write", "wal:sync"]);
 }
@@ -192,23 +321,38 @@ fn assert_verified_wal_rollback(local: LocalPersistence, path: &std::path::Path)
 }
 
 fn assert_publication_probe_count(local: &LocalPersistence, expected: usize) {
-    let nodes = local
-        .core
-        .storage_manager()
-        .semantic_storage()
-        .graph
-        .read_open(|database| {
-            let snapshot = database.committed_snapshot().unwrap();
-            snapshot
-                .nodes_by_label("NeverAccepted", snapshot.view())
-                .unwrap()
-                .len()
-        });
-    assert_eq!(nodes, expected, "only accepted publications may survive");
+    assert_eq!(
+        nodes_labelled(local, "NeverAccepted"),
+        expected,
+        "only accepted publications may survive"
+    );
+}
+
+/// For databases in which every commit published one probe node.
+fn assert_graph_matches_published_commits(local: &LocalPersistence, context: &str) {
+    assert!(
+        SemanticPersistence::readiness(local).unwrap().ready,
+        "{context}"
+    );
+    assert_eq!(
+        nodes_labelled(local, "NeverAccepted") as i64,
+        local.core.latest_published_commit_version().unwrap(),
+        "{context}: SQL and graph must agree on the interrupted publication"
+    );
+}
+
+fn nodes_labelled(local: &LocalPersistence, label: &str) -> usize {
+    local.core.graph.read_open(|database| {
+        let snapshot = database.committed_snapshot().unwrap();
+        snapshot
+            .nodes_by_label(label, snapshot.view())
+            .unwrap()
+            .len()
+    })
 }
 
 #[test]
-fn graph_commit_then_process_exit_leaves_a_durable_publication_fence() {
+fn a_process_exit_after_the_graph_commit_is_finished_by_the_next_start() {
     let directory = tempfile::Builder::new()
         .prefix("lumvise-publication-crash-")
         .tempdir()
@@ -228,10 +372,10 @@ fn graph_commit_then_process_exit_leaves_a_durable_publication_fence() {
         "{}",
         String::from_utf8_lossy(&output.stderr)
     );
-    let error = LocalPersistence::open(&path)
-        .err()
-        .expect("pending publication must survive process exit");
-    assert!(error.to_string().contains("unresolved"), "{error}");
+    let local = LocalPersistence::open(&path).unwrap();
+    assert!(SemanticPersistence::readiness(&local).unwrap().ready);
+    assert_eq!(nodes_labelled(&local, "DurableButUnpublished"), 1);
+    assert_eq!(local.core.latest_published_commit_version().unwrap(), 1);
 }
 
 #[test]
@@ -265,10 +409,10 @@ fn exit_after_graph_commit() {
 }
 
 // Each crash point Grafeo 0.6 exposes during a publication is hit in a child process that exits
-// inside the panic hook, so no `Drop` runs a clean close. After every crash a reopen must either
-// refuse as unresolved or hold the whole publication exactly once: never a partial one.
+// inside the panic hook, so no `Drop` runs a clean close. After every crash the database must open
+// and hold the whole publication or none of it, in SQL and graph alike, and accept the next one.
 #[test]
-fn crashes_during_a_publication_never_leave_a_partial_publication() {
+fn every_crash_during_a_publication_is_settled_by_the_next_start() {
     let mut crash_points = Vec::new();
     for crash_at in 1..=32 {
         let directory = tempfile::Builder::new()
@@ -301,31 +445,11 @@ fn crashes_during_a_publication_never_leave_a_partial_publication() {
             })
             .unwrap_or_else(|| panic!("crash {crash_at} did not name its point: {stderr}"))
             .to_owned();
-        match LocalPersistence::open(&path) {
-            Err(error) => assert!(error.to_string().contains("unresolved"), "{point}: {error}"),
-            Ok(local) => {
-                let nodes = local
-                    .core
-                    .storage_manager()
-                    .semantic_storage()
-                    .graph
-                    .read_open(|database| {
-                        let snapshot = database.committed_snapshot().unwrap();
-                        snapshot
-                            .nodes_by_label("NeverAccepted", snapshot.view())
-                            .unwrap()
-                            .len()
-                    });
-                assert_eq!(
-                    nodes, 1,
-                    "{point}: healthy reopen must hold the whole publication"
-                );
-                assert!(
-                    SemanticPersistence::readiness(&local).unwrap().ready,
-                    "{point}"
-                );
-            }
-        }
+        let local =
+            LocalPersistence::open(&path).unwrap_or_else(|error| panic!("{point}: {error}"));
+        assert_graph_matches_published_commits(&local, &point);
+        publish_probe(&local).unwrap();
+        assert_graph_matches_published_commits(&local, &point);
         crash_points.push(point);
     }
     for required in ["wal:after_frame", "wal:after_sync"] {
@@ -363,4 +487,219 @@ fn crash_during_publication() {
     grafeo_common::testing::crash::enable_crash_at(crash_at);
     publish_probe(&local).unwrap();
     eprintln!("publication completed");
+}
+
+fn sample_archive_for(project_root: &str) -> crate::SemanticArchive {
+    let source = LocalPersistence::in_memory().unwrap();
+    let control = lumvise_resource_routing::InvocationControl::sixty_seconds();
+    let project_id = source
+        .core
+        .storage_manager()
+        .project_identity(project_root)
+        .unwrap()
+        .project_id;
+    let element = crate::SemanticElement {
+        revision_dependencies: Vec::new(),
+        project_root: project_root.into(),
+        semantic_element_id: "archived-file".into(),
+        semantic_source_id: "source".into(),
+        path: "main.rs".into(),
+        element_kind: "file".into(),
+        name: "main.rs".into(),
+        parent_element_id: None,
+        content_fingerprint: None,
+        start_line: None,
+        end_line: None,
+        lifecycle: "active".into(),
+        match_evidence: None,
+        metadata: serde_json::json!({}),
+    };
+    let publication = crate::SemanticRevisionPublication {
+        operation_id: "archive-seed".into(),
+        producer_base: None,
+        project_root: project_root.into(),
+        project_id,
+        selection_id: "working".into(),
+        source_context: "main".into(),
+        expected: crate::SemanticSelectionExpectation::default(),
+        structure: Some(crate::SemanticRevisionStructure {
+            partition: None,
+            elements: vec![element],
+            relationships: vec![],
+        }),
+        artifacts: vec![],
+        removed_artifact_ids: vec![],
+        source_anchor: None,
+    };
+    source
+        .core
+        .storage_manager()
+        .semantic_storage()
+        .publish_revisions(&publication)
+        .unwrap();
+    let crate::SemanticResult::ProjectArchive(archive) = SemanticPersistence::execute(
+        &source,
+        crate::SemanticOperation::ProjectArchive {
+            project_root: project_root.into(),
+        },
+        &control,
+    )
+    .unwrap() else {
+        panic!("expected exported archive");
+    };
+    assert!(archive.revision_state.is_some());
+    archive
+}
+
+#[test]
+fn a_rolled_back_or_uncommitted_archive_restore_keeps_existing_project_lineage() {
+    use grafeo_common::testing::crash::with_failure_at;
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("restore-rollback.db");
+    let root = "/restore-target";
+    let archive = sample_archive_for(root);
+    let local = LocalPersistence::open(&path).unwrap();
+    local.core.maintenance().unwrap();
+    let existing = local
+        .core
+        .storage_manager()
+        .project_identity(root)
+        .unwrap()
+        .project_id;
+    assert_ne!(existing, archive.project_id);
+
+    // 1. A verified Grafeo rollback during archive restore must leave the existing lineage intact.
+    let err = with_failure_at(1, || {
+        local
+            .core
+            .storage_manager()
+            .semantic_storage()
+            .restore_semantic_archive(&archive)
+    })
+    .unwrap_err();
+    assert!(err.to_string().contains("wal:write"), "{err}");
+    assert!(SemanticPersistence::readiness(&local).unwrap().ready);
+    assert_eq!(
+        local
+            .core
+            .storage_manager()
+            .project_identity(root)
+            .unwrap()
+            .project_id,
+        existing
+    );
+
+    // 2. A crash before the graph commit settles as discarded and keeps the existing lineage.
+    {
+        use crate::local::sql::commits::{
+            PendingProjectIdentityRestore, begin_semantic_commit_for_restore,
+        };
+        let sql = local.core.conn.write_conn();
+        begin_semantic_commit_for_restore(
+            &sql,
+            archive.revision_state.as_ref().unwrap().commit_version,
+            &PendingProjectIdentityRestore {
+                project_root: root.into(),
+                project_id: archive.project_id.clone(),
+            },
+        )
+        .unwrap();
+    }
+    drop(local);
+    let reopened = LocalPersistence::open(&path).unwrap();
+    assert!(SemanticPersistence::readiness(&reopened).unwrap().ready);
+    assert_eq!(
+        reopened
+            .core
+            .storage_manager()
+            .project_identity(root)
+            .unwrap()
+            .project_id,
+        existing
+    );
+}
+
+#[test]
+fn reopening_finishes_an_interrupted_archive_restore_and_updates_project_lineage() {
+    use crate::local::sql::commits::{
+        PendingProjectIdentityRestore, begin_semantic_commit_for_restore,
+    };
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("restore-interrupted.db");
+    let root = "/restore-target";
+    let archive = sample_archive_for(root);
+    let local = LocalPersistence::open(&path).unwrap();
+    local.core.maintenance().unwrap();
+    let existing = local
+        .core
+        .storage_manager()
+        .project_identity(root)
+        .unwrap()
+        .project_id;
+    assert_ne!(existing, archive.project_id);
+
+    // Simulate a crash after the graph commit wrote the restored rows and marker, before SQL publish.
+    let storage = local.core.storage_manager().semantic_storage();
+    let incoming = archive.revision_state.as_ref().unwrap();
+    let restore = PendingProjectIdentityRestore {
+        project_root: root.into(),
+        project_id: archive.project_id.clone(),
+    };
+    let prepare = |graph: &crate::local::grafeo::indexed_graph::IndexedGraph| {
+        let before = storage.load_revisions(graph, root)?;
+        let after = before.state.merge_archive(incoming, 1)?;
+        let projection = crate::local::grafeo::graph_rows::RevisionProjection::prepare_restore(
+            graph,
+            &before.state,
+            &after,
+            before.adopted,
+        )?;
+        Ok((projection, before.prepare_archive_restore(&after)?))
+    };
+    let initial = storage.graph.plan(&prepare).unwrap();
+    let err = storage
+        .commit_prepared_graph_write_with_sql_start(
+            initial,
+            prepare,
+            |sql, _| begin_semantic_commit_for_restore(sql, incoming.commit_version, &restore),
+            |_, _| Ok(()),
+            |graph, version, collector, (projection, rows)| {
+                projection.apply(graph, version, collector)?;
+                rows.apply(graph, version)
+            },
+            |_, _| Err(DbError::Grafeo("forced SQL publish failure".into())),
+        )
+        .unwrap_err();
+    assert!(err.to_string().contains("forced SQL publish failure"));
+    // Before reopen, the failed SQL publish has not altered the existing lineage.
+    assert_eq!(
+        local
+            .core
+            .storage_manager()
+            .project_identity(root)
+            .unwrap()
+            .project_id,
+        existing
+    );
+    drop(local);
+
+    // Startup sees the marker in the graph, finishes the commit, and applies the archive's lineage.
+    let reopened = LocalPersistence::open(&path).unwrap();
+    assert!(SemanticPersistence::readiness(&reopened).unwrap().ready);
+    assert_eq!(
+        reopened
+            .core
+            .storage_manager()
+            .project_identity(root)
+            .unwrap()
+            .project_id,
+        archive.project_id
+    );
+    let history = reopened
+        .core
+        .storage_manager()
+        .semantic_storage()
+        .revision_history(root)
+        .unwrap();
+    assert_eq!(history.project_id, archive.project_id);
 }

@@ -22,8 +22,28 @@ pub(crate) const MIN_SEARCH_RELEVANCE_SCORE: f32 = 0.60;
 /// kept 70% of the right and 16% of the wrong pairs; Nomic at 0.60 kept 73% and 21%.
 const MINILM_RELEVANCE_SCORE: f32 = 0.25;
 
+/// The engine and model that made a vector; vectors of two identities are not comparable.
+#[derive(Clone, Debug, Default, PartialEq)]
+struct EmbeddingIdentity {
+    engine_id: Option<String>,
+    model: Option<String>,
+}
+
+impl EmbeddingIdentity {
+    /// Identifies a stored vector by its text and by what embedded it.
+    fn fingerprint(&self, text: &str) -> String {
+        let [engine_id, model] =
+            [&self.engine_id, &self.model].map(|part| part.as_deref().unwrap_or_default());
+        format!(
+            "{:x}",
+            md5::compute(format!("{engine_id}\0{model}\0{text}"))
+        )
+    }
+}
+
 pub(crate) struct QueryEmbedding {
-    pub(crate) vector: Vec<f32>,
+    vector: Vec<f32>,
+    identity: EmbeddingIdentity,
     /// Lower scores are unrelated texts for the model that made `vector`.
     min_score: f32,
 }
@@ -33,10 +53,14 @@ pub(crate) fn query_embedding(
     context: &mut PluginContext<'_>,
 ) -> Option<QueryEmbedding> {
     let text = *embedding_chunks(query).first()?;
-    let (mut vectors, model) = embed_request(context, &[text], "query").ok()?;
-    let minilm = model.is_some_and(|model| model.to_lowercase().contains("minilm"));
+    let (mut vectors, identity) = embed_request(context, &[text], "query").ok()?;
+    let minilm = identity
+        .model
+        .as_ref()
+        .is_some_and(|model| model.to_lowercase().contains("minilm"));
     Some(QueryEmbedding {
         vector: vectors.pop()?,
+        identity,
         min_score: if minilm {
             MINILM_RELEVANCE_SCORE
         } else {
@@ -62,7 +86,7 @@ pub(crate) struct KnowledgeSearchVectors {
 impl KnowledgeSearchVectors {
     pub(crate) fn rank_texts(
         &self,
-        query: &[f32],
+        query: &QueryEmbedding,
         texts: &[(&str, &str)],
         context: &mut PluginContext<'_>,
     ) -> Option<BTreeMap<String, f32>> {
@@ -81,17 +105,17 @@ impl KnowledgeSearchVectors {
         &self,
         id: &str,
         text: &str,
-        query: &[f32],
+        query: &QueryEmbedding,
         context: &mut PluginContext<'_>,
         scores: &mut BTreeMap<String, f32>,
     ) -> bool {
         let Some(record) = self
             .find(id, context)
-            .filter(|record| record.content_fingerprint == text_fingerprint(text))
+            .filter(|record| record.content_fingerprint == query.identity.fingerprint(text))
         else {
             return false;
         };
-        let Some(score) = cosine(query, &record.vector) else {
+        let Some(score) = cosine(&query.vector, &record.vector) else {
             return false;
         };
         scores.insert(id.to_owned(), score);
@@ -101,21 +125,25 @@ impl KnowledgeSearchVectors {
     fn rank_missing(
         &self,
         texts: &[&(&str, &str)],
-        query: &[f32],
+        query: &QueryEmbedding,
         context: &mut PluginContext<'_>,
         scores: &mut BTreeMap<String, f32>,
     ) -> Option<()> {
         let inputs = texts.iter().map(|(_, text)| *text).collect::<Vec<_>>();
-        let embeddings = embed(context, &inputs, "document")?;
+        let (embeddings, identity) = required_embeddings(context, &inputs, "document").ok()?;
+        // The model changed after the query was embedded; `None` makes the caller rank lexically.
+        if identity != query.identity {
+            return None;
+        }
         let mut rows = Vec::new();
         for ((id, text), vector) in texts.iter().zip(embeddings) {
             let id = (*id).to_owned();
-            scores.insert(id.clone(), cosine(query, &vector)?);
+            scores.insert(id.clone(), cosine(&query.vector, &vector)?);
             rows.push((
                 id.clone(),
                 KnowledgeTextVector {
                     record_id: id.clone(),
-                    content_fingerprint: text_fingerprint(text),
+                    content_fingerprint: identity.fingerprint(text),
                     vector,
                 },
             ));
@@ -171,7 +199,7 @@ pub(crate) fn search(
         .unwrap_or_else(|| ("lexical", lexical_results(request, &artifacts)));
     let document_mode = crate::documents::append_search_hits(
         request,
-        embedding.as_ref().map(|query| query.vector.as_slice()),
+        embedding.as_ref(),
         context,
         vectors,
         &mut results,
@@ -249,7 +277,7 @@ fn vector_results(
             .zip(&texts)
             .map(|(artifact, text)| (artifact.artifact_id.as_str(), text.as_str()))
             .collect::<Vec<_>>();
-        let scores = vectors.rank_texts(&query.vector, &inputs, context)?;
+        let scores = vectors.rank_texts(query, &inputs, context)?;
         // Literal title/tag/content matches must remain discoverable even when
         // an embedding model ranks unrelated records above them.
         for artifact in batch {
@@ -314,32 +342,19 @@ fn persist_batch(
     cache: &KnowledgeSearchVectors,
 ) -> Result<(), PluginError> {
     let texts = artifacts.iter().map(searchable_text).collect::<Vec<_>>();
-    let vectors = required_embeddings(
+    let (vectors, identity) = required_embeddings(
         context,
         &texts.iter().map(String::as_str).collect::<Vec<_>>(),
         "document",
     )?;
-    persist_vectors(
-        &artifacts.iter().collect::<Vec<_>>(),
-        vectors,
-        context,
-        cache,
-    )
-}
-
-fn persist_vectors(
-    artifacts: &[&KnowledgeArtifact],
-    vectors: Vec<Vec<f32>>,
-    context: &mut PluginContext<'_>,
-    cache: &KnowledgeSearchVectors,
-) -> Result<(), PluginError> {
     let rows = artifacts
         .iter()
+        .zip(&texts)
         .zip(vectors)
-        .map(|(artifact, vector)| {
+        .map(|((artifact, text), vector)| {
             let record = KnowledgeTextVector {
                 record_id: artifact.artifact_id.clone(),
-                content_fingerprint: content_fingerprint(artifact),
+                content_fingerprint: identity.fingerprint(text),
                 vector,
             };
             (artifact.artifact_id.clone(), record)
@@ -350,14 +365,6 @@ fn persist_vectors(
     cache.store_rows(context, rows)
 }
 
-fn text_fingerprint(text: &str) -> String {
-    format!("{:x}", md5::compute(text.as_bytes()))
-}
-
-fn content_fingerprint(artifact: &KnowledgeArtifact) -> String {
-    text_fingerprint(&searchable_text(artifact))
-}
-
 fn lexical_results(request: &SearchRequest, artifacts: &[KnowledgeArtifact]) -> Vec<Value> {
     artifacts
         .iter()
@@ -365,21 +372,17 @@ fn lexical_results(request: &SearchRequest, artifacts: &[KnowledgeArtifact]) -> 
         .collect()
 }
 
-fn embed(context: &mut PluginContext<'_>, texts: &[&str], task: &str) -> Option<Vec<Vec<f32>>> {
-    required_embeddings(context, texts, task).ok()
-}
-
 fn required_embeddings(
     context: &mut PluginContext<'_>,
     texts: &[&str],
     task: &str,
-) -> Result<Vec<Vec<f32>>, PluginError> {
+) -> Result<(Vec<Vec<f32>>, EmbeddingIdentity), PluginError> {
     let chunks = texts
         .iter()
         .map(|text| embedding_chunks(text))
         .collect::<Vec<_>>();
     let inputs = chunks.iter().flatten().copied().collect::<Vec<_>>();
-    let vectors = embed_bounded_chunks(context, &inputs, task)?;
+    let (vectors, identity) = embed_bounded_chunks(context, &inputs, task)?;
     let dimensions = vectors.first().map_or(0, Vec::len);
     if vectors.iter().any(|vector| vector.len() != dimensions) {
         return Err(invalid_embeddings(
@@ -387,7 +390,7 @@ fn required_embeddings(
             inputs.len(),
         ));
     }
-    Ok(merge_chunk_embeddings(&chunks, &vectors))
+    Ok((merge_chunk_embeddings(&chunks, &vectors), identity))
 }
 
 fn embedding_chunks(mut text: &str) -> Vec<&str> {
@@ -408,14 +411,26 @@ fn embed_bounded_chunks(
     context: &mut PluginContext<'_>,
     mut chunks: &[&str],
     task: &str,
-) -> Result<Vec<Vec<f32>>, PluginError> {
+) -> Result<(Vec<Vec<f32>>, EmbeddingIdentity), PluginError> {
     let mut vectors = Vec::with_capacity(chunks.len());
+    let mut identity = EmbeddingIdentity::default();
     while !chunks.is_empty() {
         let count = embedding_batch_count(chunks);
-        vectors.extend(embed_request(context, &chunks[..count], task)?.0);
+        let (batch, used) = embed_request(context, &chunks[..count], task)?;
+        if !vectors.is_empty() && used != identity {
+            return Err(PluginError::new(
+                "embedding_model_changed",
+                format!(
+                    "texts were embedded by {identity:?} and {used:?}; expected one engine and model. Retry the request"
+                ),
+                true,
+            ));
+        }
+        vectors.extend(batch);
+        identity = used;
         chunks = &chunks[count..];
     }
-    Ok(vectors)
+    Ok((vectors, identity))
 }
 
 fn embedding_batch_count(chunks: &[&str]) -> usize {
@@ -458,12 +473,12 @@ fn average_chunk_embedding(chunks: &[&str], vectors: &[Vec<f32>]) -> Vec<f32> {
     average.into_iter().map(|value| value as f32).collect()
 }
 
-/// Returns the vectors and the name of the model that made them.
+/// Returns the vectors and the engine and model that made them.
 fn embed_request(
     context: &mut PluginContext<'_>,
     texts: &[&str],
     task: &str,
-) -> Result<(Vec<Vec<f32>>, Option<String>), PluginError> {
+) -> Result<(Vec<Vec<f32>>, EmbeddingIdentity), PluginError> {
     let output = context.host_call("neural.embed", json!({"texts": texts, "task": task}))?;
     let vectors = output["vectors"]
         .as_array()
@@ -477,7 +492,11 @@ fn embed_request(
         && dimensions > 0
         && vectors.iter().all(|vector| vector.len() == dimensions)
     {
-        return Ok((vectors, output["model"].as_str().map(Into::into)));
+        let identity = EmbeddingIdentity {
+            engine_id: output["engine_id"].as_str().map(Into::into),
+            model: output["model"].as_str().map(Into::into),
+        };
+        return Ok((vectors, identity));
     }
     Err(invalid_embeddings(&output, texts.len()))
 }

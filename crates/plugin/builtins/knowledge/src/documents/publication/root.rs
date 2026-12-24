@@ -9,10 +9,15 @@ pub(super) fn ensure(context: &mut PluginContext<'_>, root: &str) -> Result<Valu
     if let Some(anchor) = current(context, root)? {
         return Ok(anchor);
     }
+    // Removing a project deselects its anchor. The generation keeps a later import from replaying
+    // the acknowledgement of the anchor that is gone.
+    let generation = super::observe(context, root, &[format::ROOT_PATH.into()], &[], None)?
+        .expected
+        .generation;
     let result = journal::execute(
         context,
         "document.root",
-        &json!({"project_root":root}),
+        &json!({"project_root":root, "generation":generation}),
         None,
         |context, operation_id| {
             let observation =

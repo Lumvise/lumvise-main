@@ -1,8 +1,10 @@
 //! Grafeo row mapping for the shared revision policy. No publication or retention rules live here.
 use super::committed_columns::CommittedPropertyRows;
-use super::graph_reads::{CommittedGraph, GrafeoResult, read_in_chunks};
+use super::graph_reads::{
+    ActiveCheck, CommittedGraph, GrafeoResult, UNCHECKED, read_in_active_chunks,
+};
 use super::graph_row_projection::string_property;
-use super::graph_rows::complete_project_rows;
+use super::graph_rows::checked_project_rows;
 use super::graph_store::GraphTransaction;
 use crate::local::grafeo::indexed_graph::IndexedGraph;
 use crate::*;
@@ -149,18 +151,19 @@ pub(super) fn load_revision_state(
     commit_version: i64,
     now_ms: i64,
     project_id: Option<&str>,
+    check: ActiveCheck<'_>,
 ) -> Result<LoadedRevisionState> {
     let nodes = graph
         .find_nodes_by_property(ROW_PROJECT, &Value::from(root))
         .db()?;
-    load_revision_nodes(
+    load_checked_revision_nodes(
         graph,
         root,
         commit_version,
-        now_ms,
         nodes,
-        project_id,
+        project_id.map(|identity| (identity, now_ms)),
         BTreeMap::new(),
+        check,
     )
 }
 
@@ -172,46 +175,49 @@ pub(super) fn load_revision_nodes(
     now_ms: i64,
     nodes: Vec<NodeId>,
     adoption_identity: Option<&str>,
-    mut loaded_records: BTreeMap<SemanticRecordRef, SemanticStoredRevision>,
+    loaded_records: BTreeMap<SemanticRecordRef, SemanticStoredRevision>,
 ) -> Result<LoadedRevisionState> {
-    let mut state = SemanticRevisionState {
-        project_root: root.into(),
+    load_checked_revision_nodes(
+        graph,
+        root,
         commit_version,
-        ..Default::default()
-    };
-    let mut row_ids: BTreeMap<String, Vec<NodeId>> = BTreeMap::new();
-    let mut memberships = BTreeMap::new();
+        nodes,
+        adoption_identity.map(|identity| (identity, now_ms)),
+        loaded_records,
+        UNCHECKED,
+    )
+}
+
+/// `load_revision_nodes` for whole projects. `adoption` names the durable project identity and
+/// the time at which a project without revision rows is adopted.
+pub(super) fn load_checked_revision_nodes(
+    graph: &IndexedGraph,
+    root: &str,
+    commit_version: i64,
+    nodes: Vec<NodeId>,
+    adoption: Option<(&str, i64)>,
+    loaded_records: BTreeMap<SemanticRecordRef, SemanticStoredRevision>,
+    check: ActiveCheck<'_>,
+) -> Result<LoadedRevisionState> {
+    let mut assembly = RevisionAssembly::new(root, commit_version, loaded_records);
     for id in nodes {
-        let Some(node) = graph
-            .get_node(id)
-            .db()?
-            .filter(|node| node.has_label(ROW_LABEL))
-        else {
-            continue;
-        };
-        let key = string_property(&node, ROW_KEY)
-            .ok_or_else(|| DbError::invalid_value(id.to_string(), "a revision row key"))?;
-        if let Some(copies) = row_ids.get_mut(&key) {
-            copies.push(id);
-            validate_membership_row_copies(graph, root, &key, copies)?;
-            continue;
+        check()?;
+        if let Some(node) = graph.get_node(id).db()?
+            && let Some(row) = stored_row(&node)?
+        {
+            assembly.add(graph, row)?;
         }
-        row_ids.insert(key, vec![id]);
-        append_row(
-            graph,
-            &mut state,
-            &mut memberships,
-            decode_revision_payload(id, node.get_property(ROW_PAYLOAD).cloned())?,
-            &mut loaded_records,
-        )?;
     }
-    hydrate_memberships(&mut state, memberships)?;
-    let adopted = adoption_identity.is_some() && row_ids.is_empty();
-    if adopted {
-        state.project_id = adoption_identity
-            .expect("adoption requires its durable identity")
-            .into();
-        let rows = complete_project_rows(graph, root)?;
+    let LoadedRevisionState {
+        mut state, row_ids, ..
+    } = assembly.finish()?;
+    let mut adopted = false;
+    if let Some((identity, now_ms)) = adoption
+        && row_ids.is_empty()
+    {
+        adopted = true;
+        state.project_id = identity.into();
+        let rows = checked_project_rows(graph, root, check)?;
         if !rows.elements.is_empty() || !rows.artifacts.is_empty() || !rows.relationships.is_empty()
         {
             state = SemanticRevisionState::adopt(
@@ -227,21 +233,102 @@ pub(super) fn load_revision_nodes(
             )?;
         }
     }
-    if adoption_identity.is_some_and(|identity| identity != state.project_id) {
+    if adoption.is_some_and(|(identity, _)| identity != state.project_id) {
         return Err(DbError::invalid_value(
             &state.project_id,
             "revision metadata matching the durable project lineage",
         ));
     }
-    state.normalize_order();
-    for copies in row_ids.values_mut() {
-        copies.sort_unstable();
+    if adopted {
+        state.normalize_order();
     }
     Ok(LoadedRevisionState {
         state,
         adopted,
         row_ids,
     })
+}
+
+/// One decoded `SemanticRevisionRow` node.
+pub(super) struct StoredRow {
+    pub(super) id: NodeId,
+    key: String,
+    pub(super) value: RevisionRow,
+}
+
+/// `None` for a node that is no revision row.
+pub(super) fn stored_row(node: &grafeo::store::Node) -> Result<Option<StoredRow>> {
+    if !node.has_label(ROW_LABEL) {
+        return Ok(None);
+    }
+    let key = string_property(node, ROW_KEY)
+        .ok_or_else(|| DbError::invalid_value(node.id.to_string(), "a revision row key"))?;
+    let value = decode_revision_payload(node.id, node.get_property(ROW_PAYLOAD).cloned())?;
+    Ok(Some(StoredRow {
+        id: node.id,
+        key,
+        value,
+    }))
+}
+
+/// Builds the state from its rows, in any order.
+pub(super) struct RevisionAssembly {
+    state: SemanticRevisionState,
+    row_ids: BTreeMap<String, Vec<NodeId>>,
+    memberships: BTreeMap<String, Vec<RevisionMember>>,
+    loaded_records: BTreeMap<SemanticRecordRef, SemanticStoredRevision>,
+}
+
+impl RevisionAssembly {
+    pub(super) fn new(
+        root: &str,
+        commit_version: i64,
+        loaded_records: BTreeMap<SemanticRecordRef, SemanticStoredRevision>,
+    ) -> Self {
+        Self {
+            state: SemanticRevisionState {
+                project_root: root.into(),
+                commit_version,
+                ..Default::default()
+            },
+            row_ids: BTreeMap::new(),
+            memberships: BTreeMap::new(),
+            loaded_records,
+        }
+    }
+
+    pub(super) fn add(&mut self, graph: &IndexedGraph, row: StoredRow) -> Result<()> {
+        if let Some(copies) = self.row_ids.get_mut(&row.key) {
+            copies.push(row.id);
+            return validate_membership_row_copies(
+                graph,
+                &self.state.project_root,
+                &row.key,
+                copies,
+            );
+        }
+        self.row_ids.insert(row.key, vec![row.id]);
+        append_row(
+            graph,
+            &mut self.state,
+            &mut self.memberships,
+            row.value,
+            &mut self.loaded_records,
+        )
+    }
+
+    pub(super) fn finish(mut self) -> Result<LoadedRevisionState> {
+        hydrate_memberships(&mut self.state, self.memberships)?;
+        self.state.normalize_order();
+        for copies in self.row_ids.values_mut() {
+            copies.sort_unstable();
+        }
+        Ok(LoadedRevisionState {
+            state: self.state,
+            adopted: false,
+            row_ids: self.row_ids,
+        })
+    }
 }
 
 fn append_row(
@@ -779,12 +866,8 @@ pub(super) fn revision_row_nodes(
     kind: &str,
     identity: &str,
 ) -> Result<Vec<NodeId>> {
-    let key = serde_json::to_string(&(root, kind, identity))?;
     let mut rows = Vec::new();
-    for id in graph
-        .find_nodes_by_property(ROW_KEY, &Value::from(key))
-        .db()?
-    {
+    for id in revision_row_key_nodes(graph, root, kind, identity)? {
         if graph
             .get_node(id)
             .db()?
@@ -794,6 +877,19 @@ pub(super) fn revision_row_nodes(
         }
     }
     Ok(rows)
+}
+
+/// Nodes with this row key, without the check that they are revision rows.
+pub(super) fn revision_row_key_nodes(
+    graph: &IndexedGraph,
+    root: &str,
+    kind: &str,
+    identity: &str,
+) -> Result<Vec<NodeId>> {
+    let key = serde_json::to_string(&(root, kind, identity))?;
+    graph
+        .find_nodes_by_property(ROW_KEY, &Value::from(key))
+        .db()
 }
 
 pub(super) fn revision_row_from_node(graph: &IndexedGraph, id: NodeId) -> Result<RevisionRow> {
@@ -808,12 +904,12 @@ pub(super) fn revision_row_from_node(graph: &IndexedGraph, id: NodeId) -> Result
 pub(super) fn revision_rows_from_nodes(
     graph: &IndexedGraph,
     ids: &[NodeId],
+    check: ActiveCheck<'_>,
 ) -> Result<Vec<RevisionRow>> {
     let snapshot = graph.committed_snapshot()?;
-    let payloads = read_in_chunks(ids, |chunk| {
+    let payloads = read_in_active_chunks(ids, check, |chunk| {
         snapshot.node_property_batch(chunk, &ROW_PAYLOAD.into(), snapshot.view())
-    })
-    .db()?
+    })?
     .committed_nodes(&snapshot, ids)?;
     ids.iter()
         .zip(payloads)
@@ -875,6 +971,7 @@ pub(super) fn selected_project_snapshot(
     root: &str,
     commit_version: i64,
     published_at: &str,
+    check: ActiveCheck<'_>,
 ) -> Result<Option<SemanticProjectSnapshot>> {
     if !revision_project_managed(graph, root)? {
         return Ok(None);
@@ -884,6 +981,7 @@ pub(super) fn selected_project_snapshot(
         root,
         DEFAULT_SELECTION,
         commit_version,
+        check,
     )?;
     let snapshot = state.snapshot(DEFAULT_SELECTION, published_at)?;
     let (elements, artifacts, relationships) = snapshot.map_or_else(Default::default, |snapshot| {

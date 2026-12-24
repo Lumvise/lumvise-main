@@ -90,10 +90,7 @@ fn reconcile(
         if let KnowledgeWriteRecord::Accepted { citations, .. } = &mut released {
             citations[index].released = Some(receipt);
         }
-        saved = match journal.replace(context, Some(&saved), &released) {
-            Ok(()) => released,
-            Err(error) => journal.read(context)?.ok_or(error)?,
-        };
+        saved = journal.advance(context, &saved, released)?;
     }
 }
 

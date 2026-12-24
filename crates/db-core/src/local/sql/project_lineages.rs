@@ -86,7 +86,7 @@ fn validated_project_identity(project_id: String) -> Result<ProjectIdentity> {
     Ok(ProjectIdentity { project_id })
 }
 
-pub(crate) fn restore_project_identity(
+pub(crate) fn validate_project_identity_restore(
     conn: &rusqlite::Connection,
     root: &str,
     project_id: &str,
@@ -108,6 +108,16 @@ pub(crate) fn restore_project_identity(
             ),
         ));
     }
+    Ok(())
+}
+
+pub(crate) fn restore_project_identity(
+    conn: &rusqlite::Connection,
+    root: &str,
+    project_id: &str,
+    empty_project: bool,
+) -> Result<()> {
+    validate_project_identity_restore(conn, root, project_id, empty_project)?;
     let now = Utc::now().to_rfc3339();
     conn.execute("INSERT INTO semantic_project_lineages(project_root, project_id, created_at, updated_at) VALUES (?1, ?2, ?3, ?3) ON CONFLICT(project_root) DO UPDATE SET project_id = excluded.project_id, updated_at = excluded.updated_at", params![root, project_id, now])?;
     Ok(())

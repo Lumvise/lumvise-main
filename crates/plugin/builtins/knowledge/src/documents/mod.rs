@@ -176,16 +176,18 @@ fn create(input: Value, context: &mut PluginContext<'_>) -> Result<Value, Plugin
     let request: CreateKnowledgeDocumentRequest = crate::parse(input, "independent document")?;
     records::validate_create(&request)?;
     spaces::require_root(context, &request.project_root)?;
+    let identity = KnowledgeDocumentIdentity {
+        project_root: request.project_root.clone(),
+        document_id: request.document_id.clone(),
+    };
+    let mut replayed = true;
     let receipt = crate::publication_journal::execute(
         context,
         "document.create",
         &request,
         request.operation_id.as_deref(),
         |context, operation_id| {
-            let identity = KnowledgeDocumentIdentity {
-                project_root: request.project_root.clone(),
-                document_id: request.document_id.clone(),
-            };
+            replayed = false;
             let deleted = match records::scoped_state(context, &identity)? {
                 records::DocumentState::Stored(_) => {
                     return Err(invalid(
@@ -228,6 +230,18 @@ fn create(input: Value, context: &mut PluginContext<'_>) -> Result<Value, Plugin
             .map(Some)
         },
     )?;
+    if replayed
+        && request.operation_id.is_none()
+        && !matches!(
+            records::scoped_state(context, &identity)?,
+            records::DocumentState::Stored(_)
+        )
+    {
+        return Err(crate::publication_journal::deleted_since(
+            &request.document_id,
+            "a new operation_id",
+        ));
+    }
     let document = publication::accepted(
         context,
         &request.project_root,

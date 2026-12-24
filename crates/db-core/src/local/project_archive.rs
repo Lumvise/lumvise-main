@@ -12,7 +12,10 @@ pub(super) fn capture(
     super::persistence::verify_control(control)?;
     let project_root = crate::archive::normalized_project_root(project_root)?;
     let project_id = storage.project_identity(&project_root)?.project_id;
-    let contents = storage.semantic_storage().pz_snapshot_data(&project_root)?;
+    let contents = storage
+        .semantic_storage()
+        .with_control(control.clone())
+        .pz_snapshot_data(&project_root)?;
     super::persistence::verify_control(control)?;
     Ok(SemanticArchive {
         display_name: None,

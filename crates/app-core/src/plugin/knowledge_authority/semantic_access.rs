@@ -245,6 +245,7 @@ impl KnowledgeSemanticAccess<'_> {
             } => self.authorize_snapshot(selected, scope),
             SelectiveSubgraph { project_root, .. }
             | SearchProjectStructure { project_root }
+            | ProjectStructureRevision { project_root }
             | ProjectElementCounts { project_root }
             | ProjectArchive { project_root }
             | RevisionHistory { project_root }
@@ -437,7 +438,7 @@ impl KnowledgeSemanticAccess<'_> {
         else {
             return Err(denied("project roots"));
         };
-        let mut elements = Vec::new();
+        let mut found = Vec::new();
         for root in roots
             .iter()
             .filter(|root| !is_memory_root(root) && self.root_allowed(root, scope, false))
@@ -451,9 +452,14 @@ impl KnowledgeSemanticAccess<'_> {
                 },
                 self.control,
             )?;
-            if let SemanticResult::Elements(found) = result {
-                elements.extend(found);
+            if let SemanticResult::Elements(matches) = result {
+                found.push(matches.into_iter());
             }
+        }
+        // Best matches of every project first: one large project must not fill the whole limit.
+        let mut elements = Vec::new();
+        while elements.len() < limit && found.iter().any(|matches| matches.len() > 0) {
+            elements.extend(found.iter_mut().filter_map(Iterator::next));
         }
         elements.truncate(limit);
         Ok(SemanticResult::Elements(elements))

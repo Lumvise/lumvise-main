@@ -14,7 +14,9 @@ use serde_json::{Value, json};
 use super::{record_format as format, records};
 use crate::{
     artifact::SearchRequest,
-    search::{EMBED_BATCH_SIZE, KnowledgeSearchVectors, MIN_SEARCH_RELEVANCE_SCORE},
+    search::{
+        EMBED_BATCH_SIZE, KnowledgeSearchVectors, MIN_SEARCH_RELEVANCE_SCORE, QueryEmbedding,
+    },
 };
 
 const DOCUMENT_SEARCH_RESULTS: usize = 10;
@@ -70,7 +72,7 @@ impl DocumentText {
 struct Query<'a> {
     /// Trimmed and lowercased.
     text: String,
-    embedding: Option<&'a [f32]>,
+    embedding: Option<&'a QueryEmbedding>,
     project_root: Option<&'a str>,
     kind: Option<KnowledgeDocumentKind>,
     include_inactive: bool,
@@ -147,7 +149,7 @@ pub(super) fn search(
     let embedding = crate::search::query_embedding(&text, context);
     let query = Query {
         text: text.trim().to_lowercase(),
-        embedding: embedding.as_ref().map(|query| query.vector.as_slice()),
+        embedding: embedding.as_ref(),
         project_root: request.project_root.as_deref(),
         kind: request.document_kind,
         include_inactive: request.include_inactive,
@@ -171,7 +173,7 @@ pub(super) fn search(
 /// Example: `search_knowledge` passes its one query embedding and merges by score.
 pub(crate) fn append_search_hits(
     request: &SearchRequest,
-    embedding: Option<&[f32]>,
+    embedding: Option<&QueryEmbedding>,
     context: &mut PluginContext<'_>,
     vectors: &KnowledgeSearchVectors,
     results: &mut Vec<Value>,
@@ -216,7 +218,7 @@ fn scan_documents(
 /// `None` when a vector batch could not be embedded.
 fn scan(
     query: &Query<'_>,
-    embedding: Option<&[f32]>,
+    embedding: Option<&QueryEmbedding>,
     context: &mut PluginContext<'_>,
     vectors: &KnowledgeSearchVectors,
 ) -> Result<Option<Scan>, PluginError> {

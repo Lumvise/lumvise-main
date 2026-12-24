@@ -1,4 +1,3 @@
-use crate::local::grafeo::change_hooks::DirtyElement;
 use crate::local::grafeo::graph_rows::ChangeCollector;
 use crate::local::grafeo::graph_store::{
     ConditionalGraphWrite, GraphPostCommit, GraphTransaction, VersionedGraphPlan,
@@ -11,7 +10,9 @@ use crate::local::sql::commits::{
 };
 use crate::{DbError, Result};
 use rusqlite::{Connection, Transaction};
-use std::cell::{Cell, RefCell};
+use std::cell::Cell;
+#[cfg(test)]
+use std::cell::RefCell;
 use std::sync::atomic::Ordering;
 
 #[cfg(test)]
@@ -33,29 +34,43 @@ fn graph_publication_sql_commits() -> usize {
     GRAPH_PUBLICATION_SQL_COMMITS.with(Cell::get)
 }
 
-type PublishedGraphValue<R> = (R, i64, Vec<DirtyElement>);
+type PublishedGraphValue<R> = (R, i64, ChangeCollector);
 
-#[derive(Default)]
-struct SemanticSqlPublication<'sql> {
-    pending: RefCell<Option<(Transaction<'sql>, i64)>>,
+/// The SQL half of one publication; the caller holds the writer connection throughout.
+struct SemanticSqlPublication<'conn> {
+    connection: &'conn Connection,
     reserved: Cell<Option<i64>>,
+    /// Highest `artifact_blobs` row before this publication stored its own.
+    last_earlier_content: Cell<i64>,
 }
 
-impl<'sql> SemanticSqlPublication<'sql> {
+impl<'conn> SemanticSqlPublication<'conn> {
+    fn new(connection: &'conn Connection) -> Self {
+        Self {
+            connection,
+            reserved: Cell::new(None),
+            last_earlier_content: Cell::new(0),
+        }
+    }
+
+    /// Commits the pending version with everything the graph change will refer to. A crash after
+    /// this leaves either an unused version or a complete publication, and startup can tell which.
     fn begin<P>(
         &self,
-        connection: &'sql mut Connection,
         plan: &P,
         reserve: impl FnOnce(&Connection, &P) -> Result<i64>,
         stage: impl FnOnce(&Transaction<'_>, &P) -> Result<()>,
     ) -> Result<i64> {
-        // This autocommit fence must survive a crash before graph/SQL publication finishes.
-        let commit_version = reserve(connection, plan)?;
+        let transaction = self.connection.unchecked_transaction()?;
+        self.last_earlier_content.set(transaction.query_row(
+            "SELECT COALESCE(MAX(rowid), 0) FROM artifact_blobs",
+            [],
+            |row| row.get(0),
+        )?);
+        let commit_version = reserve(&transaction, plan)?;
+        stage(&transaction, plan)?;
+        transaction.commit()?;
         self.reserved.set(Some(commit_version));
-        let transaction = connection.transaction()?;
-        let staged = stage(&transaction, plan);
-        self.pending.replace(Some((transaction, commit_version)));
-        staged?;
         Ok(commit_version)
     }
 
@@ -64,31 +79,42 @@ impl<'sql> SemanticSqlPublication<'sql> {
         value: &R,
         sql_finish: impl FnOnce(&Transaction<'_>, &R) -> Result<()>,
     ) -> Result<(i64, String)> {
-        let (transaction, commit_version) = self
-            .pending
-            .borrow_mut()
-            .take()
-            .expect("publication transaction remains open until Grafeo commits");
+        let commit_version = self
+            .reserved
+            .get()
+            .expect("a publication reserves its version before Grafeo commits");
+        let transaction = self.connection.unchecked_transaction()?;
         sql_finish(&transaction, value)?;
         publish_graph_commit_sql(transaction, commit_version)
     }
 
-    fn complete<R>(self, outcome: Result<R>) -> Result<R> {
-        let Err(error) = outcome else {
-            return outcome;
+    /// Records an unknown graph outcome for the next start.
+    fn fail(&self, error: &DbError) {
+        let Some(commit_version) = self.reserved.get() else {
+            return;
         };
-        if let Some((transaction, commit_version)) = self.pending.into_inner() {
-            fail_semantic_commit(&transaction, commit_version, &error.to_string())?;
-            transaction.commit()?;
+        // The version stays pending when this fails, which the next start settles just the same.
+        if let Err(record) =
+            fail_semantic_commit(self.connection, commit_version, &error.to_string())
+        {
+            tracing::error!(target: "db-core::semantic", event = "publication_failure_not_recorded",
+                commit_version, %error, %record);
         }
-        Err(error)
     }
 
-    fn rollback(self) -> Result<Option<i64>> {
-        if let Some((transaction, _)) = self.pending.into_inner() {
-            transaction.rollback()?;
-        }
-        Ok(self.reserved.get())
+    /// Withdraws this publication after a verified graph rollback.
+    fn withdraw(&self) -> Result<()> {
+        let Some(commit_version) = self.reserved.get() else {
+            return Ok(());
+        };
+        let transaction = self.connection.unchecked_transaction()?;
+        transaction.execute(
+            "DELETE FROM artifact_blobs WHERE rowid > ?1",
+            [self.last_earlier_content.get()],
+        )?;
+        resolve_rolled_back_commit(&transaction, commit_version)?;
+        transaction.commit()?;
+        Ok(())
     }
 }
 
@@ -181,7 +207,7 @@ impl<'db> SemanticStorage<'db> {
         ))
     }
 
-    fn commit_prepared_graph_attempt<P, R>(
+    pub(super) fn commit_prepared_graph_attempt<P, R>(
         &self,
         plan: VersionedGraphPlan<P>,
         reserve: &impl Fn(&Connection, &P) -> Result<i64>,
@@ -191,14 +217,13 @@ impl<'db> SemanticStorage<'db> {
     ) -> Result<ConditionalGraphWrite<GraphPostCommit<PublishedGraphValue<R>>>> {
         let (revision, plan) = plan.into_parts();
         self.graph.publish_exclusively(|lease| {
-            let mut conn = self.conn.write_conn();
-            let publication = SemanticSqlPublication::default();
+            let conn = self.conn.write_conn();
+            let publication = SemanticSqlPublication::new(&conn);
             let outcome = lease.commit(
                 Some(revision),
                 |graph| {
                     self.apply_prepared_publication(
                         graph,
-                        &mut conn,
                         &publication,
                         plan,
                         reserve,
@@ -209,62 +234,60 @@ impl<'db> SemanticStorage<'db> {
                 |value| {
                     let (version, published_at) = publication.finish(&value.0, sql_finish)?;
                     self.graph.remember_published_commit(version, published_at);
+                    // Still inside the lease: change hooks must see versions in commit order.
+                    self.change_buffer
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner())
+                        .publish_commit(version, &value.2);
                     Ok(value)
                 },
-                |(_, _, dirty_elements)| dirty_elements.len(),
+                |(_, _, collector)| collector.dirty_elements().len(),
             );
-            if matches!(
-                &outcome,
-                Ok(ConditionalGraphWrite::Applied(GraphPostCommit::RolledBack(
-                    _
-                )))
-            ) {
-                // Only a verified graph rollback lets us abort SQL without a recovery marker.
-                if let Some(version) = publication.rollback()? {
-                    resolve_rolled_back_commit(&conn, version)?;
+            match &outcome {
+                Ok(ConditionalGraphWrite::Applied(GraphPostCommit::RolledBack(_))) => {
+                    publication.withdraw()?;
                 }
-                return outcome;
+                Ok(ConditionalGraphWrite::Applied(GraphPostCommit::Failed(error))) | Err(error) => {
+                    publication.fail(error);
+                }
+                Ok(_) => {}
             }
-            publication.complete(outcome)
+            outcome
         })
     }
 
-    fn apply_prepared_publication<'sql, P, R>(
+    fn apply_prepared_publication<P, R>(
         &self,
         graph: &GraphTransaction<'_>,
-        connection: &'sql mut Connection,
-        publication: &SemanticSqlPublication<'sql>,
+        publication: &SemanticSqlPublication<'_>,
         plan: P,
         reserve: &impl Fn(&Connection, &P) -> Result<i64>,
         stage: &impl Fn(&Transaction<'_>, &P) -> Result<()>,
         apply: &impl Fn(&GraphTransaction<'_>, i64, &mut ChangeCollector, P) -> Result<R>,
     ) -> Result<PublishedGraphValue<R>> {
         self.check_active()?;
-        let commit_version = publication.begin(connection, &plan, reserve, stage)?;
+        let commit_version = publication.begin(&plan, reserve, stage)?;
         let mut collector = ChangeCollector::new(commit_version);
         let value = apply(graph, commit_version, &mut collector, plan)?;
+        graph.mark_publication(commit_version)?;
         self.check_active()?;
-        Ok((value, commit_version, collector.into_parts()))
+        Ok((value, commit_version, collector))
     }
 
-    fn complete_graph_publication<R>(
+    pub(super) fn complete_graph_publication<R>(
         &self,
         publication: GraphPostCommit<PublishedGraphValue<R>>,
     ) -> Result<R> {
         match publication {
-            GraphPostCommit::Completed((value, commit_version, dirty_elements)) => {
-                self.notify_graph_commit(commit_version, dirty_elements);
+            GraphPostCommit::Completed((value, _, _)) => {
+                self.notify_graph_commit();
                 Ok(value)
             }
             GraphPostCommit::RolledBack(error) | GraphPostCommit::Failed(error) => Err(error),
         }
     }
 
-    fn notify_graph_commit(&self, commit_version: i64, dirty_elements: Vec<DirtyElement>) {
-        self.change_buffer
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .publish(commit_version, dirty_elements);
+    fn notify_graph_commit(&self) {
         self.storage_change_generation
             .fetch_add(1, Ordering::Release);
         let generation = self.storage_change_generation.load(Ordering::Acquire);

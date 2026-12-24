@@ -355,3 +355,59 @@ fn inbox_mcp_access_stays_with_its_original_project_scope() {
             .is_err()
     );
 }
+
+#[test]
+fn a_search_over_every_project_keeps_the_best_match_of_each() {
+    let fixture = AuthorityFixture::new();
+    let control = InvocationControl::sixty_seconds();
+    for (root, names) in [
+        (
+            "/a-large",
+            &["ledger one", "ledger two", "ledger three"][..],
+        ),
+        ("/b-small", &["ledger"]),
+    ] {
+        let elements = names
+            .iter()
+            .map(|name| {
+                serde_json::from_value(json!({"project_root":root,
+                    "semantic_element_id":format!("{root}/{name}"),"semantic_source_id":"fixture",
+                    "path":name,"element_kind":"document","name":name,"lifecycle":"active",
+                    "metadata":{}}))
+                .unwrap()
+            })
+            .collect();
+        SemanticPersistence::execute(
+            fixture.persistence.as_ref(),
+            SemanticOperation::SyncStructure {
+                project_root: root.into(),
+                elements,
+                relationships: vec![],
+            },
+            &control,
+        )
+        .unwrap();
+    }
+    let access = semantic_access::KnowledgeSemanticAccess {
+        semantic: fixture.persistence.as_ref(),
+        authority: &fixture.authority,
+        context: &inbox_context(true),
+        control: &control,
+    };
+    let found = access
+        .execute(SemanticOperation::SearchElementCandidates {
+            project_root: None,
+            query: "ledger".into(),
+            limit: 2,
+        })
+        .unwrap();
+    let SemanticResult::Elements(found) = found else {
+        panic!("elements")
+    };
+    let mut roots = found
+        .iter()
+        .map(|element| element.project_root.as_str())
+        .collect::<Vec<_>>();
+    roots.sort_unstable();
+    assert_eq!(roots, ["/a-large", "/b-small"]);
+}

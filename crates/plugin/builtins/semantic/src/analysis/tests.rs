@@ -11,6 +11,7 @@ struct FakeCodeHost {
     rows: BTreeMap<String, Value>,
     calls: Vec<(String, Value)>,
     scoped_snapshots: VecDeque<Value>,
+    structure_revision: i64,
 }
 
 impl FakeCodeHost {
@@ -33,6 +34,7 @@ impl FakeCodeHost {
             rows: BTreeMap::new(),
             calls: Vec::new(),
             scoped_snapshots: VecDeque::new(),
+            structure_revision: 7,
         }
     }
     fn invoke(&mut self, id: &str, mut input: Value) -> Result<Value, PluginError> {
@@ -57,8 +59,8 @@ impl HostCallTransport for FakeCodeHost {
             ));
         }
         match (capability, input["operation"].as_str().unwrap()) {
-            ("storage.semantic", "semantic_revision") => {
-                Ok(json!({"commit_version": self.snapshot["commit_version"]}))
+            ("storage.semantic", "project_structure_revision") => {
+                Ok(json!({"commit_version": self.structure_revision}))
             }
             ("storage.semantic", "project_snapshot") => Ok(self.snapshot.clone()),
             ("storage.semantic", "search_project_structure") => Ok(self.snapshot.clone()),
@@ -484,6 +486,21 @@ fn code_snippet_rejects_stale_and_between_read_revisions() {
             .any(|(capability, input)| capability == "project.source"
                 && input["operation"] == "read")
     );
+}
+
+#[test]
+fn code_snippet_accepts_an_older_search_result_while_the_project_is_unchanged() {
+    let mut host = FakeCodeHost::new();
+    host.structure_revision = 6;
+    queue_snippet_graphs(&mut host, "a", 9, 9);
+    let snippet = host
+        .invoke(
+            "get_code_snippet",
+            json!({"semantic_element_id":"a","expected_commit_version":6}),
+        )
+        .unwrap();
+    assert_eq!(snippet["text"], "fn alpha() {}");
+    assert_eq!(snippet["commit_version"], 9);
 }
 
 #[test]

@@ -209,6 +209,9 @@ pub(super) enum SemanticStorageRequest {
     SearchProjectStructure {
         project_root: String,
     },
+    ProjectStructureRevision {
+        project_root: String,
+    },
     SelectiveSubgraph {
         project_root: String,
         root_element_id: String,

@@ -516,6 +516,17 @@ fn dispatch(
                 result => unexpected_result("SemanticRevision", result),
             }
         }
+        SemanticStorageRequest::ProjectStructureRevision { project_root } => {
+            match execute(
+                semantic,
+                SemanticOperation::ProjectStructureRevision { project_root },
+            )? {
+                SemanticResult::SemanticRevision { commit_version } => {
+                    Ok(json!({"commit_version": commit_version}))
+                }
+                result => unexpected_result("SemanticRevision", result),
+            }
+        }
         SemanticStorageRequest::ProjectArtifacts {
             project_root,
             artifact_namespace,
@@ -763,6 +774,7 @@ fn authorize(plugin_id: &str, request: &SemanticStorageRequest) -> Result<(), Ho
         }
         SemanticStorageRequest::SyncStructure { .. }
         | SemanticStorageRequest::SearchProjectStructure { .. }
+        | SemanticStorageRequest::ProjectStructureRevision { .. }
         | SemanticStorageRequest::SyncPartition { .. }
         | SemanticStorageRequest::BeginProjectSnapshot { .. }
         | SemanticStorageRequest::StageProjectSnapshot { .. }

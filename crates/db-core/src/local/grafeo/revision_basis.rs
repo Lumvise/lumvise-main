@@ -1,15 +1,19 @@
 //! Indexed fact loading for small publications; the shared Rust policy owns every revision decision.
 use super::revision_rows::{self, LoadedRevisionState, RevisionRow};
-use crate::local::grafeo::graph_reads::GrafeoResult;
+use crate::local::grafeo::graph_reads::{ActiveCheck, GrafeoResult, UNCHECKED};
 use crate::local::grafeo::indexed_graph::IndexedGraph;
 use crate::*;
 use grafeo::{NodeId, Value};
 use std::collections::{BTreeMap, BTreeSet};
 
+mod selected_state;
+pub(super) use selected_state::load_selected_revision_state;
+
 struct RevisionBasisRows<'a> {
     graph: &'a IndexedGraph,
     root: &'a str,
     context: &'a str,
+    check: ActiveCheck<'a>,
     nodes: BTreeSet<NodeId>,
     records: BTreeMap<SemanticRecordRef, SemanticStoredRevision>,
     families: BTreeSet<SemanticRecordRef>,
@@ -56,7 +60,12 @@ pub(super) fn load_publication_basis(
     {
         return Ok(None);
     }
-    let mut rows = RevisionBasisRows::new(graph, &request.project_root, &request.source_context);
+    let mut rows = RevisionBasisRows::new(
+        graph,
+        &request.project_root,
+        &request.source_context,
+        UNCHECKED,
+    );
     rows.row("project", "")?;
     rows.row("selection", &request.selection_id)?;
     if let Some(base) = &request.producer_base {
@@ -110,44 +119,103 @@ pub(super) fn load_publication_basis(
     )?))
 }
 
-pub(super) fn load_selected_revision_state(
+/// The identities a selection change names; together with the current members of its selection
+/// they determine every row its plan reads.
+pub(super) struct SelectionChange<'a> {
+    pub(super) project_root: &'a str,
+    pub(super) selection_id: &'a str,
+    pub(super) source_context: &'a str,
+    pub(super) operation_ids: Vec<&'a str>,
+    pub(super) records: &'a [SemanticRecordRef],
+    pub(super) connection_ids: &'a [String],
+}
+
+/// Loads the rows one selection change plans with, or `None` for a project without revision rows.
+///
+/// A selection change never edits a body. Besides its own members it can only retire records it
+/// removes, and freeze artifacts attached to an element it retires. An artifact that anything
+/// else requires is already frozen, because the publication of that other record froze it.
+pub(super) fn load_selection_basis(
     graph: &IndexedGraph,
-    root: &str,
-    selection_id: &str,
+    change: &SelectionChange<'_>,
     commit_version: i64,
-) -> Result<SemanticRevisionState> {
+    adoption: (&str, i64),
+    check: ActiveCheck<'_>,
+) -> Result<Option<LoadedRevisionState>> {
+    let root = change.project_root;
     if !revision_rows::revision_project_managed(graph, root)? {
-        return Err(DbError::invalid_value(
-            root,
-            "a managed revision project for indexed selection reads",
-        ));
+        return Ok(None);
     }
-    let mut rows = RevisionBasisRows::new(graph, root, "");
+    let mut rows = RevisionBasisRows::new(graph, root, change.source_context, check);
     rows.row("project", "")?;
-    let key = serde_json::to_string(&(root, selection_id))?;
-    let selected = rows.indexed("revision_selection_key", &key)?;
-    for row in revision_rows::revision_rows_from_nodes(graph, &selected)? {
+    for id in &change.operation_ids {
+        for kind in ["operation", "retention", "recovery"] {
+            rows.row(kind, id)?;
+        }
+    }
+    let context_key = serde_json::to_string(&(root, change.source_context))?;
+    rows.indexed("revision_follow_context", &context_key)?;
+    let selection_key = serde_json::to_string(&(root, change.selection_id))?;
+    let head = rows.indexed("revision_selection_key", &selection_key)?;
+    let requested = change.records.iter().cloned().collect::<BTreeSet<_>>();
+    let mut previous = BTreeSet::new();
+    let mut connections = change
+        .connection_ids
+        .iter()
+        .cloned()
+        .collect::<BTreeSet<_>>();
+    for row in revision_rows::revision_rows_from_nodes(graph, &head, check)? {
         match row {
-            RevisionRow::Membership(member) => rows.member(&member)?,
+            RevisionRow::Membership(row) => match row.member {
+                SemanticRevisionMember::Record(record) => {
+                    previous.insert(record);
+                }
+                SemanticRevisionMember::Connection(id) => {
+                    connections.insert(id);
+                }
+            },
             RevisionRow::Selection(_) => {}
             _ => {
                 return Err(DbError::invalid_value(
-                    &key,
+                    &selection_key,
                     "current selection metadata or membership",
                 ));
             }
         }
     }
-    Ok(revision_rows::load_revision_nodes(
+    for record in requested.union(&previous) {
+        rows.record_row(record)?;
+    }
+    for id in &connections {
+        rows.connection_rows(id)?;
+    }
+    for changed in requested.symmetric_difference(&previous) {
+        // Another selection that still holds the record keeps it from being retired.
+        rows.record_memberships(changed)?;
+        // Only the default selection is projected, which notifies the owners of changed artifacts.
+        if change.selection_id == revision_rows::DEFAULT_SELECTION
+            && changed.kind == SemanticRecordKind::Artifact
+        {
+            let key = serde_json::to_string(&(root, &changed.record_id))?;
+            rows.indexed("revision_association_artifact", &key)?;
+        }
+    }
+    for removed in previous.difference(&requested) {
+        if removed.kind == SemanticRecordKind::Element {
+            for artifact in rows.attached_artifacts(&removed.record_id)? {
+                rows.record_row(&artifact)?;
+            }
+        }
+    }
+    Ok(Some(revision_rows::load_checked_revision_nodes(
         graph,
         root,
         commit_version,
-        0,
         rows.nodes.into_iter().collect(),
-        None,
-        rows.records,
-    )?
-    .state)
+        Some(adoption),
+        BTreeMap::new(),
+        check,
+    )?))
 }
 
 pub(super) fn load_revision_membership_state(
@@ -155,6 +223,7 @@ pub(super) fn load_revision_membership_state(
     store: &super::graph_store::GraphStore,
     query: &SemanticRevisionSelectionQuery,
     commit_version: i64,
+    check: ActiveCheck<'_>,
 ) -> Result<SemanticRevisionState> {
     if query.structure_coverage == SemanticRevisionStructureCoverage::Project
         || !revision_rows::revision_project_managed(graph, &query.project_root)?
@@ -164,6 +233,7 @@ pub(super) fn load_revision_membership_state(
             &query.project_root,
             &query.selection_id,
             commit_version,
+            check,
         );
     }
     let metadata = revision_rows::revision_row_nodes(
@@ -186,7 +256,8 @@ pub(super) fn load_revision_membership_state(
             "stored selection metadata",
         ));
     };
-    let mut rows = RevisionBasisRows::new(graph, &query.project_root, &selection.source_context);
+    let mut rows =
+        RevisionBasisRows::new(graph, &query.project_root, &selection.source_context, check);
     rows.nodes.extend(metadata);
     rows.row("project", "")?;
     if let SemanticRevisionStructureCoverage::Partition(partition) = &query.structure_coverage {
@@ -234,11 +305,17 @@ pub(super) fn load_selection_history_state(
 }
 
 impl<'a> RevisionBasisRows<'a> {
-    fn new(graph: &'a IndexedGraph, root: &'a str, context: &'a str) -> Self {
+    fn new(
+        graph: &'a IndexedGraph,
+        root: &'a str,
+        context: &'a str,
+        check: ActiveCheck<'a>,
+    ) -> Self {
         Self {
             graph,
             root,
             context,
+            check,
             nodes: BTreeSet::new(),
             records: BTreeMap::new(),
             families: BTreeSet::new(),
@@ -250,6 +327,24 @@ impl<'a> RevisionBasisRows<'a> {
         self.nodes.extend(revision_rows::revision_row_nodes(
             self.graph, self.root, kind, identity,
         )?);
+        Ok(())
+    }
+
+    /// The header and body of one record, without the records it depends on.
+    fn record_row(&mut self, reference: &SemanticRecordRef) -> Result<()> {
+        (self.check)()?;
+        self.row("record", &serde_json::to_string(reference)?)
+    }
+
+    /// One connection definition with both endpoints.
+    fn connection_rows(&mut self, id: &str) -> Result<()> {
+        for node in revision_rows::revision_row_nodes(self.graph, self.root, "connection", id)? {
+            self.nodes.insert(node);
+            let edge = self.connection_row(node)?.relationship;
+            for endpoint in [&edge.source_element_id, &edge.target_element_id] {
+                self.record_row(&SemanticRecordRef::element(endpoint))?;
+            }
+        }
         Ok(())
     }
 
@@ -266,6 +361,7 @@ impl<'a> RevisionBasisRows<'a> {
             .find_nodes_by_property(property, &Value::from(identity))
             .db()?
         {
+            (self.check)()?;
             if self.graph.get_node(id).db()?.is_some_and(|node| {
                 node.has_label("SemanticRevisionRow")
                     && node
@@ -283,6 +379,7 @@ impl<'a> RevisionBasisRows<'a> {
         if self.records.contains_key(reference) {
             return Ok(());
         }
+        (self.check)()?;
         let Some((root, record)) = revision_rows::stored_revision_by_id(self.graph, reference)?
         else {
             return Ok(());
@@ -337,14 +434,7 @@ impl<'a> RevisionBasisRows<'a> {
 
     fn memberships(&mut self) -> Result<()> {
         for reference in self.records.keys().cloned().collect::<Vec<_>>() {
-            let identity = serde_json::to_string(&reference)?;
-            for node in self.indexed("revision_membership_identity", &identity)? {
-                let row = revision_rows::revision_row_from_node(self.graph, node)?;
-                let selection = row
-                    .membership_selection_id()
-                    .ok_or_else(|| DbError::invalid_value(&identity, "a current membership row"))?;
-                self.row("selection", selection)?;
-            }
+            self.record_memberships(&reference)?;
         }
         for id in self.connections.iter().cloned().collect::<Vec<_>>() {
             for node in self.indexed("revision_membership_connection", &id)? {
@@ -354,6 +444,19 @@ impl<'a> RevisionBasisRows<'a> {
                 })?;
                 self.row("selection", selection)?;
             }
+        }
+        Ok(())
+    }
+
+    /// Every selection that holds `reference`, with only this member of it.
+    fn record_memberships(&mut self, reference: &SemanticRecordRef) -> Result<()> {
+        let identity = serde_json::to_string(reference)?;
+        for node in self.indexed("revision_membership_identity", &identity)? {
+            let row = revision_rows::revision_row_from_node(self.graph, node)?;
+            let selection = row
+                .membership_selection_id()
+                .ok_or_else(|| DbError::invalid_value(&identity, "a current membership row"))?;
+            self.row("selection", selection)?;
         }
         Ok(())
     }
@@ -528,7 +631,15 @@ impl<'a> RevisionBasisRows<'a> {
     }
 
     fn associations(&mut self, element: &str) -> Result<()> {
+        for artifact in self.attached_artifacts(element)? {
+            self.record(&artifact)?;
+        }
+        Ok(())
+    }
+
+    fn attached_artifacts(&mut self, element: &str) -> Result<Vec<SemanticRecordRef>> {
         let key = serde_json::to_string(&(self.root, element))?;
+        let mut artifacts = Vec::new();
         for node in self.indexed("revision_association_element", &key)? {
             let RevisionRow::Association(association) =
                 revision_rows::revision_row_from_node(self.graph, node)?
@@ -538,9 +649,9 @@ impl<'a> RevisionBasisRows<'a> {
                     "a contextual artifact association",
                 ));
             };
-            self.record(&SemanticRecordRef::artifact(&association.artifact_id))?;
+            artifacts.push(SemanticRecordRef::artifact(&association.artifact_id));
         }
-        Ok(())
+        Ok(artifacts)
     }
 
     fn artifact_associations(&mut self, artifact: &str) -> Result<()> {
@@ -559,24 +670,6 @@ impl<'a> RevisionBasisRows<'a> {
             ))?;
         }
         Ok(())
-    }
-
-    fn member(&mut self, member: &revision_rows::RevisionMembership) -> Result<()> {
-        match member.record() {
-            Some(record) => self.record(record),
-            None => {
-                let id = member.connection_id().ok_or_else(|| {
-                    DbError::invalid_value("membership", "an exact record or connection ID")
-                })?;
-                let nodes =
-                    revision_rows::revision_row_nodes(self.graph, self.root, "connection", id)?;
-                for node in nodes {
-                    let connection = self.connection_row(node)?;
-                    self.include_connection(node, connection)?;
-                }
-                Ok(())
-            }
-        }
     }
 }
 

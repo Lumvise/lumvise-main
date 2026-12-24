@@ -153,12 +153,13 @@ fn invoke_scoped_bound_tool(
     arguments: Value,
     context: Option<&ScopedMcpRouteContext>,
 ) -> std::result::Result<Value, String> {
+    let (plugin_id, export_id) = (route.plugin_id.clone(), route.tool_name.clone());
     let request = message_request(route, arguments, context).map_err(|error| error.message)?;
     let context = context.ok_or_else(|| "missing scoped MCP route context".to_string())?;
     let scope_id = request.scope_id.clone();
     let invocation = scoped_mcp_channel::plugin_invocation_from_message(request)
         .map_err(|error| error.to_string())?;
-    let response = plugins
+    let mut response = plugins
         .invoke_scoped_mcp_tool_controlled(
             &scope_id,
             invocation,
@@ -167,7 +168,10 @@ fn invoke_scoped_bound_tool(
         .map_err(|error| tool_error(error).message)?;
     match response.status {
         PluginInvocationStatus::Failed => Err(response.output.to_string()),
-        PluginInvocationStatus::Completed | PluginInvocationStatus::Accepted => Ok(response.output),
+        PluginInvocationStatus::Completed | PluginInvocationStatus::Accepted => {
+            super::agent_documents::shorten(&plugin_id, &export_id, &mut response.output);
+            Ok(response.output)
+        }
     }
 }
 

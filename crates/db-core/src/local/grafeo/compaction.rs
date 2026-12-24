@@ -11,6 +11,9 @@ mod block_copy;
 
 const STAGING_PREFIX: &str = ".lumvise-graph-compaction-";
 const ORIGINAL_BACKUP: &str = "original.grafeo";
+/// Present while a swap runs. A folder that keeps it was left by a killed start, not by a failed
+/// rollback, so its original is no longer needed once the live graph has opened.
+const SWAP_IN_PROGRESS: &str = "swap-in-progress";
 const GRAPH_FREE_PERCENT_THRESHOLD: u64 = 30;
 pub(in crate::local) const GRAPH_COPY_MARGIN_BYTES: u64 = 256 * 1024 * 1024;
 
@@ -154,7 +157,7 @@ fn remove_interrupted_copies(graph_path: &Path) -> Result<()> {
             continue;
         }
         let path = entry.path();
-        if path.join(ORIGINAL_BACKUP).try_exists()? {
+        if path.join(ORIGINAL_BACKUP).try_exists()? && !path.join(SWAP_IN_PROGRESS).try_exists()? {
             tracing::warn!(target: "db-core::startup", event = "graph_compaction_backup_kept", backup = %path.display());
             continue;
         }
@@ -300,6 +303,7 @@ fn replace_and_reopen(
             tracing::warn!(target: "db-core::startup", event = "graph_compaction_failed", %error, swapped);
             if let Err(error) = restore_original(&copy, swapped) {
                 tracing::error!(target: "db-core::startup", event = "graph_compaction_rollback_failed", %error, backup = %copy.directory.path().display());
+                let _ = fs::remove_file(copy.directory.path().join(SWAP_IN_PROGRESS));
                 let _ = copy.directory.keep();
             }
             GrafeoDB::with_config(config.clone()).map_err(graph_error)
@@ -320,6 +324,7 @@ fn swap_packed_copy(
             "WAL retired by Grafeo close before graph replacement",
         ));
     }
+    fs::write(copy.directory.path().join(SWAP_IN_PROGRESS), "")?;
     fs::hard_link(
         &copy.original_path,
         copy.directory.path().join(ORIGINAL_BACKUP),

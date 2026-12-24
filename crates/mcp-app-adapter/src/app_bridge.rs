@@ -835,7 +835,15 @@ fn context_key(context: &McpInvocationContext) -> (String, String) {
 
 fn coordinator_for(root: PathBuf) -> AppRuntimeCoordinator {
     let launch_root = root.clone();
+    let launched = Mutex::new(None::<std::process::Child>);
     AppRuntimeCoordinator::new(root, move |request: lumvise_app_core::ActivationRequest| {
+        let mut launched = launched.lock().unwrap_or_else(|error| error.into_inner());
+        // One process at a time; asking for its status also collects one that has ended.
+        if let Some(child) = launched.as_mut()
+            && child.try_wait()?.is_none()
+        {
+            return Ok(());
+        }
         let executable = std::env::current_exe().map_err(|error| {
             lumvise_app_core::RuntimeCoordinatorError::Control(error.to_string())
         })?;
@@ -856,10 +864,8 @@ fn coordinator_for(root: PathBuf) -> AppRuntimeCoordinator {
             // CREATE_NO_WINDOW: the relaunched app is a GUI process.
             command.creation_flags(0x0800_0000);
         }
-        command
-            .spawn()
-            .map(|_| ())
-            .map_err(lumvise_app_core::RuntimeCoordinatorError::from)
+        *launched = Some(command.spawn()?);
+        Ok(())
     })
 }
 

@@ -3,7 +3,11 @@ use super::graph_rows::{self, RevisionProjection, VectorReplacePlan};
 use super::revision_rows::{PreparedRevisionRows, require_no_history_deletion};
 use super::semantic_storage::SemanticStorage;
 use crate::local::grafeo::indexed_graph::IndexedGraph;
-use crate::local::sql::{artifact_blobs::put_archived_blob, commits::begin_semantic_commit_after};
+use crate::local::sql::{
+    artifact_blobs::put_archived_blob,
+    commits::{PendingProjectIdentityRestore, begin_semantic_commit_for_restore},
+    project_lineages::{restore_project_identity, validate_project_identity_restore},
+};
 use crate::*;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -37,12 +41,20 @@ impl SemanticStorage<'_> {
         let prepare =
             |graph: &IndexedGraph| self.prepare_archive_restore(graph, archive, incoming, now);
         let initial = self.graph.plan(&prepare)?;
+        let restore = PendingProjectIdentityRestore {
+            project_root: incoming.project_root.clone(),
+            project_id: archive.project_id.clone(),
+        };
         self.commit_prepared_graph_write_with_sql_start(
             initial,
             prepare,
-            |connection, _| begin_semantic_commit_after(connection, incoming.commit_version),
+            |connection, _| {
+                begin_semantic_commit_for_restore(connection, incoming.commit_version, &restore)
+            },
             |transaction, prepared| {
-                crate::local::sql::project_lineages::restore_project_identity(
+                // Validate before graph mutation; update `semantic_project_lineages` only after
+                // the graph commit is confirmed (in `sql_finish` or startup settlement).
+                validate_project_identity_restore(
                     transaction,
                     &incoming.project_root,
                     &archive.project_id,
@@ -62,10 +74,18 @@ impl SemanticStorage<'_> {
                 for vector in prepared.artifact_vectors {
                     graph_rows::apply_artifact_vector_replace(graph, vector)?;
                 }
-                Ok(prepared.result)
+                Ok((prepared.result, prepared.empty_project))
             },
-            |_, _| Ok(()),
+            |transaction, (_, empty_project)| {
+                restore_project_identity(
+                    transaction,
+                    &incoming.project_root,
+                    &archive.project_id,
+                    *empty_project,
+                )
+            },
         )
+        .map(|(result, _)| result)
     }
 
     fn prepare_archive_restore(

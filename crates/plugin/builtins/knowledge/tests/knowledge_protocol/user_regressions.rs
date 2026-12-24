@@ -9,7 +9,12 @@ struct KnowledgeRegressionBroker {
     fenced_commits: Mutex<Vec<i64>>,
     fail_embeddings: bool,
     fail_family_read: bool,
-    embedding_model: Option<&'static str>,
+    embedding_engine: Mutex<Option<&'static str>>,
+    embedding_model: Mutex<Option<&'static str>>,
+    /// A second vector space of the same size: scores within it match, scores across the two do not.
+    swap_embedding_axes: Mutex<bool>,
+    /// Switches to that other space, as model `switched`, after this many document embeddings.
+    document_embeddings_until_switch: Mutex<Option<usize>>,
 }
 
 impl HostCapabilityBroker for KnowledgeRegressionBroker {
@@ -18,8 +23,17 @@ impl HostCapabilityBroker for KnowledgeRegressionBroker {
             if self.fail_embeddings {
                 return Err(host_error("neural.embed", "host_capability_unavailable"));
             }
+            if request.input["task"] == "document" {
+                self.switch_model_when_due();
+            }
             let mut reply = regression_embeddings(&request.input);
-            reply["model"] = json!(self.embedding_model);
+            reply["engine_id"] = json!(*self.embedding_engine.lock().unwrap());
+            reply["model"] = json!(*self.embedding_model.lock().unwrap());
+            if *self.swap_embedding_axes.lock().unwrap() {
+                for vector in reply["vectors"].as_array_mut().unwrap() {
+                    vector.as_array_mut().unwrap().reverse();
+                }
+            }
             return Ok(reply);
         }
         if request.capability_id == "storage.semantic"
@@ -41,6 +55,18 @@ impl HostCapabilityBroker for KnowledgeRegressionBroker {
 }
 
 impl KnowledgeRegressionBroker {
+    fn switch_model_when_due(&self) {
+        let mut until_switch = self.document_embeddings_until_switch.lock().unwrap();
+        *until_switch = match *until_switch {
+            Some(0) => {
+                *self.embedding_model.lock().unwrap() = Some("switched");
+                *self.swap_embedding_axes.lock().unwrap() = true;
+                None
+            }
+            remaining => remaining.map(|count| count - 1),
+        };
+    }
+
     fn advance_during_read(&self, commit: i64) {
         self.fenced_commits.lock().unwrap().push(commit);
         let mut remaining = self.commits_to_move.lock().unwrap();
@@ -174,7 +200,7 @@ fn user_search_merges_reports_context_and_artifacts_and_drops_unrelated_hits() {
 fn a_minilm_score_that_other_models_give_unrelated_notes_is_a_hit() {
     let workspace = tempfile::tempdir().unwrap();
     let broker = Arc::new(KnowledgeRegressionBroker {
-        embedding_model: Some("all-minilm-l6-v2"),
+        embedding_model: Mutex::new(Some("all-minilm-l6-v2")),
         ..Default::default()
     });
     broker
@@ -184,6 +210,103 @@ fn a_minilm_score_that_other_models_give_unrelated_notes_is_a_hit() {
     let request = json!({"project_root":"/work/demo", "query":"Which bills are open?"});
     let reply = invoke_value(&system, SEARCH_EXPORT_ID, request);
     assert_eq!(reply["results"][0]["artifact_id"], "invoices");
+}
+
+#[test]
+fn stored_vectors_are_not_compared_with_a_query_from_another_engine_or_model() {
+    let workspace = tempfile::tempdir().unwrap();
+    let broker = Arc::new(KnowledgeRegressionBroker::default());
+    broker
+        .storage
+        .put_knowledge("unrelated", "file:billing", "Invoice requirements");
+    broker
+        .storage
+        .put_knowledge("coverage", "file:search", "Coverage specification");
+    let system = regression_system(&workspace, broker.clone());
+    seed_search_documents(&system);
+    let search = || {
+        invoke_value(
+            &system,
+            SEARCH_EXPORT_ID,
+            json!({"project_root":"/work/demo", "query":"Nomic FRAMES retrieval recall"}),
+        )
+    };
+    let vectors_written = || {
+        broker
+            .storage
+            .vector_write_sizes
+            .lock()
+            .unwrap()
+            .iter()
+            .sum::<usize>()
+    };
+    let expected = search();
+    assert_eq!(expected["results"].as_array().unwrap().len(), 3);
+    for (engine, model, swapped) in [
+        ("fastembed", "model-a", true),
+        ("fastembed", "model-b", false),
+        ("fastembed::bge-cls-v1", "model-b", true),
+    ] {
+        *broker.embedding_engine.lock().unwrap() = Some(engine);
+        *broker.embedding_model.lock().unwrap() = Some(model);
+        *broker.swap_embedding_axes.lock().unwrap() = swapped;
+        assert_eq!(search(), expected, "{engine} {model}");
+        let written = vectors_written();
+        assert_eq!(search(), expected, "{engine} {model}");
+        assert_eq!(
+            vectors_written(),
+            written,
+            "a repeated search embeds nothing"
+        );
+    }
+    invoke_value(
+        &system,
+        REBUILD_EXPORT_ID,
+        json!({"project_root":"/work/demo"}),
+    );
+    let written = vectors_written();
+    assert_eq!(search(), expected);
+    assert_eq!(vectors_written(), written, "search reuses rebuilt vectors");
+}
+
+#[test]
+fn a_model_switch_during_a_search_or_rebuild_never_mixes_two_vector_spaces() {
+    let workspace = tempfile::tempdir().unwrap();
+    let broker = Arc::new(KnowledgeRegressionBroker::default());
+    let long_title = format!("Coverage specification {}", "x".repeat(300 * 1024));
+    for (id, title) in [
+        ("unrelated", "Invoice requirements"),
+        ("coverage", long_title.as_str()),
+    ] {
+        broker.storage.put_knowledge(id, "file:search", title);
+    }
+    let system = regression_system(&workspace, broker.clone());
+    // The query is embedded by the old model, every note by the new one.
+    *broker.document_embeddings_until_switch.lock().unwrap() = Some(0);
+    let reply = invoke_value(
+        &system,
+        SEARCH_EXPORT_ID,
+        json!({"project_root":"/work/demo", "query":"Nomic recall"}),
+    );
+    assert_eq!(reply["mode"], "lexical");
+    assert!(reply["results"].as_array().unwrap().is_empty());
+
+    // The long note needs two requests; the switch happens between them.
+    *broker.embedding_model.lock().unwrap() = None;
+    *broker.swap_embedding_axes.lock().unwrap() = false;
+    *broker.document_embeddings_until_switch.lock().unwrap() = Some(1);
+    let reply = system
+        .invoke(
+            PLUGIN_ID,
+            REBUILD_EXPORT_ID,
+            json!({"project_root":"/work/demo"}),
+        )
+        .unwrap();
+    assert!(
+        matches!(reply, WireOutcome::Failed { ref error } if error.retryable && error.code == "embedding_model_changed"),
+        "{reply:?}"
+    );
+    assert!(broker.storage.vector_write_sizes.lock().unwrap().is_empty());
 }
 
 fn seed_read_source(broker: &MemoryStorageBroker) {

@@ -27,17 +27,22 @@ pub(crate) fn create(
     context: &mut PluginContext<'_>,
     request: CreateKnowledgeArtifactRequestV2,
 ) -> Result<Value, PluginError> {
+    let mut replayed = true;
     let receipt = journal::execute(
         context,
         "create",
         &request,
         request.operation_id.as_deref(),
         |context, operation_id| {
+            replayed = false;
             prepare_create(context, &request, operation_id)
                 .map(FrozenKnowledgePublication::ArtifactRevision)
                 .map(Some)
         },
     )?;
+    if replayed && request.operation_id.is_none() {
+        require_selected(context, &request.artifact_id, receipt.as_ref())?;
+    }
     accepted_artifact(context, &request.artifact_id, receipt.as_ref())
 }
 
@@ -307,6 +312,33 @@ fn publication_scope(root: &str, observed: SemanticIndexObservation, operation_i
     })
 }
 
+/// A repeated create must not report a note as saved that was deleted in the meantime.
+fn require_selected(
+    context: &mut PluginContext<'_>,
+    incoming_id: &str,
+    receipt: Option<&Value>,
+) -> Result<(), PluginError> {
+    let accepted = accepted_artifact_id(incoming_id, receipt)?;
+    let root = accepted_root(receipt.expect("accepted_artifact_id checked the durable receipt"))?;
+    if observe(context, root, accepted)?
+        .expected
+        .records
+        .is_empty()
+    {
+        return Err(journal::deleted_since(
+            incoming_id,
+            "a new artifact_id, because a deleted note keeps its ID",
+        ));
+    }
+    Ok(())
+}
+
+fn accepted_root(receipt: &Value) -> Result<&str, PluginError> {
+    receipt["selection"]["project_root"]
+        .as_str()
+        .ok_or_else(|| invalid(receipt, "the accepted project root"))
+}
+
 fn accepted_artifact(
     context: &mut PluginContext<'_>,
     incoming_id: &str,
@@ -314,9 +346,7 @@ fn accepted_artifact(
 ) -> Result<Value, PluginError> {
     let accepted = accepted_artifact_id(incoming_id, receipt)?;
     let receipt = receipt.expect("accepted_artifact_id checked the durable receipt");
-    let root = receipt["selection"]["project_root"]
-        .as_str()
-        .ok_or_else(|| invalid(receipt, "the accepted project root"))?;
+    let root = accepted_root(receipt)?;
     let version = receipt["accepted_scope"]["artifact_edits"][accepted]
         .as_u64()
         .ok_or_else(|| invalid(receipt, "the accepted artifact edit version"))?;

@@ -1,5 +1,6 @@
 #[cfg(test)]
 use crate::ArtifactTextVectorizer;
+use crate::local::grafeo::graph_rows::StructureChange;
 use crate::local::grafeo::graph_rows::{
     apply_artifact_vector_replace, artifact_is_current_in_project, prepare_artifact_vector_replace,
 };
@@ -137,7 +138,8 @@ impl<'db> SemanticStorage<'db> {
                     })
                     .collect::<Result<Vec<_>>>()
             },
-            |graph, _commit_version, _collector, plans| {
+            |graph, _commit_version, collector, plans| {
+                collector.structure = StructureChange::Nothing;
                 for plan in plans {
                     apply_artifact_vector_replace(graph, plan)?;
                 }

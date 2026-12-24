@@ -105,6 +105,7 @@ pub(crate) struct PluginHostServices {
     assistant_llm_executors: Arc<LlmExecutorRegistry>,
     workspace_llm_executors: Arc<LlmExecutorRegistry>,
     activity: Arc<crate::workspace_activity::WorkspaceActivity>,
+    pub(super) skipped_vectors: super::change_hook_delivery::SkippedVectors,
     frontend_actions: Arc<Mutex<Vec<Value>>>,
     frontend_action_ids: Mutex<HashSet<String>>,
     scoped_mcp_base_url: Arc<Mutex<Option<String>>>,

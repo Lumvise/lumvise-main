@@ -328,6 +328,7 @@ fn semantic_mutation(operation: &SemanticOperation) -> bool {
             | ProjectElementCounts { .. }
             | ProjectArchive { .. }
             | SearchProjectStructure { .. }
+            | ProjectStructureRevision { .. }
             | UnavailableRevisions { .. }
             | InspectRevisionIntegrity { .. }
     )

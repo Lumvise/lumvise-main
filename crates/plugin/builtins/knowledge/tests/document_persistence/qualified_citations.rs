@@ -167,6 +167,37 @@ fn lost_source_acknowledgement_reopens_and_replays_before_destination_acceptance
 }
 
 #[test]
+fn a_large_document_with_a_retained_citation_is_saved() {
+    let mut host = DocumentBoundaryHost::new();
+    let original = foreign_document(&mut host);
+    let mut request = destination(&read_document_citation(&mut host, &original)["reference"]);
+    // Acknowledging a claim sends the old and the new row, so half of the row limit is enough.
+    let content = "0123456789abcdef".repeat(44 * 1024);
+    request["content"] = json!(content);
+    let saved = host.knowledge("create_document", request).unwrap();
+    assert_eq!(saved["document"]["content"], json!(content));
+    assert_eq!(source_claims(&host).len(), 1);
+}
+
+#[test]
+fn a_rejected_citation_acknowledgement_fails_once_and_an_identical_retry_completes() {
+    let mut host = DocumentBoundaryHost::new();
+    let original = foreign_document(&mut host);
+    let request = destination(&read_document_citation(&mut host, &original)["reference"]);
+    // The first document of a project also journals its root; only the citing document is under test.
+    host.knowledge("create_document", report()).unwrap();
+    host.reject_journal_updates = 5;
+    let error = host
+        .knowledge("create_document", request.clone())
+        .unwrap_err();
+    assert_eq!(error.code, "rejected_journal_update");
+    assert_eq!(host.reject_journal_updates, 4, "one attempt per invocation");
+    host.reject_journal_updates = 0;
+    host.knowledge("create_document", request).unwrap();
+    assert_eq!(source_claims(&host).len(), 1);
+}
+
+#[test]
 fn forged_project_identity_and_missing_exact_evidence_never_publish() {
     let mut host = DocumentBoundaryHost::new();
     let original = foreign_document(&mut host);
@@ -285,6 +316,13 @@ fn cleanup_waits_for_destination_history_and_releases_only_its_original_claim() 
         .unwrap();
     assert_eq!(held["claims"][0]["state"], "retained");
     collect_history(&host, "/project", "collect-destination");
+    host.reject_journal_updates = 5;
+    let error = host
+        .knowledge("reconcile_document_citations", retention_request())
+        .unwrap_err();
+    assert_eq!(error.code, "rejected_journal_update");
+    assert_eq!(host.reject_journal_updates, 4, "one attempt per invocation");
+    host.reject_journal_updates = 0;
     let released = host
         .knowledge("reconcile_document_citations", retention_request())
         .unwrap();

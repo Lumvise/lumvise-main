@@ -113,6 +113,7 @@ impl StartingAppFixture {
 #[test]
 fn repeated_discovery_starts_only_one_background_connection_attempt() {
     let fixture = StartingAppFixture::new();
+    drop(fixture.owner);
     rpc(&fixture.server, "tools/list", json!({}));
     let launch = fixture
         .launches

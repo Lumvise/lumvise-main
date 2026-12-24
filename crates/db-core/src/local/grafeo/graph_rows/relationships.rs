@@ -52,9 +52,19 @@ pub(crate) fn insert_relationship_edge_with_index(
     )?;
     Ok(())
 }
+/// Whose elements or relationships one commit changed. Unproven commits count for every project.
+#[derive(Clone, Debug, Default)]
+pub(crate) enum StructureChange {
+    #[default]
+    EveryProject,
+    Project(String),
+    Nothing,
+}
+
 /// Collects commit-coalesced dirty elements for hook delivery.
 pub(crate) struct ChangeCollector {
     commit_version: i64,
+    pub(crate) structure: StructureChange,
     dirty_elements: BTreeMap<String, DirtyElement>,
 }
 
@@ -62,6 +72,7 @@ impl ChangeCollector {
     pub(crate) fn new(commit_version: i64) -> Self {
         Self {
             commit_version,
+            structure: StructureChange::default(),
             dirty_elements: BTreeMap::new(),
         }
     }
@@ -101,8 +112,8 @@ impl ChangeCollector {
         );
     }
 
-    pub(crate) fn into_parts(self) -> Vec<DirtyElement> {
-        self.dirty_elements.into_values().collect()
+    pub(crate) fn dirty_elements(&self) -> impl ExactSizeIterator<Item = &DirtyElement> {
+        self.dirty_elements.values()
     }
 }
 
@@ -149,11 +160,13 @@ pub(crate) fn semantic_relationships_for_sources(
             }
         }
     }
-    Ok(selective_adjacency(database, &nodes, project_root)?
-        .0
-        .into_iter()
-        .filter(|edge| semantic_element_ids.contains(&edge.source_element_id))
-        .collect())
+    Ok(
+        selective_adjacency(database, &nodes, project_root, UNCHECKED)?
+            .0
+            .into_iter()
+            .filter(|edge| semantic_element_ids.contains(&edge.source_element_id))
+            .collect(),
+    )
 }
 
 pub(crate) fn semantic_relationships_touching_elements(
@@ -248,5 +261,5 @@ pub(crate) fn semantic_relationships_for_project_edges(
         PROJECT_ROOT_PROPERTY,
         project_root,
     )?;
-    Ok(selective_adjacency(database, &nodes, project_root)?.0)
+    Ok(selective_adjacency(database, &nodes, project_root, UNCHECKED)?.0)
 }

@@ -21,7 +21,14 @@ impl CachedAnalysisFixture {
         let workspace = tempfile::tempdir().unwrap();
         let (_, installed) = signed_install(workspace.path(), &SigningKey::from_bytes(&[84; 32]));
         let broker = Arc::new(MemoryCapabilityBroker::default());
-        let runtime = system(Arc::clone(&broker));
+        let mut config = support::runtime_config();
+        // As in the app; the default of one would run concurrent calls in turn.
+        config.max_concurrent_invocations_per_plugin = 4;
+        let runtime = PluginSystem::with_broker_and_sandbox(
+            config,
+            Arc::clone(&broker) as _,
+            Arc::new(support::TestSubprocessSandbox),
+        );
         runtime.install(&installed).unwrap();
         runtime.start(PLUGIN_ID).unwrap();
         Self {
@@ -108,7 +115,9 @@ fn analysis_snapshot_cache_reuses_unchanged_revision() {
         1
     );
     assert_eq!(
-        fixture.broker.semantic_operation_count("semantic_revision"),
+        fixture
+            .broker
+            .semantic_operation_count("project_structure_revision"),
         2
     );
     let schema = fixture.analyze("get_graph_schema", "/work/demo", json!({}));
@@ -146,6 +155,57 @@ fn analysis_snapshot_cache_reloads_after_publication() {
             .broker
             .semantic_operation_count("search_project_structure"),
         2
+    );
+}
+
+#[test]
+fn a_vector_commit_keeps_the_loaded_project() {
+    use lumvise_db_core::{
+        ArtifactTextVector, SemanticOperation, SemanticPersistence, SemanticResult,
+        StoredSemanticElementNameVector,
+    };
+    let fixture = CachedAnalysisFixture::new();
+    fixture.publish("/work/demo", index_batch());
+    fixture.broker.reset_semantic_operation_counts();
+    let before = fixture.analyze("get_graph_schema", "/work/demo", json!({}));
+    let persistence = fixture.broker.persistence();
+    let execute = |operation| {
+        persistence
+            .execute(
+                operation,
+                &lumvise_resource_routing::InvocationControl::sixty_seconds(),
+            )
+            .unwrap()
+    };
+    execute(SemanticOperation::StoreElementNameVectors {
+        project_root: "/work/demo".into(),
+        vectors: vec![StoredSemanticElementNameVector {
+            semantic_element_id: "fn:render".into(),
+            project_root: "/work/demo".into(),
+            source_text: "render graph".into(),
+            vector: ArtifactTextVector {
+                engine_id: "fixture".into(),
+                model: None,
+                dimensions: 1,
+                vector: vec![1.0],
+                normalized: false,
+                metadata: json!({}),
+            },
+        }],
+    });
+    let SemanticResult::SemanticRevision { commit_version } =
+        execute(SemanticOperation::SemanticRevision)
+    else {
+        panic!("expected the newest commit")
+    };
+    assert!(commit_version > before["commit_version"].as_i64().unwrap());
+    assert_eq!(
+        fixture.analyze("get_graph_schema", "/work/demo", json!({})),
+        before
+    );
+    assert_eq!(
+        fixture.broker.semantic_operation_count("project_snapshot"),
+        1
     );
 }
 
@@ -189,19 +249,87 @@ fn analysis_snapshot_cache_shares_concurrent_misses() {
     let fixture = CachedAnalysisFixture::new();
     fixture.publish("/work/demo", index_batch());
     fixture.broker.reset_semantic_operation_counts();
+    *fixture.broker.after_project_read.lock().unwrap() = Some(Arc::new(|| {
+        // The second call arrives while the first still loads.
+        std::thread::sleep(Duration::from_millis(500));
+    }));
     std::thread::scope(|scope| {
-        let first = scope
-            .spawn(|| fixture.analyze("search_graph", "/work/demo", json!({"query":"render"})));
-        let second = scope
-            .spawn(|| fixture.analyze("search_graph", "/work/demo", json!({"query":"render"})));
-        assert_eq!(first.join().unwrap(), second.join().unwrap());
+        // Calls of one export run in turn, so two exports are needed.
+        for export in ["get_graph_schema", "get_graph_metrics"] {
+            scope.spawn(|| fixture.analyze(export, "/work/demo", json!({})));
+        }
     });
     assert_eq!(
-        fixture
-            .broker
-            .semantic_operation_count("search_project_structure"),
+        fixture.broker.semantic_operation_count("project_snapshot"),
         1
     );
+}
+
+#[test]
+fn analysis_succeeds_while_another_project_commits_during_every_load() {
+    let fixture = CachedAnalysisFixture::new();
+    fixture.publish("/work/demo", index_batch());
+    let persistence = fixture.broker.persistence();
+    let commits = AtomicUsize::new(0);
+    *fixture.broker.after_project_read.lock().unwrap() = Some(Arc::new(move || {
+        let commit = commits.fetch_add(1, Ordering::Relaxed);
+        support::sync_elements(
+            &persistence,
+            "/work/other",
+            vec![support::element(
+                "/work/other",
+                &format!("other-{commit}"),
+                "file",
+            )],
+        );
+    }));
+    fixture.broker.reset_semantic_operation_counts();
+    let trace = fixture.analyze(
+        "trace_path",
+        "/work/demo",
+        json!({"semantic_element_id":"file:parser"}),
+    );
+    assert_eq!(
+        fixture.broker.semantic_operation_count("project_snapshot"),
+        1
+    );
+    let schema = fixture.analyze("get_graph_schema", "/work/demo", json!({}));
+    assert_eq!(schema["element_kinds"]["function"], 2);
+    assert!(
+        schema["commit_version"].as_i64().unwrap() > trace["commit_version"].as_i64().unwrap(),
+        "a view older than the newest commit must be loaded again"
+    );
+}
+
+#[test]
+fn a_cached_project_does_not_wait_for_another_projects_load() {
+    let fixture = CachedAnalysisFixture::new();
+    for root in ["/work/slow", "/work/cached"] {
+        fixture.publish(root, index_batch());
+    }
+    // Calls of one export run in turn, so the two projects use different ones.
+    let cached = fixture.analyze("get_graph_metrics", "/work/cached", json!({}));
+    let (loading, load_started) = std::sync::mpsc::channel();
+    let (release, released) = std::sync::mpsc::channel::<()>();
+    let released = std::sync::Mutex::new(released);
+    *fixture.broker.after_project_read.lock().unwrap() = Some(Arc::new(move || {
+        loading.send(()).unwrap();
+        released.lock().unwrap().recv().unwrap();
+    }));
+    std::thread::scope(|scope| {
+        let slow = scope.spawn(|| fixture.analyze("get_graph_schema", "/work/slow", json!({})));
+        load_started.recv().unwrap();
+        let (answer, answered) = std::sync::mpsc::channel();
+        let fixture = &fixture;
+        scope.spawn(move || {
+            let metrics = fixture.analyze("get_graph_metrics", "/work/cached", json!({}));
+            answer.send(metrics).unwrap();
+        });
+        let during_load = answered.recv_timeout(Duration::from_secs(10));
+        release.send(()).unwrap();
+        assert_eq!(during_load.expect("answer during the other load"), cached);
+        assert_eq!(slow.join().unwrap()["element_kinds"]["function"], 2);
+    });
 }
 
 fn deep_tree_batch() -> Value {

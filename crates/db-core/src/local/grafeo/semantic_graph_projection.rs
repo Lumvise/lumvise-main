@@ -1,4 +1,5 @@
 use crate::domain::graph_views::{BatchedGraphRows, ProjectionArtifact, ProjectionElement};
+use crate::local::grafeo::graph_reads::ActiveCheck;
 use crate::local::grafeo::indexed_graph::IndexedGraph;
 use crate::{
     Result, SemanticGraphProjection, SemanticGraphProjectionRequest, SemanticRelationship,
@@ -14,9 +15,10 @@ pub(crate) fn project(
     request: &SemanticGraphProjectionRequest,
     commit_version: i64,
     published_at: String,
+    check: ActiveCheck<'_>,
 ) -> Result<SemanticGraphProjection> {
     let started = std::time::Instant::now();
-    let rows = read_batched_rows(graph, &request.project_root)?;
+    let rows = read_batched_rows(graph, &request.project_root, check)?;
     if request.granularity != crate::SemanticGraphGranularity::File {
         metrics::histogram!("lumvise_db_renderer_graph_projection_stage_seconds", "stage" => "batched_rows").record(started.elapsed().as_secs_f64());
     }

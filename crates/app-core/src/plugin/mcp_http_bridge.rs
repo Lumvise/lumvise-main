@@ -82,17 +82,24 @@ pub(crate) fn is_authenticated_bridge_request(
 }
 
 fn controlled_invoke_response(app: &AppCore, request: &HttpRequest) -> HttpResponse {
-    let (request_id, handle) = match start_controlled_invoke(app, request) {
+    let (call, handle) = match start_controlled_invoke(app, request) {
         Ok(started) => started,
         Err(response) => return response,
     };
-    controlled_invoke_result(request_id, handle.blocking_wait())
+    controlled_invoke_result(call, handle.blocking_wait())
+}
+
+/// The agent call that one invocation answers.
+pub(crate) struct BridgeCall {
+    request_id: String,
+    plugin_id: String,
+    export_id: String,
 }
 
 pub(crate) fn start_controlled_invoke<'app>(
     app: &'app AppCore,
     request: &HttpRequest,
-) -> Result<(String, PluginInvocationHandle<'app>), HttpResponse> {
+) -> Result<(BridgeCall, PluginInvocationHandle<'app>), HttpResponse> {
     let payload = AppBridgeInvocationRequestV3::decode(request.body.as_slice())
         .map_err(|error| error_response("400 Bad Request", error))?;
     validate_controlled_request(&payload)
@@ -107,20 +114,30 @@ pub(crate) fn start_controlled_invoke<'app>(
                 false,
             ))
         })?;
+    let call = BridgeCall {
+        request_id: request_id.clone(),
+        plugin_id: runtime_request.plugin_id().into(),
+        export_id: runtime_request.export_id().into(),
+    };
     let handle = app
         .plugin_system()
         .start_controlled_invocation(runtime_request)
-        .map_err(|error| protobuf_response(bridge_runtime_error(request_id.clone(), error)))?;
-    Ok((request_id, handle))
+        .map_err(|error| protobuf_response(bridge_runtime_error(request_id, error)))?;
+    Ok((call, handle))
 }
 
 pub(crate) fn controlled_invoke_result(
-    request_id: String,
+    call: BridgeCall,
     result: Result<WireOutcome, RuntimeInvocationError>,
 ) -> HttpResponse {
     let response = match result {
-        Ok(outcome) => bridge_wire_outcome(request_id, outcome),
-        Err(error) => bridge_runtime_error(request_id, error),
+        Ok(mut outcome) => {
+            if let WireOutcome::Succeeded { value } = &mut outcome {
+                super::agent_documents::shorten(&call.plugin_id, &call.export_id, value);
+            }
+            bridge_wire_outcome(call.request_id, outcome)
+        }
+        Err(error) => bridge_runtime_error(call.request_id, error),
     };
     protobuf_response(response)
 }
@@ -514,6 +531,29 @@ mod tests {
     use crate::plugin::http_dispatch::plugin_http_response;
     use std::collections::BTreeMap;
     use std::sync::{Arc, Mutex};
+
+    #[test]
+    fn agents_receive_long_listed_documents_shortened_and_marked() {
+        let long = "ä".repeat(1_500);
+        let answer = |export: &str| {
+            let call = BridgeCall {
+                request_id: "list".into(),
+                plugin_id: "builtin.knowledge".into(),
+                export_id: export.into(),
+            };
+            let value = json!({"documents":[{"content":long}, {"content":"short"}], "total":2});
+            let response = controlled_invoke_result(call, Ok(WireOutcome::Succeeded { value }));
+            let response =
+                AppBridgeInvocationResponseV3::decode(response.buffered_bytes().unwrap()).unwrap();
+            serde_json::from_slice::<Value>(&response.output_json).unwrap()["documents"].clone()
+        };
+        let shortened = json!([{"content":"ä".repeat(1_000), "content_truncated":true,
+            "content_length":1_500}, {"content":"short"}]);
+        for export in ["list_documents", "search_documents"] {
+            assert_eq!(answer(export), shortened, "{export}");
+        }
+        assert_eq!(answer("another_export")[0], json!({"content":long}));
+    }
 
     fn assistant_invocation() -> AppBridgeInvocationRequestV3 {
         AppBridgeInvocationRequestV3 {

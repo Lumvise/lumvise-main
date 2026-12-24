@@ -235,14 +235,14 @@ fn measure_cold_analysis_snapshot_load() {
         assert_eq!(measure_analysis(&mut host, export, "warm"), cold);
         assert_eq!(
             host.calls,
-            BTreeMap::from([("semantic_revision".into(), 1)])
+            BTreeMap::from([("project_structure_revision".into(), 1)])
         );
         publish_unrelated_element(&local, export);
         let reloaded = measure_analysis(&mut host, export, "cold_after_commit");
         assert!(
             reloaded["commit_version"].as_i64().unwrap() > cold["commit_version"].as_i64().unwrap()
         );
-        assert_eq!(host.calls.get("semantic_revision"), Some(&2));
+        assert_eq!(host.calls.get("project_structure_revision"), Some(&1));
     }
 }
 

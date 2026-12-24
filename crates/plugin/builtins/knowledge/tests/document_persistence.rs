@@ -55,6 +55,8 @@ struct DocumentBoundaryHost {
     publication_inputs: Vec<Value>,
     drop_document_reply: bool,
     drop_citation_reply: bool,
+    /// Rejects this many updates of an existing publication journal row, without applying them.
+    reject_journal_updates: usize,
     interleaved_call: Option<(&'static str, Value)>,
     before_list_versions: Option<Value>,
     reported_project_identity: Option<String>,
@@ -92,6 +94,7 @@ impl DocumentBoundaryHost {
             publication_inputs: Vec::new(),
             drop_document_reply: false,
             drop_citation_reply: false,
+            reject_journal_updates: 0,
             interleaved_call: None,
             before_list_versions: None,
             reported_project_identity: None,
@@ -129,6 +132,7 @@ impl DocumentBoundaryHost {
             publication_inputs: Vec::new(),
             drop_document_reply: false,
             drop_citation_reply: false,
+            reject_journal_updates: 0,
             interleaved_call: None,
             before_list_versions: None,
             reported_project_identity: None,
@@ -228,6 +232,18 @@ impl HostCallTransport for DocumentBoundaryHost {
                 ));
             }
             return Ok(json!({"output": output}));
+        }
+        if self.reject_journal_updates > 0
+            && input["operation"] == "mutate_rows"
+            && input["mutations"][0]["table_name"] == "knowledge_publications"
+            && input["mutations"][0]["expected"]["presence"] == "present"
+        {
+            self.reject_journal_updates -= 1;
+            return Err(PluginError::new(
+                "rejected_journal_update",
+                "test boundary refused the journal row",
+                false,
+            ));
         }
         let upsert = capability == "storage.semantic"
             && matches!(
@@ -336,6 +352,47 @@ fn source_batch() -> Value {
             "start_line": 1, "end_line": 3, "content_fingerprint": "fp1:0000000000000001:source-v1", "metadata": {}}],
         "semantic_relationships": [], "semantic_artifacts": [], "replace_paths": [], "removed_paths": []
     })
+}
+
+#[test]
+fn documents_and_notes_larger_than_one_mebibyte_are_saved() {
+    let mut host = DocumentBoundaryHost::new();
+    let content = "0123456789abcdef".repeat(96 * 1024);
+    let mut request = report();
+    request["content"] = json!(content);
+    let created = host.knowledge("create_document", request).unwrap();
+    assert_eq!(host.knowledge("get_document", identity()).unwrap(), created);
+    assert_eq!(created["document"]["content"], json!(content));
+    host.knowledge(
+        "create_knowledge",
+        json!({"artifact_id":"large-note", "project_root":"/project",
+            "semantic_element_id":created["document"]["semantic_element_id"],
+            "knowledge_type":"specification", "title":"Large note", "content":content}),
+    )
+    .unwrap();
+    let note = host
+        .knowledge("get_knowledge", json!({"artifact_id":"large-note"}))
+        .unwrap();
+    assert_eq!(note["artifact"]["content"], json!(content));
+}
+
+#[test]
+fn a_document_is_saved_while_two_multi_page_imports_are_running() {
+    let mut host = DocumentBoundaryHost::new();
+    for root in ["/import-a", "/import-b"] {
+        let mut source = source_batch();
+        source["project_root"] = json!(root);
+        source["semantic_sources"][0]["root_path"] = json!(root);
+        source["semantic_sources"][0]["root_uri"] = json!(format!("file://{root}"));
+        let frozen = source_publication::freeze(&host, source).unwrap();
+        let mut batch = serde_json::to_value(&frozen.batch).unwrap();
+        batch["ingestion_job_id"] = json!(frozen.operation_id);
+        batch["ingestion_page_index"] = json!(0);
+        batch["ingestion_page_count"] = json!(2);
+        host.semantic("ingest_index_batch", batch).unwrap();
+    }
+    let created = host.knowledge("create_document", report()).unwrap();
+    assert_eq!(host.knowledge("get_document", identity()).unwrap(), created);
 }
 
 #[test]

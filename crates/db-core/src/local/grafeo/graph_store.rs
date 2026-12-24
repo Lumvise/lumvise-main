@@ -1,5 +1,5 @@
 use super::element_lookup::SemanticElementLookup;
-use super::graph_reads::{CommittedGraph, GrafeoResult};
+use super::graph_reads::{ActiveCheck, CommittedGraph, GrafeoResult};
 use super::path_index::ElementPathIndex;
 use crate::local::grafeo::indexed_graph::{IndexedGraph, ScannedEntries};
 use crate::{
@@ -99,6 +99,42 @@ impl<T> GraphReadOutcome for Result<T> {
     fn graph_unavailable(error: DbError) -> Self {
         Err(error)
     }
+}
+
+/// One node naming the last commit the graph contains. Startup compares it with an unfinished
+/// SQL commit; like the commit itself, it is either completely in the graph or not at all.
+const PUBLICATION_MARKER: &str = "PublicationMarker";
+const MARKED_COMMIT: &str = "commit_version";
+
+/// Reads the marker node and the last commit the graph contains.
+pub(crate) fn publication_marker(graph: &IndexedGraph) -> Result<Option<(NodeId, i64)>> {
+    let snapshot = graph.committed_snapshot()?;
+    let nodes = snapshot
+        .nodes_by_label(PUBLICATION_MARKER, snapshot.view())
+        .db()?;
+    let [node] = nodes.as_slice() else {
+        return match nodes.len() {
+            0 => Ok(None),
+            count => Err(DbError::invalid_value(
+                count.to_string(),
+                "at most one publication marker in the graph",
+            )),
+        };
+    };
+    let version = snapshot
+        .node_property_batch(&nodes, &MARKED_COMMIT.into(), snapshot.view())
+        .db()?
+        .into_iter()
+        .next()
+        .flatten()
+        .and_then(|value| value.as_int64())
+        .ok_or_else(|| {
+            DbError::invalid_value(
+                "missing commit version",
+                "a publication marker that names its commit",
+            )
+        })?;
+    Ok(Some((*node, version)))
 }
 
 const SEMANTIC_ENTITIES_PER_CHECKPOINT: usize = 1_000;
@@ -528,6 +564,39 @@ impl GraphState {
             .record(wait_started.elapsed().as_secs_f64());
         self.require_coherent_publication()?;
         read(database.as_ref())
+    }
+
+    /// Materializes a long, complete read without holding up writers and the readers behind them.
+    ///
+    /// The first attempt runs without the gate and stops at the first `check` after any
+    /// publication began. Its result counts only when none did: graph and SQL then belong to one
+    /// published commit, just as under the gate. Otherwise the read is repeated once under it.
+    pub(crate) fn whole_project_read<R>(
+        &self,
+        check_active: ActiveCheck<'_>,
+        read: impl Fn(&IndexedGraph, ActiveCheck<'_>) -> Result<R>,
+    ) -> Result<R> {
+        let database = self.snapshot()?;
+        let revision = self.revision.load(Ordering::Acquire);
+        if revision.is_multiple_of(2) {
+            self.require_coherent_publication()?;
+            let check_unchanged = || {
+                check_active()?;
+                if self.revision.load(Ordering::Acquire) != revision {
+                    return Err(DbError::invalid_value(
+                        "a publication during an ungated read",
+                        "an unchanged graph",
+                    ));
+                }
+                Ok(())
+            };
+            let value = read(database.as_ref(), &check_unchanged);
+            if self.revision.load(Ordering::Acquire) == revision {
+                return value;
+            }
+        }
+        check_active()?;
+        self.stable_read(|graph| read(graph, check_active))
     }
 
     fn require_coherent_publication(&self) -> Result<()> {
@@ -1111,6 +1180,17 @@ impl<'graph> GraphTransaction<'graph> {
         self.session
             .set_node_property(node_id, property, value)
             .map_err(|error| DbError::Grafeo(error.to_string()))
+    }
+
+    /// Records the commit in the graph itself, as proof for a start after an interruption.
+    pub(crate) fn mark_publication(&self, commit_version: i64) -> Result<()> {
+        let commit = (MARKED_COMMIT, GrafeoValue::from(commit_version));
+        match publication_marker(self._database)? {
+            Some((node, _)) => self.set_node_property(node, commit.0, commit.1),
+            None => self
+                .create_node_with_props(&[PUBLICATION_MARKER], [commit])
+                .map(drop),
+        }
     }
 
     pub(crate) fn set_edge_property(

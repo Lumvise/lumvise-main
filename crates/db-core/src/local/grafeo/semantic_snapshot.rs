@@ -3,7 +3,8 @@
 use crate::local::grafeo::indexed_graph::IndexedGraph;
 
 use crate::interface::ProjectSnapshotScope;
-use crate::local::grafeo::graph_rows::{complete_project_rows, semantic_element_by_id_selective};
+use crate::local::grafeo::graph_reads::ActiveCheck;
+use crate::local::grafeo::graph_rows::{checked_project_rows, semantic_element_by_id_selective};
 use crate::{DbError, Result, SemanticProjectSnapshot};
 
 pub(crate) fn project_snapshot(
@@ -12,6 +13,7 @@ pub(crate) fn project_snapshot(
     artifact_namespace: Option<&str>,
     commit_version: i64,
     published_at: String,
+    check: ActiveCheck<'_>,
 ) -> Result<SemanticProjectSnapshot> {
     let project_root = match scope {
         ProjectSnapshotScope::ProjectRoot(root) => root.clone(),
@@ -24,13 +26,14 @@ pub(crate) fn project_snapshot(
         &project_root,
         commit_version,
         &published_at,
+        check,
     )? {
         snapshot.artifacts.retain(|artifact| {
             artifact_namespace.is_none_or(|namespace| artifact.metadata[namespace].is_object())
         });
         return Ok(snapshot);
     }
-    let mut rows = complete_project_rows(graph, &project_root)?;
+    let mut rows = checked_project_rows(graph, &project_root, check)?;
     rows.elements
         .sort_by(|left, right| left.semantic_element_id.cmp(&right.semantic_element_id));
     rows.relationships

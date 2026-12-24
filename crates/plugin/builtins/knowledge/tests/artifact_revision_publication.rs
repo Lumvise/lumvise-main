@@ -568,6 +568,40 @@ fn removing_a_current_artifact_keeps_its_exact_body_and_replays_the_same_effect(
 }
 
 #[test]
+fn repeating_a_create_after_its_note_was_deleted_asks_for_a_new_artifact_id() {
+    let mut host = ArtifactBoundaryHost::new();
+    let mut request = create_request();
+    let first = host.knowledge("create_knowledge", request.clone()).unwrap();
+    assert_eq!(
+        host.knowledge("create_knowledge", request.clone()).unwrap(),
+        first
+    );
+    host.knowledge(
+        "delete_knowledge",
+        json!({"artifact_id":first["artifact"]["artifact_id"],
+        "expected_revision":first["artifact"]["revision"], "project_root":"/artifact-project"}),
+    )
+    .unwrap();
+
+    let error = host
+        .knowledge("create_knowledge", request.clone())
+        .unwrap_err();
+    assert_eq!(error.code, "knowledge_record_deleted");
+    assert!(error.message.contains("artifact_id"), "{}", error.message);
+
+    request["artifact_id"] = json!("spec-again");
+    let recreated = host.knowledge("create_knowledge", request).unwrap();
+    assert_eq!(
+        host.knowledge(
+            "get_knowledge",
+            json!({"artifact_id":recreated["artifact"]["artifact_id"]})
+        )
+        .unwrap(),
+        recreated
+    );
+}
+
+#[test]
 fn a_missing_artifact_removal_is_a_durable_noop() {
     let mut host = ArtifactBoundaryHost::new();
     let request = json!({"artifact_id":"missing", "expected_revision":0, "project_root":"/artifact-project", "operation_id":"remove-missing"});

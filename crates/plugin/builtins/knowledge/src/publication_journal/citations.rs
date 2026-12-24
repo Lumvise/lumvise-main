@@ -113,10 +113,7 @@ impl KnowledgePublicationJournal {
             {
                 citations[index].acknowledgement = Some(receipt);
             }
-            saved = match self.replace(context, Some(&saved), &acknowledged) {
-                Ok(()) => acknowledged,
-                Err(error) => self.read(context)?.ok_or(error)?,
-            };
+            saved = self.advance(context, &saved, acknowledged)?;
         }
     }
 }

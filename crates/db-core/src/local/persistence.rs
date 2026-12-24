@@ -603,6 +603,11 @@ impl SemanticPersistence for LocalPersistence {
             SemanticOperation::SemanticRevision => Ok(SemanticResult::SemanticRevision {
                 commit_version: self.core.latest_published_commit_version()?,
             }),
+            SemanticOperation::ProjectStructureRevision { project_root } => {
+                Ok(SemanticResult::SemanticRevision {
+                    commit_version: self.core.structure_revision(&project_root),
+                })
+            }
             SemanticOperation::ProjectArtifacts {
                 project_root,
                 artifact_namespace,
@@ -990,6 +995,9 @@ mod integrity_tests;
 
 #[cfg(test)]
 mod membership_copy_tests;
+
+#[cfg(test)]
+mod structure_revision_tests;
 
 #[cfg(test)]
 mod text_generation_tests;

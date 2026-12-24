@@ -207,6 +207,11 @@ fn answer(
                 json!({"connection_token": format!("token-{}", state.tokens)}),
             )
         }
+        // Like the real host after a restart, which does not know tokens of its predecessor.
+        NEXT_ENDPOINT if state.tokens == 0 => (
+            "400 Bad Request",
+            json!({"error": "unknown project; expected registered provider connection"}),
+        ),
         NEXT_ENDPOINT => {
             if std::mem::take(&mut state.drop_next) {
                 return (

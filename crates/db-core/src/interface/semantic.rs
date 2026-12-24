@@ -316,6 +316,13 @@ pub enum SemanticOperation {
     SearchProjectStructure {
         project_root: String,
     },
+    /// Reads a commit version since which the project's elements and relationships are unchanged,
+    /// answered with `SemanticResult::SemanticRevision`. Adapters that cannot tell answer with a
+    /// newer version, up to `i64::MAX`, which only costs the caller a reload.
+    /// Example: a structure read at version 7 is current while this answers 7 or less.
+    ProjectStructureRevision {
+        project_root: String,
+    },
     /// Reads acknowledged missing bodies still held by one selection, without hydrating payloads.
     UnavailableRevisions {
         project_root: String,

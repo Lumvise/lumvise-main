@@ -92,10 +92,14 @@ impl Project {
 
     /// Runs one cycle and returns the texts it embedded, sorted.
     fn cycle(&self) -> Vec<String> {
+        self.cycle_at(1)
+    }
+
+    fn cycle_at(&self, now_unix_seconds: i64) -> Vec<String> {
         let report = self
             .app
             .plugin_endpoints()
-            .run_change_hook_cycle(1)
+            .run_change_hook_cycle(now_unix_seconds)
             .unwrap();
         assert!(vector_run_for(&report).acknowledged);
         let mut texts = std::mem::take(&mut *self.texts.lock().unwrap());
@@ -313,6 +317,107 @@ fn a_file_edited_since_it_was_indexed_gets_no_vector_from_its_old_line_numbers()
     big.parent_element_id = Some("file".into());
     project.sync(vec![file, big]);
     assert!(project.cycle().is_empty());
+}
+
+/// The indexed version of `a.rs`: a file with `count` functions on the same lines.
+fn indexed_file(project: &Project, count: usize) -> (String, Vec<SemanticElement>) {
+    use sha2::{Digest, Sha256};
+    let source = format!("fn big() {{\n    {}\n}}\n", "x".repeat(500));
+    let mut file = project.element("file", "file", "a.rs", (1, 1));
+    file.metadata = json!({"indexer_metadata": {
+        "source_digest_sha256": hex::encode(Sha256::digest(&source))
+    }});
+    let functions = (0..count).map(|number| {
+        let mut function = project.element(&format!("f{number}"), "function", "a.rs", (1, 3));
+        function.parent_element_id = Some("file".into());
+        function
+    });
+    let elements = std::iter::once(file).chain(functions).collect();
+    (source, elements)
+}
+
+#[test]
+fn a_file_that_returns_to_its_indexed_content_is_embedded_without_a_new_change() {
+    for unreadable in [Some("other content"), None] {
+        let project = Project::new();
+        let path = project.folder.path().join("a.rs");
+        let (source, elements) = indexed_file(&project, 1);
+        if let Some(content) = unreadable {
+            std::fs::write(&path, content).unwrap();
+        }
+        project.sync(elements.clone());
+        assert!(project.cycle().is_empty(), "{unreadable:?}");
+
+        std::fs::write(&path, source).unwrap();
+        project.sync(elements);
+        assert_eq!(project.cycle().len(), 1, "{unreadable:?}");
+        assert_eq!(project.content_vector_ids("model-a"), ids(&["f0"]));
+        assert!(project.cycle_at(100_000).is_empty(), "embedded only once");
+    }
+}
+
+#[test]
+fn skipped_elements_are_retried_in_batches() {
+    let project = Project::new();
+    let (source, elements) = indexed_file(&project, 2 * HOOK_BATCH_SIZE);
+    project.sync(elements);
+    assert!(project.cycle().is_empty());
+    std::fs::write(project.folder.path().join("a.rs"), source).unwrap();
+    // The file element itself is too short for a vector but takes a place in one batch.
+    let embedded = [2, 3, 4].map(|now| project.cycle_at(now).len());
+    assert!(embedded.iter().all(|count| *count <= HOOK_BATCH_SIZE));
+    assert_eq!(embedded.iter().sum::<usize>(), 2 * HOOK_BATCH_SIZE);
+}
+
+#[test]
+fn a_file_that_stays_missing_is_looked_up_ever_more_rarely_until_it_is_removed() {
+    use std::sync::atomic::Ordering::Relaxed;
+    let mut project = Project::new();
+    let (_, mut elements) = indexed_file(&project, 1);
+    // Keeps the project, and so its hook, after the missing file is removed from the index.
+    std::fs::write(project.folder.path().join("b.rs"), "fn b() {}\n").unwrap();
+    let remaining = project.element("b", "function", "b.rs", (1, 1));
+    elements.push(remaining.clone());
+    project.sync(elements);
+    project.cycle_at(0);
+    let counted = counted_semantic(Arc::clone(&project.app.semantic));
+    project.app.semantic = counted.clone();
+    let lookups_in_hour = |hour: i64| {
+        let before = counted.element_batches.load(Relaxed);
+        for second in (0..3_600).step_by(10) {
+            assert!(project.cycle_at(hour * 3_600 + second + 10).is_empty());
+        }
+        counted.element_batches.load(Relaxed) - before
+    };
+    let first_hour = lookups_in_hour(0);
+    assert!((1..=20).contains(&first_hour), "{first_hour}");
+    assert!((1..=2).contains(&lookups_in_hour(3)));
+
+    project.sync(vec![remaining]);
+    lookups_in_hour(4);
+    assert_eq!(lookups_in_hour(5), 0, "removed elements are forgotten");
+}
+
+#[test]
+fn a_file_whose_indexed_version_has_no_text_is_not_read_again() {
+    use sha2::{Digest, Sha256};
+    use std::sync::atomic::Ordering::Relaxed;
+    let mut project = Project::new();
+    // As indexed when the conversion of a document fails.
+    let bytes = b"%PDF-1.7 \xff\xfe";
+    std::fs::write(project.folder.path().join("a.pdf"), bytes).unwrap();
+    let mut document = project.element("document", "document", "a.pdf", (1, 1));
+    document.metadata = json!({"indexer_metadata": {
+        "source_digest_sha256": hex::encode(Sha256::digest(bytes)),
+        "extraction": {"status": "unsupported"},
+        "markdown_alias": {"status": "unavailable", "reason": "encrypted"},
+    }});
+    project.sync(vec![document]);
+    assert!(project.cycle_at(0).is_empty());
+    let counted = counted_semantic(Arc::clone(&project.app.semantic));
+    project.app.semantic = counted.clone();
+    assert!(project.cycle_at(100_000).is_empty());
+    assert_eq!(counted.element_batches.load(Relaxed), 0);
 }
 
 #[test]

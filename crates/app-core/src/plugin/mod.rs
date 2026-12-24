@@ -1,5 +1,6 @@
 //! Compiled-plugin AppCore boundary.
 
+mod agent_documents;
 mod background_delivery;
 mod change_hook_delivery;
 mod compiled_sse;

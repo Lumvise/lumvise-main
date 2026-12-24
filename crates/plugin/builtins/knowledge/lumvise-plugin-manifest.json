@@ -14765,7 +14765,7 @@
     {
       "id": "list_documents",
       "name": "List independent documents",
-      "description": "List independent documents in an exact project, optionally filtered by document_kind, query and include_inactive. Without a project, list accessible source projects and exclude private document spaces. Reports do not need source anchors; private spaces require an explicit authorized scope.",
+      "description": "List independent documents in an exact project, optionally filtered by document_kind, query and include_inactive. Without a project, list accessible source projects and exclude private document spaces. Reports do not need source anchors; private spaces require an explicit authorized scope. Agents receive at most the first 1,000 characters of each content: content_truncated marks a cut text and content_length its full length. Read the whole document with get_document before you quote or edit it.",
       "kind": "mcp_tool",
       "input_schema": {
         "type": "object",
@@ -14818,10 +14818,58 @@
                 "revision"
               ],
               "properties": {
-                "document_id": {
+                "access": {
+                  "type": "object",
+                  "required": [
+                    "space_id",
+                    "required_projects"
+                  ],
+                  "properties": {
+                    "space_id": {
+                      "type": "string"
+                    },
+                    "required_projects": {
+                      "type": "array",
+                      "items": {
+                        "type": "object",
+                        "required": [
+                          "project_id",
+                          "project_root",
+                          "storage_authority"
+                        ],
+                        "properties": {
+                          "project_id": {
+                            "type": "string"
+                          },
+                          "project_root": {
+                            "type": "string"
+                          },
+                          "storage_authority": {
+                            "type": "string"
+                          }
+                        },
+                        "additionalProperties": false
+                      }
+                    }
+                  },
+                  "additionalProperties": false
+                },
+                "attachment_owner_id": {
                   "type": "string"
                 },
-                "project_root": {
+                "content": {
+                  "type": "string"
+                },
+                "content_length": {
+                  "type": "integer"
+                },
+                "content_truncated": {
+                  "type": "boolean"
+                },
+                "created_at": {
+                  "type": "string"
+                },
+                "document_id": {
                   "type": "string"
                 },
                 "document_kind": {
@@ -14834,12 +14882,10 @@
                     "context"
                   ]
                 },
-                "title": {
+                "expires_at": {
                   "type": "string"
                 },
-                "content": {
-                  "type": "string"
-                },
+                "metadata": {},
                 "path": {
                   "anyOf": [
                     {
@@ -14850,11 +14896,8 @@
                     }
                   ]
                 },
-                "tags": {
-                  "type": "array",
-                  "items": {
-                    "type": "string"
-                  }
+                "project_root": {
+                  "type": "string"
                 },
                 "references": {
                   "type": "array",
@@ -15138,59 +15181,13 @@
                     ]
                   }
                 },
-                "metadata": {},
-                "access": {
-                  "type": "object",
-                  "required": [
-                    "space_id",
-                    "required_projects"
-                  ],
-                  "properties": {
-                    "space_id": {
-                      "type": "string"
-                    },
-                    "required_projects": {
-                      "type": "array",
-                      "items": {
-                        "type": "object",
-                        "required": [
-                          "project_id",
-                          "project_root",
-                          "storage_authority"
-                        ],
-                        "properties": {
-                          "project_id": {
-                            "type": "string"
-                          },
-                          "project_root": {
-                            "type": "string"
-                          },
-                          "storage_authority": {
-                            "type": "string"
-                          }
-                        },
-                        "additionalProperties": false
-                      }
-                    }
-                  },
-                  "additionalProperties": false
+                "revision": {
+                  "type": "integer"
                 },
                 "semantic_element_id": {
                   "type": "string"
                 },
-                "attachment_owner_id": {
-                  "type": "string"
-                },
-                "revision": {
-                  "type": "integer"
-                },
                 "status": {
-                  "type": "string"
-                },
-                "created_at": {
-                  "type": "string"
-                },
-                "updated_at": {
                   "type": "string"
                 },
                 "status_changed_at": {
@@ -15199,7 +15196,16 @@
                 "superseded_by": {
                   "type": "string"
                 },
-                "expires_at": {
+                "tags": {
+                  "type": "array",
+                  "items": {
+                    "type": "string"
+                  }
+                },
+                "title": {
+                  "type": "string"
+                },
+                "updated_at": {
                   "type": "string"
                 }
               },
@@ -15217,7 +15223,7 @@
     {
       "id": "document.list",
       "name": "Assistant document list",
-      "description": "List independent documents in an exact project, optionally filtered by document_kind, query and include_inactive. Without a project, list accessible source projects and exclude private document spaces. Reports do not need source anchors; private spaces require an explicit authorized scope.",
+      "description": "List independent documents in an exact project, optionally filtered by document_kind, query and include_inactive. Without a project, list accessible source projects and exclude private document spaces. Reports do not need source anchors; private spaces require an explicit authorized scope. Agents receive at most the first 1,000 characters of each content: content_truncated marks a cut text and content_length its full length. Read the whole document with get_document before you quote or edit it.",
       "kind": "scoped_mcp_tool",
       "scope": "assistant_session",
       "input_schema": {
@@ -15280,10 +15286,58 @@
                 "revision"
               ],
               "properties": {
-                "document_id": {
+                "access": {
+                  "type": "object",
+                  "required": [
+                    "space_id",
+                    "required_projects"
+                  ],
+                  "properties": {
+                    "space_id": {
+                      "type": "string"
+                    },
+                    "required_projects": {
+                      "type": "array",
+                      "items": {
+                        "type": "object",
+                        "required": [
+                          "project_id",
+                          "project_root",
+                          "storage_authority"
+                        ],
+                        "properties": {
+                          "project_id": {
+                            "type": "string"
+                          },
+                          "project_root": {
+                            "type": "string"
+                          },
+                          "storage_authority": {
+                            "type": "string"
+                          }
+                        },
+                        "additionalProperties": false
+                      }
+                    }
+                  },
+                  "additionalProperties": false
+                },
+                "attachment_owner_id": {
                   "type": "string"
                 },
-                "project_root": {
+                "content": {
+                  "type": "string"
+                },
+                "content_length": {
+                  "type": "integer"
+                },
+                "content_truncated": {
+                  "type": "boolean"
+                },
+                "created_at": {
+                  "type": "string"
+                },
+                "document_id": {
                   "type": "string"
                 },
                 "document_kind": {
@@ -15296,12 +15350,10 @@
                     "context"
                   ]
                 },
-                "title": {
+                "expires_at": {
                   "type": "string"
                 },
-                "content": {
-                  "type": "string"
-                },
+                "metadata": {},
                 "path": {
                   "anyOf": [
                     {
@@ -15312,11 +15364,8 @@
                     }
                   ]
                 },
-                "tags": {
-                  "type": "array",
-                  "items": {
-                    "type": "string"
-                  }
+                "project_root": {
+                  "type": "string"
                 },
                 "references": {
                   "type": "array",
@@ -15600,59 +15649,13 @@
                     ]
                   }
                 },
-                "metadata": {},
-                "access": {
-                  "type": "object",
-                  "required": [
-                    "space_id",
-                    "required_projects"
-                  ],
-                  "properties": {
-                    "space_id": {
-                      "type": "string"
-                    },
-                    "required_projects": {
-                      "type": "array",
-                      "items": {
-                        "type": "object",
-                        "required": [
-                          "project_id",
-                          "project_root",
-                          "storage_authority"
-                        ],
-                        "properties": {
-                          "project_id": {
-                            "type": "string"
-                          },
-                          "project_root": {
-                            "type": "string"
-                          },
-                          "storage_authority": {
-                            "type": "string"
-                          }
-                        },
-                        "additionalProperties": false
-                      }
-                    }
-                  },
-                  "additionalProperties": false
+                "revision": {
+                  "type": "integer"
                 },
                 "semantic_element_id": {
                   "type": "string"
                 },
-                "attachment_owner_id": {
-                  "type": "string"
-                },
-                "revision": {
-                  "type": "integer"
-                },
                 "status": {
-                  "type": "string"
-                },
-                "created_at": {
-                  "type": "string"
-                },
-                "updated_at": {
                   "type": "string"
                 },
                 "status_changed_at": {
@@ -15661,7 +15664,16 @@
                 "superseded_by": {
                   "type": "string"
                 },
-                "expires_at": {
+                "tags": {
+                  "type": "array",
+                  "items": {
+                    "type": "string"
+                  }
+                },
+                "title": {
+                  "type": "string"
+                },
+                "updated_at": {
                   "type": "string"
                 }
               },
@@ -15679,7 +15691,7 @@
     {
       "id": "search_documents",
       "name": "Search document content",
-      "description": "Search up to 10 independent documents by ID, title, content, path or tags. Each result includes its numeric score. Use project_root and document_id together to identify a document across projects. Inspect mode to distinguish lexical and vector retrieval. Use list_documents for a complete inventory.",
+      "description": "Search up to 10 independent documents by ID, title, content, path or tags. Each result includes its numeric score. Use project_root and document_id together to identify a document across projects. Inspect mode to distinguish lexical and vector retrieval. Use list_documents for a complete inventory. Agents receive at most the first 1,000 characters of each content: content_truncated marks a cut text and content_length its full length. Read the whole document with get_document before you quote or edit it.",
       "kind": "mcp_tool",
       "input_schema": {
         "type": "object",
@@ -15736,10 +15748,58 @@
                 "score"
               ],
               "properties": {
-                "document_id": {
+                "access": {
+                  "type": "object",
+                  "required": [
+                    "space_id",
+                    "required_projects"
+                  ],
+                  "properties": {
+                    "space_id": {
+                      "type": "string"
+                    },
+                    "required_projects": {
+                      "type": "array",
+                      "items": {
+                        "type": "object",
+                        "required": [
+                          "project_id",
+                          "project_root",
+                          "storage_authority"
+                        ],
+                        "properties": {
+                          "project_id": {
+                            "type": "string"
+                          },
+                          "project_root": {
+                            "type": "string"
+                          },
+                          "storage_authority": {
+                            "type": "string"
+                          }
+                        },
+                        "additionalProperties": false
+                      }
+                    }
+                  },
+                  "additionalProperties": false
+                },
+                "attachment_owner_id": {
                   "type": "string"
                 },
-                "project_root": {
+                "content": {
+                  "type": "string"
+                },
+                "content_length": {
+                  "type": "integer"
+                },
+                "content_truncated": {
+                  "type": "boolean"
+                },
+                "created_at": {
+                  "type": "string"
+                },
+                "document_id": {
                   "type": "string"
                 },
                 "document_kind": {
@@ -15752,12 +15812,10 @@
                     "context"
                   ]
                 },
-                "title": {
+                "expires_at": {
                   "type": "string"
                 },
-                "content": {
-                  "type": "string"
-                },
+                "metadata": {},
                 "path": {
                   "anyOf": [
                     {
@@ -15768,11 +15826,8 @@
                     }
                   ]
                 },
-                "tags": {
-                  "type": "array",
-                  "items": {
-                    "type": "string"
-                  }
+                "project_root": {
+                  "type": "string"
                 },
                 "references": {
                   "type": "array",
@@ -16056,59 +16111,16 @@
                     ]
                   }
                 },
-                "metadata": {},
-                "access": {
-                  "type": "object",
-                  "required": [
-                    "space_id",
-                    "required_projects"
-                  ],
-                  "properties": {
-                    "space_id": {
-                      "type": "string"
-                    },
-                    "required_projects": {
-                      "type": "array",
-                      "items": {
-                        "type": "object",
-                        "required": [
-                          "project_id",
-                          "project_root",
-                          "storage_authority"
-                        ],
-                        "properties": {
-                          "project_id": {
-                            "type": "string"
-                          },
-                          "project_root": {
-                            "type": "string"
-                          },
-                          "storage_authority": {
-                            "type": "string"
-                          }
-                        },
-                        "additionalProperties": false
-                      }
-                    }
-                  },
-                  "additionalProperties": false
+                "revision": {
+                  "type": "integer"
+                },
+                "score": {
+                  "type": "number"
                 },
                 "semantic_element_id": {
                   "type": "string"
                 },
-                "attachment_owner_id": {
-                  "type": "string"
-                },
-                "revision": {
-                  "type": "integer"
-                },
                 "status": {
-                  "type": "string"
-                },
-                "created_at": {
-                  "type": "string"
-                },
-                "updated_at": {
                   "type": "string"
                 },
                 "status_changed_at": {
@@ -16117,11 +16129,17 @@
                 "superseded_by": {
                   "type": "string"
                 },
-                "expires_at": {
+                "tags": {
+                  "type": "array",
+                  "items": {
+                    "type": "string"
+                  }
+                },
+                "title": {
                   "type": "string"
                 },
-                "score": {
-                  "type": "number"
+                "updated_at": {
+                  "type": "string"
                 }
               },
               "additionalProperties": false
@@ -16141,7 +16159,7 @@
     {
       "id": "document.search",
       "name": "Assistant document search",
-      "description": "Search up to 10 independent documents by ID, title, content, path or tags. Each result includes its numeric score. Use project_root and document_id together to identify a document across projects. Inspect mode to distinguish lexical and vector retrieval. Use list_documents for a complete inventory.",
+      "description": "Search up to 10 independent documents by ID, title, content, path or tags. Each result includes its numeric score. Use project_root and document_id together to identify a document across projects. Inspect mode to distinguish lexical and vector retrieval. Use list_documents for a complete inventory. Agents receive at most the first 1,000 characters of each content: content_truncated marks a cut text and content_length its full length. Read the whole document with get_document before you quote or edit it.",
       "kind": "scoped_mcp_tool",
       "scope": "assistant_session",
       "input_schema": {
@@ -16208,10 +16226,58 @@
                 "score"
               ],
               "properties": {
-                "document_id": {
+                "access": {
+                  "type": "object",
+                  "required": [
+                    "space_id",
+                    "required_projects"
+                  ],
+                  "properties": {
+                    "space_id": {
+                      "type": "string"
+                    },
+                    "required_projects": {
+                      "type": "array",
+                      "items": {
+                        "type": "object",
+                        "required": [
+                          "project_id",
+                          "project_root",
+                          "storage_authority"
+                        ],
+                        "properties": {
+                          "project_id": {
+                            "type": "string"
+                          },
+                          "project_root": {
+                            "type": "string"
+                          },
+                          "storage_authority": {
+                            "type": "string"
+                          }
+                        },
+                        "additionalProperties": false
+                      }
+                    }
+                  },
+                  "additionalProperties": false
+                },
+                "attachment_owner_id": {
                   "type": "string"
                 },
-                "project_root": {
+                "content": {
+                  "type": "string"
+                },
+                "content_length": {
+                  "type": "integer"
+                },
+                "content_truncated": {
+                  "type": "boolean"
+                },
+                "created_at": {
+                  "type": "string"
+                },
+                "document_id": {
                   "type": "string"
                 },
                 "document_kind": {
@@ -16224,12 +16290,10 @@
                     "context"
                   ]
                 },
-                "title": {
+                "expires_at": {
                   "type": "string"
                 },
-                "content": {
-                  "type": "string"
-                },
+                "metadata": {},
                 "path": {
                   "anyOf": [
                     {
@@ -16240,11 +16304,8 @@
                     }
                   ]
                 },
-                "tags": {
-                  "type": "array",
-                  "items": {
-                    "type": "string"
-                  }
+                "project_root": {
+                  "type": "string"
                 },
                 "references": {
                   "type": "array",
@@ -16528,59 +16589,16 @@
                     ]
                   }
                 },
-                "metadata": {},
-                "access": {
-                  "type": "object",
-                  "required": [
-                    "space_id",
-                    "required_projects"
-                  ],
-                  "properties": {
-                    "space_id": {
-                      "type": "string"
-                    },
-                    "required_projects": {
-                      "type": "array",
-                      "items": {
-                        "type": "object",
-                        "required": [
-                          "project_id",
-                          "project_root",
-                          "storage_authority"
-                        ],
-                        "properties": {
-                          "project_id": {
-                            "type": "string"
-                          },
-                          "project_root": {
-                            "type": "string"
-                          },
-                          "storage_authority": {
-                            "type": "string"
-                          }
-                        },
-                        "additionalProperties": false
-                      }
-                    }
-                  },
-                  "additionalProperties": false
+                "revision": {
+                  "type": "integer"
+                },
+                "score": {
+                  "type": "number"
                 },
                 "semantic_element_id": {
                   "type": "string"
                 },
-                "attachment_owner_id": {
-                  "type": "string"
-                },
-                "revision": {
-                  "type": "integer"
-                },
                 "status": {
-                  "type": "string"
-                },
-                "created_at": {
-                  "type": "string"
-                },
-                "updated_at": {
                   "type": "string"
                 },
                 "status_changed_at": {
@@ -16589,11 +16607,17 @@
                 "superseded_by": {
                   "type": "string"
                 },
-                "expires_at": {
+                "tags": {
+                  "type": "array",
+                  "items": {
+                    "type": "string"
+                  }
+                },
+                "title": {
                   "type": "string"
                 },
-                "score": {
-                  "type": "number"
+                "updated_at": {
+                  "type": "string"
                 }
               },
               "additionalProperties": false

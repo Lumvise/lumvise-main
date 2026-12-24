@@ -20,7 +20,8 @@ use super::host_capability_catalog::SEMANTIC_STORAGE;
 /// was canceled or lost its project, and nothing aborts the write. Active imports stay fresh
 /// because every page they stage refreshes it, however long the whole import takes.
 const WRITE_IDLE_TTL: Duration = Duration::from_secs(5 * 60);
-const MAX_ACTIVE_WRITES: usize = 2;
+/// Only multi-page writes stay staged between invocations; a single page commits in the call that begins it.
+const MAX_ACTIVE_MULTI_PAGE_WRITES: usize = 2;
 
 pub(super) struct SemanticSnapshotWrites {
     // Independent invocations share this domain write until commit, abort or going idle.
@@ -104,11 +105,15 @@ impl SemanticSnapshotWrites {
                 ));
             }
         }
-        if !writes.contains_key(snapshot_id) && writes.len() >= MAX_ACTIVE_WRITES {
+        let multi_page_writes = writes.values().filter(|write| write.page_count > 1).count();
+        if page_count > 1
+            && !writes.contains_key(snapshot_id)
+            && multi_page_writes >= MAX_ACTIVE_MULTI_PAGE_WRITES
+        {
             return Err(write_error(
                 "semantic_snapshot_write_limit",
                 format!(
-                    "cannot begin semantic snapshot `{snapshot_id}`; expected at most {MAX_ACTIVE_WRITES} active writes"
+                    "cannot begin semantic snapshot `{snapshot_id}`; expected at most {MAX_ACTIVE_MULTI_PAGE_WRITES} active multi-page writes"
                 ),
                 true,
             ));
@@ -455,6 +460,32 @@ mod tests {
                     .contains("semantic_snapshot_write_not_found")
             );
         }
+    }
+
+    #[test]
+    fn single_page_writes_neither_take_nor_need_a_multi_page_slot() {
+        let writes = SemanticSnapshotWrites::new();
+        let begin_one_page = |snapshot_id: &str| {
+            writes.begin(
+                "plugin",
+                snapshot_id,
+                "/repo",
+                None,
+                vec![],
+                1,
+                observation(),
+            )
+        };
+        begin_one_page("early-document").unwrap();
+        begin_two_pages(&writes, "first-import").unwrap();
+        begin_two_pages(&writes, "second-import").unwrap();
+        begin_one_page("late-document").unwrap();
+        assert!(
+            begin_two_pages(&writes, "third-import")
+                .unwrap_err()
+                .to_string()
+                .contains("semantic_snapshot_write_limit")
+        );
     }
 
     #[test]

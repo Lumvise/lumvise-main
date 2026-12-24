@@ -392,6 +392,49 @@ mod renderer_command_tests {
 }
 
 #[test]
+fn assistant_sessions_get_shortened_documents_and_app_screens_complete_ones() {
+    let mut exports = compiled_mcp_exports();
+    exports[0].id = "list_documents".into();
+    exports[0].input_schema = json!({"type": "object"});
+    exports[2].id = "document.list".into();
+    let fixture = CompiledMcpFixture::with_exports("builtin.knowledge", exports);
+    let plugins = Arc::new(PluginSystem::with_broker_and_sandbox(
+        fast_runtime_config(),
+        Arc::new(DenyAllHostCapabilityBroker),
+        Arc::new(TestSubprocessSandbox),
+    ));
+    let app = Arc::new(AppCore::in_memory_with_plugin_system(Arc::clone(&plugins)).unwrap());
+    plugins.install(&fixture.installed).unwrap();
+    plugins.start("builtin.knowledge").unwrap();
+    let call = |name: &str| {
+        json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": name,
+            "arguments": {"fixture_reply": {"documents": [{"content": "x".repeat(1_500)}]}}}})
+    };
+    let document = |response: Value| {
+        let text = response["result"]["content"][0]["text"].as_str().unwrap();
+        serde_json::from_str::<Value>(text).unwrap()["documents"][0].clone()
+    };
+
+    let screen = app
+        .plugin_endpoints()
+        .handle_plugin_mcp_json_rpc(call("app_plugin.builtin.knowledge.list_documents"))
+        .unwrap()
+        .unwrap();
+    assert_eq!(document(screen), json!({"content": "x".repeat(1_500)}));
+
+    let server = ScopedMcpHttpServer::spawn(app).unwrap();
+    let session = scoped_rpc(
+        server.base_url(),
+        "/api/scoped-plugin-mcp/messages/assistant_session/cli-owner/cli-session",
+        call("document.list"),
+    );
+    assert_eq!(
+        document(session),
+        json!({"content": "x".repeat(1_000), "content_truncated": true, "content_length": 1_500})
+    );
+}
+
+#[test]
 fn cli_scoped_tool_alias_and_wire_name_share_route_and_validation() {
     let fixture = CompiledMcpFixture::build();
     let plugin_system = Arc::new(PluginSystem::with_broker_and_sandbox(

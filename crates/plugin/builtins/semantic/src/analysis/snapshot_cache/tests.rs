@@ -12,7 +12,7 @@ impl HostCallTransport for PublishingHost {
     fn host_call(&mut self, capability: &str, input: Value) -> Result<Value, PluginError> {
         assert_eq!(capability, "storage.semantic");
         match input["operation"].as_str().unwrap() {
-            "semantic_revision" => {
+            "project_structure_revision" => {
                 Ok(json!({"commit_version": self.revisions.pop_front().unwrap()}))
             }
             "project_snapshot" | "search_project_structure" => {
@@ -31,16 +31,20 @@ impl HostCallTransport for PublishingHost {
     }
 }
 
+fn empty_cache() -> SnapshotCache {
+    SnapshotCache {
+        projects: Mutex::default(),
+    }
+}
+
 #[test]
 fn publication_during_load_cannot_leave_an_older_view_cached() {
     let mut host = PublishingHost {
-        revisions: VecDeque::from([7, 7, 8, 8]),
+        revisions: VecDeque::from([7, 7, 8]),
         snapshot_revisions: VecDeque::from([7, 8, 8]),
         snapshot_loads: 0,
     };
-    let mut cache = SnapshotCache {
-        entries: VecDeque::new(),
-    };
+    let cache = empty_cache();
     assert_eq!(
         cache
             .load(
@@ -78,82 +82,62 @@ fn publication_during_load_cannot_leave_an_older_view_cached() {
 }
 
 #[test]
-fn publication_after_snapshot_read_rejects_stale_records_and_retries() {
-    let mut host = PublishingHost {
-        revisions: VecDeque::from([7, 8, 8, 8]),
-        snapshot_revisions: VecDeque::from([7, 8]),
-        snapshot_loads: 0,
-    };
-    let mut cache = SnapshotCache {
-        entries: VecDeque::new(),
-    };
-    let snapshot = cache
-        .load(
-            "/publication",
-            false,
-            &mut PluginContext::for_test(&mut host),
-        )
-        .unwrap();
-    assert_eq!(snapshot.commit_version, 8);
-    assert_eq!(snapshot.artifacts, vec![json!({"revision":8})]);
-    let cached = cache
-        .load(
-            "/publication",
-            false,
-            &mut PluginContext::for_test(&mut host),
-        )
-        .unwrap();
-    assert!(Arc::ptr_eq(&snapshot, &cached));
-    assert_eq!(host.snapshot_loads, 2);
+fn a_load_keeps_its_first_read_when_another_publication_lands_and_reloads_next_time() {
+    for live_search in [true, false] {
+        let mut host = PublishingHost {
+            // One watermark read before each load; a commit lands while the first load runs.
+            revisions: VecDeque::from([7, 8]),
+            snapshot_revisions: VecDeque::from([7, 8]),
+            snapshot_loads: 0,
+        };
+        let cache = empty_cache();
+        for expected in [7, 8] {
+            let snapshot = cache
+                .load(
+                    "/publication",
+                    live_search,
+                    &mut PluginContext::for_test(&mut host),
+                )
+                .unwrap();
+            assert_eq!(snapshot.commit_version, expected);
+            assert_eq!(snapshot.artifacts, vec![json!({"revision":expected})]);
+        }
+        assert_eq!(host.snapshot_loads, 2);
+    }
 }
 
 #[test]
-fn publication_keeps_moving_returns_retryable_error_after_two_retries() {
+fn a_view_stays_cached_while_commits_leave_the_projects_structure_unchanged() {
     let mut host = PublishingHost {
-        revisions: VecDeque::from([7, 8, 9, 10]),
-        snapshot_revisions: VecDeque::from([7, 8, 9]),
+        // The view is newer than the project's last structure change, until one lands at 10.
+        revisions: VecDeque::from([7, 7, 10]),
+        snapshot_revisions: VecDeque::from([9, 11]),
         snapshot_loads: 0,
     };
-    let mut cache = SnapshotCache {
-        entries: VecDeque::new(),
-    };
-    let error = cache
-        .load(
-            "/publication",
-            false,
-            &mut PluginContext::for_test(&mut host),
-        )
-        .unwrap_err();
-    assert_eq!(error.code, "analysis_snapshot_changed");
-    assert!(error.retryable);
-    assert_eq!(
-        error.message,
-        "snapshot `/publication` at revision 9; expected project `/publication` at current commit_version 10; retry analysis"
-    );
-    assert_eq!(host.snapshot_loads, 3);
-    assert!(cache.entries.is_empty());
-}
-
-#[test]
-fn live_search_keeps_its_first_read_when_another_publication_lands_and_reloads_next_time() {
-    let mut host = PublishingHost {
-        // One watermark read before each load; a commit lands while the first load runs.
-        revisions: VecDeque::from([7, 8]),
-        snapshot_revisions: VecDeque::from([7, 8]),
-        snapshot_loads: 0,
-    };
-    let mut cache = SnapshotCache {
-        entries: VecDeque::new(),
-    };
-    for expected in [7, 8] {
-        let snapshot = cache
+    let cache = empty_cache();
+    let versions = [(); 3].map(|()| {
+        cache
             .load(
                 "/publication",
-                true,
+                false,
                 &mut PluginContext::for_test(&mut host),
             )
-            .unwrap();
-        assert_eq!(snapshot.commit_version, expected);
-    }
+            .unwrap()
+            .commit_version
+    });
+    assert_eq!(versions, [9, 9, 11]);
     assert_eq!(host.snapshot_loads, 2);
+}
+
+#[test]
+fn a_snapshot_of_another_project_is_rejected() {
+    let mut host = PublishingHost {
+        revisions: VecDeque::from([7]),
+        snapshot_revisions: VecDeque::from([7]),
+        snapshot_loads: 0,
+    };
+    let error = empty_cache()
+        .load("/other", false, &mut PluginContext::for_test(&mut host))
+        .unwrap_err();
+    assert_eq!(error.code, "analysis_snapshot_changed");
 }
