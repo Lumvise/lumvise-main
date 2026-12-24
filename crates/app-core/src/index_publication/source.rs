@@ -632,11 +632,12 @@ fn removed_paths(
         .iter()
         .map(|entry| &entry.path)
         .collect::<BTreeSet<_>>();
+    let reported = batch.removed_paths.iter().collect::<BTreeSet<_>>();
+    // The scanner reports a removal until its scan settles; publishing it once is enough.
     previous
         .iter()
-        .filter(|entry| full && !current.contains(&entry.path))
+        .filter(|entry| reported.contains(&entry.path) || (full && !current.contains(&entry.path)))
         .map(|entry| entry.path.clone())
-        .chain(batch.removed_paths.iter().cloned())
         .collect()
 }
 

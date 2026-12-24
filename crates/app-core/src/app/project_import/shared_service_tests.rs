@@ -1706,3 +1706,34 @@ fn removing_a_linked_html_page_leaves_no_edge_to_its_element() {
         "no edge targets the removed page"
     );
 }
+
+#[test]
+fn deleting_a_file_settles_when_its_callers_stay_unchanged() {
+    let host = SharedImportHost::new(Arc::new(LocalPersistence::in_memory().unwrap()), "client");
+    let root = tempfile::tempdir().unwrap();
+    let file = |name: &str| root.path().join(name);
+    std::fs::write(file("caller.rs"), "fn caller() { shared(); }\n").unwrap();
+    // Three definitions: the call is ambiguous before and after one of them goes.
+    for name in ["one.rs", "two.rs", "gone.rs"] {
+        std::fs::write(file(name), "fn shared() {}\n").unwrap();
+    }
+    drive_import(&host, root.path(), host.publisher.clone()).unwrap();
+    let gone = file_id(&host.selected(), "gone.rs");
+    let generation = host.selected().selection.generation;
+    std::fs::remove_file(file("gone.rs")).unwrap();
+
+    drive_import(&host, root.path(), host.publisher.clone()).expect("the removal settles");
+
+    let after = host.selected();
+    assert!(
+        after
+            .elements
+            .iter()
+            .all(|element| element.semantic_element_id != gone)
+    );
+    assert_eq!(
+        after.selection.generation,
+        generation + 1,
+        "one removal is one publication"
+    );
+}
