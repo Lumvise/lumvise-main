@@ -31,6 +31,7 @@ use std::sync::{Arc, Mutex};
 
 pub(super) const CAPABILITY: &str = "runtime.knowledge_scope";
 pub(super) use lumvise_contracts::is_knowledge_space_root as is_memory_root;
+const AGENTS: &str = "builtin.agents";
 const ASSISTANT: &str = "builtin.assistant";
 
 pub(crate) struct KnowledgeAuthority {
@@ -40,6 +41,7 @@ pub(crate) struct KnowledgeAuthority {
     connector_review_actions: Option<Arc<Mutex<Vec<Value>>>>,
     binding_write: Mutex<()>,
     agent_bindings: Mutex<std::collections::HashMap<u64, agent::AgentScopeBinding>>,
+    caller_bindings: Mutex<std::collections::HashMap<u64, std::time::Instant>>,
     inspection_bindings: Mutex<std::collections::HashMap<u64, inspection::HumanInspectionBinding>>,
     delegation_bindings: Mutex<std::collections::HashMap<u64, delegation::MemoryDelegationBinding>>,
     executor_setups: Mutex<std::collections::HashMap<u64, delegation::MemoryExecutorSetupBinding>>,
@@ -67,6 +69,8 @@ enum ScopeRequest {
     BindAgent {
         binding: agent::AgentScopeEvidence,
     },
+    /// Agents acts as the connected client that called it, not as one of its own Agents.
+    BindCaller {},
     AuthorizeAgentGrants {
         grants: Vec<agent::AgentScopeGrant>,
     },
@@ -104,6 +108,7 @@ impl KnowledgeAuthority {
             connector_review_actions: None,
             binding_write: Mutex::new(()),
             agent_bindings: Mutex::default(),
+            caller_bindings: Mutex::default(),
             inspection_bindings: Mutex::default(),
             delegation_bindings: Mutex::default(),
             executor_setups: Mutex::default(),
@@ -145,6 +150,10 @@ impl KnowledgeAuthority {
             }
             ScopeRequest::BindAgent { binding } => {
                 self.bind_agent(plugin, binding, semantic, context, &control)?;
+                Ok(json!({"bound":true}))
+            }
+            ScopeRequest::BindCaller {} => {
+                self.bind_caller(plugin, context)?;
                 Ok(json!({"bound":true}))
             }
             ScopeRequest::Current {} => self
@@ -285,6 +294,9 @@ impl KnowledgeAuthority {
             return self.current_delegation(semantic, context, control);
         }
         if let Some(frame) = agent::agent_frame(context) {
+            if self.acts_as_caller(frame, context)? {
+                return self.current_mcp(semantic, context, control);
+            }
             return self.current_agent(frame, semantic, context, control);
         }
         if inspection::inspection_frame(context).is_some() {

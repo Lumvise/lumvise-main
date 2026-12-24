@@ -197,6 +197,15 @@ fn c4_writes_without_a_grant_require_connector_approval() {
 }
 
 fn connected(app: &AppCore) -> (String, PluginInvocationContext) {
+    let (id, context) = connection(app);
+    (
+        id,
+        context.enter_plugin("builtin.knowledge", "create_document"),
+    )
+}
+
+/// A registered connector with one live connection to `/repo`, before it enters any plugin.
+fn connection(app: &AppCore) -> (String, PluginInvocationContext) {
     let control = InvocationControl::sixty_seconds();
     let authority = app.connector_authority();
     let id = authority
@@ -237,9 +246,125 @@ fn connected(app: &AppCore) -> (String, PluginInvocationContext) {
         Some(lumvise_contracts::KNOWLEDGE_MCP_SCOPE.into()),
     )
     .with_scope_epoch(Some(epoch))
-    .with_mcp_origin(origin)
-    .enter_plugin("builtin.knowledge", "create_document");
+    .with_mcp_origin(origin);
     (id, context)
+}
+
+fn scope_request(
+    app: &AppCore,
+    authority: &KnowledgeAuthority,
+    plugin: &str,
+    context: &PluginInvocationContext,
+    operation: &str,
+) -> Result<Value, HostCapabilityError> {
+    authority.invoke(
+        plugin,
+        json!({"operation":operation}),
+        app.semantic.as_ref(),
+        context,
+    )
+}
+
+#[test]
+fn a_shared_task_call_acts_with_the_rights_of_its_own_connection() {
+    let app = AppCore::in_memory().unwrap();
+    // As in the running host: one authority sees every call.
+    let authority = app.connector_authority();
+    seed_scope_project(&app, "/other");
+    let (id, connection) = connection(&app);
+    let call = connection
+        .clone()
+        .enter_plugin("builtin.agents", "check_in");
+    // An Agents frame that declared nothing has no scope, not even its caller's.
+    scope_request(&app, &authority, "builtin.agents", &call, "current").unwrap_err();
+    scope_request(&app, &authority, "builtin.agents", &call, "bind_caller").unwrap();
+    let scope = scope_request(&app, &authority, "builtin.agents", &call, "current").unwrap();
+    assert_eq!(scope["principal_kind"], "mcp");
+    let roots: Vec<_> = scope["project_grants"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|grant| grant["project"]["project_root"].as_str().unwrap())
+        .collect();
+    assert_eq!(roots, ["/repo"]);
+    // The next call of the same connection starts without it.
+    let next = connection.enter_plugin("builtin.agents", "check_in");
+    scope_request(&app, &authority, "builtin.agents", &next, "current").unwrap_err();
+    // Writing the task's Report still needs the connector's own Knowledge approval.
+    let control = InvocationControl::sixty_seconds();
+    let write = |root: &str| {
+        authority.authorize_connector_request(
+            app.semantic.as_ref(),
+            &call,
+            "builtin.knowledge",
+            "create_document",
+            &json!({"project_root":root}),
+            &control,
+        )
+    };
+    let refused = write("/repo").unwrap_err().to_string();
+    assert!(refused.contains("connector_approval_required"), "{refused}");
+    app.decide_connector_knowledge_grant(
+        "/repo",
+        &id,
+        1,
+        ConnectorGrantState::Granted,
+        &FakeNativeMaintainer,
+    )
+    .unwrap();
+    write("/repo").unwrap();
+    write("/other").unwrap_err();
+}
+
+#[test]
+fn only_a_direct_agents_call_of_a_proven_connector_may_act_as_its_caller() {
+    let app = AppCore::in_memory().unwrap();
+    // As in the running host: one authority sees every call.
+    let authority = app.connector_authority();
+    let (_, connection) = connection(&app);
+    let refused = |plugin: &str, context: &PluginInvocationContext| {
+        scope_request(&app, &authority, plugin, context, "bind_caller").is_err()
+    };
+    let direct = connection
+        .clone()
+        .enter_plugin("builtin.agents", "check_in");
+    assert!(refused("builtin.knowledge", &direct));
+    let through_another = connection
+        .clone()
+        .enter_plugin("builtin.assistant", "start_assistant_session")
+        .enter_plugin("builtin.agents", "check_in");
+    assert!(refused("builtin.agents", &through_another));
+    let origin = connection.mcp_origin().unwrap().clone();
+    // A live connection that never proved a connector.
+    app.mcp_session_membership
+        .register_connector("anonymous", "/repo", None)
+        .unwrap();
+    let unproven = connection
+        .clone()
+        .with_route_identity(
+            "anonymous",
+            Some(lumvise_contracts::KNOWLEDGE_MCP_SCOPE.into()),
+        )
+        .with_mcp_origin(PluginMcpOrigin {
+            connector_id: None,
+            connection_id: "anonymous".into(),
+            project_epoch: None,
+        })
+        .enter_plugin("builtin.agents", "check_in");
+    assert!(refused("builtin.agents", &unproven));
+    let foreign = connection
+        .clone()
+        .with_mcp_origin(PluginMcpOrigin {
+            connector_id: Some("somebody-else".into()),
+            ..origin
+        })
+        .enter_plugin("builtin.agents", "check_in");
+    assert!(refused("builtin.agents", &foreign));
+    let agent_run = connection
+        .with_route_identity("connection", Some("agent_run".into()))
+        .enter_plugin("builtin.agents", "check_in");
+    assert!(refused("builtin.agents", &agent_run));
+    assert!(!refused("builtin.agents", &direct));
 }
 
 fn storage_call(

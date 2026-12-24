@@ -1,8 +1,51 @@
 //! Project sharing derives from the host registry, never a model-provided root.
 use super::*;
+use lumvise_contracts::KNOWLEDGE_MCP_SCOPE;
 use sha2::{Digest, Sha256};
+use std::time::Instant;
 
 impl KnowledgeAuthority {
+    /// Lets one direct call of an Agents tool act with exactly the rights of the proven connector
+    /// that made it. Without this step an Agents frame has only the scope of a bound Agent.
+    pub(super) fn bind_caller(
+        &self,
+        plugin: &str,
+        context: &PluginInvocationContext,
+    ) -> Result<(), HostCapabilityError> {
+        let [frame] = context.plugin_chain() else {
+            return Err(unbound(context));
+        };
+        let origin = context.mcp_origin().ok_or_else(|| unbound(context))?;
+        if plugin != AGENTS
+            || frame.plugin_id != AGENTS
+            || context.scope_id() != Some(KNOWLEDGE_MCP_SCOPE)
+            || context.session_id() != Some(origin.connection_id.as_str())
+            || origin.connector_id.is_none()
+            || self.has_agent_binding(frame.binding_id, context)?
+        {
+            return Err(unbound(context));
+        }
+        self.mcp_membership
+            .require_connector(&origin.connection_id, origin.connector_id.as_deref())
+            .map_err(|error| invalid(&json!(origin.connection_id), &error))?;
+        let mut callers = self.caller_bindings.lock().map_err(|_| unbound(context))?;
+        callers.retain(|_, deadline| *deadline > Instant::now());
+        callers.insert(frame.binding_id, context.deadline());
+        Ok(())
+    }
+
+    pub(super) fn acts_as_caller(
+        &self,
+        frame: u64,
+        context: &PluginInvocationContext,
+    ) -> Result<bool, HostCapabilityError> {
+        let callers = self.caller_bindings.lock().map_err(|_| unbound(context))?;
+        Ok(callers
+            .get(&frame)
+            .is_some_and(|deadline| *deadline > Instant::now())
+            && context.scope_id() == Some(KNOWLEDGE_MCP_SCOPE))
+    }
+
     pub(super) fn current_mcp(
         &self,
         semantic: &dyn SemanticPersistence,

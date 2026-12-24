@@ -261,3 +261,90 @@ fn append_stamps_host_fields_and_rejects_caller_supplied_ones() {
     let input = json!({"operation":"append","connector_id":connector,"request":oversized});
     assert!(call(&broker, &assistant_context("from-context"), input).is_err());
 }
+
+/// Adds the registry row that the ingress writes and renews while a connection lives.
+fn register_instance(persistence: &LocalPersistence, connection: &str) {
+    RelationalPersistence::execute(
+        persistence,
+        lumvise_db_core::RelationalOperation::RegisterMcpInstance {
+            instance_id: connection.into(),
+            project_root: "/project".into(),
+            display_name: String::new(),
+            capabilities_json: "[]".into(),
+            control_channel_json: None,
+        },
+        &InvocationControl::sixty_seconds(),
+    )
+    .expect("register connection");
+}
+
+fn identity(
+    broker: &AppCoreHostCapabilityBroker,
+    plugin: &str,
+    context: &PluginInvocationContext,
+) -> Result<Value, HostCapabilityError> {
+    broker.invoke_controlled(
+        request(plugin, CAPABILITY, json!({"operation":"identity"})),
+        context,
+    )
+}
+
+#[test]
+fn identity_names_the_proven_caller_and_only_live_connections() {
+    let persistence = Arc::new(LocalPersistence::in_memory().expect("in-memory persistence"));
+    let broker = AppCoreHostCapabilityBroker::new(persistence.clone(), persistence.clone());
+    let codex = connect(&broker, 'a', "codex", "conn-a");
+    connect(&broker, 'b', "claude-code", "conn-b");
+    // This one is bound but its registry row expired, so it gave no recent sign of life.
+    connect(&broker, 'c', "cursor", "conn-silent");
+    register_instance(&persistence, "conn-a");
+    register_instance(&persistence, "conn-b");
+    let as_codex = connector_context(Some(&codex), "conn-a");
+
+    let caller = identity(&broker, "builtin.agents", &as_codex).expect("caller identity");
+    assert_eq!(caller["connector_id"], codex);
+    assert_eq!(caller["display_name"], "codex");
+    assert_eq!(caller["connection_id"], "conn-a");
+    let live = |caller: &Value| {
+        let mut live: Vec<String> =
+            serde_json::from_value(caller["live_connections"].clone()).unwrap();
+        live.sort();
+        live
+    };
+    assert_eq!(live(&caller), ["conn-a", "conn-b"]);
+
+    let membership = &broker.knowledge_authority.mcp_membership;
+    membership
+        .heartbeat("conn-b", "/project", "unavailable")
+        .expect("goodbye");
+    let caller = identity(&broker, "builtin.agents", &as_codex).expect("caller identity");
+    assert_eq!(live(&caller), ["conn-a"]);
+}
+
+#[test]
+fn identity_refuses_unproven_callers_and_other_plugins() {
+    let broker = broker();
+    let codex = connect(&broker, 'a', "codex", "conn-a");
+    connect(&broker, 'b', "claude-code", "conn-b");
+    for unproven in [
+        context(),
+        connector_context(None, "conn-a"),
+        connector_context(Some(&codex), "conn-b"),
+    ] {
+        let error = identity(&broker, "builtin.agents", &unproven).unwrap_err();
+        assert!(error.to_string().contains("connector_request_denied"));
+    }
+    let as_codex = connector_context(Some(&codex), "conn-a");
+    let error = identity(&broker, ASSISTANT, &as_codex).unwrap_err();
+    assert!(error.to_string().contains("connector_request_denied"));
+    let listed = broker.invoke_controlled(
+        request("builtin.agents", CAPABILITY, json!({"operation":"list"})),
+        &as_codex,
+    );
+    assert!(
+        listed
+            .unwrap_err()
+            .to_string()
+            .contains("connector_request_denied")
+    );
+}

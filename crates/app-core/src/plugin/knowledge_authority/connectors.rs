@@ -68,7 +68,7 @@ impl KnowledgeAuthority {
         self.connector_identity(&credential_identity(credential)?, control)
     }
 
-    fn connector_identity(
+    pub(super) fn connector_identity(
         &self,
         id: &str,
         control: &InvocationControl,

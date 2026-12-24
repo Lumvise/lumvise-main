@@ -6,8 +6,6 @@ use std::time::Instant;
 mod grants;
 mod run_provenance;
 
-const AGENTS: &str = "builtin.agents";
-
 #[cfg(test)]
 mod tests;
 
@@ -123,10 +121,23 @@ impl KnowledgeAuthority {
         self.preserve_agent_purpose(&mut evidence, context)?;
         self.reuse_run_observation(&mut evidence, context)?;
         let frame = trusted_frame(plugin, &evidence, context)?;
+        // One frame acts either as an Agent or as its caller, never as both.
+        if self.acts_as_caller(frame, context)? {
+            return Err(unbound(context));
+        }
         self.check_agent_evidence(&evidence, control)?;
         let grants = self.agent_grants(&evidence, semantic, context, control)?;
         let sources = self.binding_sources(&evidence, &grants, semantic, context, control)?;
         self.install_agent_binding(frame, evidence, sources, context)
+    }
+
+    pub(super) fn has_agent_binding(
+        &self,
+        frame: u64,
+        context: &PluginInvocationContext,
+    ) -> Result<bool, HostCapabilityError> {
+        let bindings = self.agent_bindings.lock().map_err(|_| unbound(context))?;
+        Ok(bindings.contains_key(&frame))
     }
 
     fn install_agent_binding(

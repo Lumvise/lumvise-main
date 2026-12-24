@@ -1,9 +1,11 @@
 //! Assistant-to-connector request ledger. The Assistant appends requests under its
 //! live session; only the addressed connector can list or resolve them. Requests
 //! are data for the connector to decide on, never commands the host executes.
-use super::{ASSISTANT, KnowledgeAuthority, invalid, storage};
+//! Agents reads the proven identity of its caller here, to decide who holds a task step.
+use super::{AGENTS, ASSISTANT, KnowledgeAuthority, invalid, storage};
 use crate::plugin::host_capability_catalog::CONNECTOR_REQUEST_CAPABILITY;
 use lumvise_contracts::ConnectorIdentity;
+use lumvise_db_core::{RelationalOperation, RelationalResult};
 use lumvise_plugin_runtime::{HostCapabilityError, PluginInvocationContext};
 use lumvise_resource_routing::InvocationControl;
 use serde::{Deserialize, Serialize};
@@ -18,6 +20,8 @@ const ASSISTANT_REQUEST_ORIGIN: &str = "assistant_request";
 #[derive(Deserialize)]
 #[serde(tag = "operation", rename_all = "snake_case", deny_unknown_fields)]
 enum ConnectorRequestOperation {
+    /// Who calls, as proven by the transport, and which connections are live.
+    Identity {},
     Connectors {},
     Append {
         connector_id: String,
@@ -86,15 +90,20 @@ impl KnowledgeAuthority {
                 request_error(
                     "connector_request_invalid",
                     format!(
-                        "invalid input `{input}`; expected connectors, append, list, or resolve"
+                        "invalid input `{input}`; expected identity, connectors, append, list, or resolve"
                     ),
                 )
             })?;
-        if plugin != ASSISTANT {
-            return Err(denied(plugin, "builtin.assistant invocation"));
+        let owner = match operation {
+            ConnectorRequestOperation::Identity {} => AGENTS,
+            _ => ASSISTANT,
+        };
+        if plugin != owner {
+            return Err(denied(plugin, &format!("{owner} invocation")));
         }
         storage::ensure(self.relational.as_ref(), &control)?;
         match operation {
+            ConnectorRequestOperation::Identity {} => self.caller_identity(context, &control),
             ConnectorRequestOperation::Connectors {} => {
                 self.live_assistant_session(context, &control)?;
                 self.list_connectors(&control)
@@ -128,6 +137,44 @@ impl KnowledgeAuthority {
                     &control,
                 )
             }
+        }
+    }
+
+    fn caller_identity(
+        &self,
+        context: &PluginInvocationContext,
+        control: &InvocationControl,
+    ) -> Result<Value, HostCapabilityError> {
+        let connector = self.connector_identity(&self.origin_connector(context)?, control)?;
+        let connection = context.mcp_origin().map(|origin| &origin.connection_id);
+        Ok(json!({
+            "connector_id": connector.connector_id,
+            "display_name": connector.display_name,
+            "connection_id": connection,
+            "live_connections": self.live_connections(control)?,
+        }))
+    }
+
+    /// Connections with a recent sign of life that did not say goodbye.
+    fn live_connections(
+        &self,
+        control: &InvocationControl,
+    ) -> Result<Vec<String>, HostCapabilityError> {
+        let unavailable = |error: String| request_error("connector_registry_unavailable", error);
+        let bound = self.mcp_membership.roots().map_err(unavailable)?;
+        match self
+            .relational
+            .execute(RelationalOperation::ActiveMcpInstances, control)
+        {
+            Ok(RelationalResult::McpInstances(instances)) => Ok(instances
+                .into_iter()
+                .map(|instance| instance.instance_id)
+                .filter(|id| bound.get(id).is_some_and(Option::is_some))
+                .collect()),
+            Ok(other) => Err(unavailable(format!(
+                "active connections `{other:?}`; expected MCP instances"
+            ))),
+            Err(error) => Err(unavailable(error.to_string())),
         }
     }
 

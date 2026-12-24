@@ -156,6 +156,45 @@ fn agent_management_keeps_origin_rights_and_rejects_foreign_grant_assignment() {
     assert!(assign("/p").is_err());
 }
 
+#[test]
+fn one_call_acts_either_as_an_agent_or_as_its_caller() {
+    let fixture = AuthorityFixture::new();
+    fixture.seed_project("/p");
+    let connection = fixture.mcp_invocation("connection", "/p");
+    fixture
+        .authority
+        .mcp_membership
+        .register_connector("connection", "/p", Some("connector"))
+        .unwrap();
+    let connection = connection.with_mcp_origin(lumvise_plugin_runtime::PluginMcpOrigin {
+        connector_id: Some("connector".into()),
+        connection_id: "connection".into(),
+        project_epoch: None,
+    });
+    let bind_caller = |context: &PluginInvocationContext| {
+        fixture.authority.invoke(
+            "builtin.agents",
+            json!({"operation":"bind_caller"}),
+            fixture.persistence.as_ref(),
+            context,
+        )
+    };
+    let as_agent = connection
+        .clone()
+        .enter_plugin("builtin.agents", "run_agent");
+    fixture
+        .bind_agent_owner(&as_agent, "owner_control")
+        .unwrap();
+    assert!(bind_caller(&as_agent).is_err());
+    let as_caller = connection.enter_plugin("builtin.agents", "check_in");
+    bind_caller(&as_caller).unwrap();
+    assert!(
+        fixture
+            .bind_agent_owner(&as_caller, "owner_control")
+            .is_err()
+    );
+}
+
 fn invocation(session: &str, epoch: u64) -> PluginInvocationContext {
     PluginInvocationContext::new(
         "request",

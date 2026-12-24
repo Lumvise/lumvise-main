@@ -71,7 +71,7 @@ impl HostCapabilityDefinition {
 
 const HOST_CAPABILITIES: [HostCapabilityDefinition; 27] = [
     HostCapabilityDefinition {
-        minor: 4,
+        minor: 5,
         ..capability(
             super::knowledge_authority::CAPABILITY,
             HostCapabilityRoute::KnowledgeAuthority,
@@ -101,10 +101,13 @@ const HOST_CAPABILITIES: [HostCapabilityDefinition; 27] = [
         PLUGIN_INVOKE_CAPABILITY,
         HostCapabilityRoute::PluginInvokeAuthorization,
     ),
-    capability(
-        CONNECTOR_REQUEST_CAPABILITY,
-        HostCapabilityRoute::ConnectorRequest,
-    ),
+    HostCapabilityDefinition {
+        minor: 1,
+        ..capability(
+            CONNECTOR_REQUEST_CAPABILITY,
+            HostCapabilityRoute::ConnectorRequest,
+        )
+    },
     capability(FRONTEND_ACTION, HostCapabilityRoute::Services),
     capability(FRONTEND_CANVAS, HostCapabilityRoute::Services),
     capability(NEURAL_LLM, HostCapabilityRoute::Services),
