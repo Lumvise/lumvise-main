@@ -100,10 +100,9 @@ pub(super) fn bounded_changed_paths(
 
 pub(super) fn outdated_callers(
     batch: &IndexBatchRequest,
-    paths: &[CheckpointPath],
+    accepted: &BTreeMap<String, String>,
     connections: &[lumvise_db_core::SemanticRevisionConnection],
 ) -> std::collections::BTreeSet<String> {
-    let accepted: BTreeMap<_, _> = paths.iter().flat_map(|path| &path.elements).collect();
     let owners: BTreeMap<_, _> = batch
         .semantic_elements
         .iter()
@@ -128,9 +127,8 @@ pub(super) fn outdated_callers(
             let target = edge.target_element_id.as_ref()?;
             let source = accepted
                 .get(&edge.source_element_id)
-                .copied()
                 .unwrap_or(&edge.source_element_id);
-            let target = accepted.get(target).copied().unwrap_or(target);
+            let target = accepted.get(target).unwrap_or(target);
             (!previous.contains(&(
                 source,
                 target,

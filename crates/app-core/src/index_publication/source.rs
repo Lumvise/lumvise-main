@@ -264,13 +264,21 @@ impl IndexSourceCheckout {
                 "the unchanged checkout checkpoint and unavailable source records captured before parsing",
             ));
         }
-        // Loaded only here: idle rounds never compare it, and it decodes one row per source file.
+        // Loaded only here: idle rounds never compare it. The rows of a large project take
+        // seconds to decode, so a partial scan reads only those of the paths it names.
         // The token above and the generation check in `establish_base` bracket this read.
-        let accepted = if before.generation.is_some() {
-            self.journal.inventory(control)?
+        let named = projected
+            .iter()
+            .chain(&batch.removed_paths)
+            .map(String::as_str)
+            .collect();
+        let (paths, complete) = if before.generation.is_some() {
+            self.journal
+                .checkpoint_paths((!full).then_some(&named), control)?
         } else {
-            vec![]
+            (vec![], true)
         };
+        let accepted: Vec<_> = paths.iter().map(|path| path.digest.clone()).collect();
         let retained: Vec<_> = accepted
             .iter()
             .filter(|previous| {
@@ -299,7 +307,7 @@ impl IndexSourceCheckout {
         changed.retain(|path| !protected.contains(path.as_str()));
         let mut callers = source_projection::affected_callers(&batch, &changed);
         if !whole && before.invalidated_paths.is_empty() && recovery.is_none() {
-            callers.extend(self.outdated_callers(&batch, control)?);
+            callers.extend(self.outdated_callers(&batch, &paths, complete, control)?);
             callers.retain(|path| !protected.contains(path.as_str()));
             changed = source_projection::bounded_changed_paths(&batch, &changed, &callers);
         } else {
@@ -566,14 +574,41 @@ impl IndexSourceCheckout {
         Ok(())
     }
 
+    /// `complete` tells that `paths` holds every row, so an unknown target is a new element.
     fn outdated_callers(
         &self,
         batch: &IndexBatchRequest,
+        paths: &[CheckpointPath],
+        complete: bool,
         control: &InvocationControl,
     ) -> Result<BTreeSet<String>> {
-        let paths = self.journal.rows.scan::<CheckpointPath>("path/", control)?;
+        let mut accepted: BTreeMap<String, String> = paths
+            .iter()
+            .flat_map(|path| path.elements.clone())
+            .collect();
+        if !complete {
+            for target in batch
+                .semantic_relationships
+                .iter()
+                .filter_map(|edge| edge.target_element_id.as_ref())
+                .collect::<BTreeSet<_>>()
+            {
+                if !accepted.contains_key(target) {
+                    if let Some(id) = self.journal.accepted_element(target, control)? {
+                        accepted.insert(target.clone(), id);
+                    }
+                }
+            }
+        }
+        // A connection is stored with the path of its source, so other paths hold none of these.
+        let sources: BTreeSet<_> = batch
+            .semantic_elements
+            .iter()
+            .map(|element| &element.path)
+            .collect();
         let connections = paths
             .iter()
+            .filter(|path| sources.contains(&path.digest.path))
             .flat_map(|path| path.connections.keys().cloned())
             .collect::<BTreeSet<_>>()
             .into_iter()
@@ -583,7 +618,7 @@ impl IndexSourceCheckout {
             .acknowledged_connections(&connections, control)?;
         Ok(source_projection::outdated_callers(
             batch,
-            &paths,
+            &accepted,
             &connections,
         ))
     }

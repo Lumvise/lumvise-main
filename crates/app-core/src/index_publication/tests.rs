@@ -28,6 +28,28 @@ fn multiple_checkpoint_scopes_deduplicate_exact_paths_and_ignore_unknown_paths()
     assert_eq!(paths[0].digest.path, source_path("a"));
 }
 
+#[test]
+fn few_and_many_scopes_select_a_directory_with_everything_below_it() {
+    let fixture = CheckoutFixture::new();
+    let journal = fixture.bootstrap();
+    let paths_in = |scope: &str, unknown: usize| -> Vec<String> {
+        let mut replace_paths = vec![scope.to_owned()];
+        replace_paths.extend((0..unknown).map(|index| format!("unseen-{index}")));
+        let partition = SemanticPartition {
+            project_root: ROOT.into(),
+            provider_instance_id: Some(PROVIDER.into()),
+            replace_paths,
+        };
+        let paths = journal.paths_in_partition(&partition, &control()).unwrap();
+        paths.into_iter().map(|path| path.digest.path).collect()
+    };
+    // Few scopes are read one by one, many from a single read of every row.
+    for unknown in [0, 100] {
+        assert_eq!(paths_in("src", unknown), ["src", "src/a.rs", "src/b.rs"]);
+        assert!(paths_in("src/a", unknown).is_empty());
+    }
+}
+
 const ROOT: &str = "/shared-index";
 const PROVIDER: &str = "source-index";
 

@@ -8,6 +8,9 @@ use lumvise_db_core::{
 };
 use std::collections::{BTreeMap, BTreeSet};
 
+/// Beyond this many paths, one paged read of all rows beats a storage round trip for each.
+const SINGLE_READ_LIMIT: usize = 64;
+
 impl IndexPublicationJournal {
     /// Establishes a new checkout from an empty source or matching indexed file inventory.
     /// Example: call once after scanning; later calls preserve offline edits and pending work.
@@ -152,6 +155,7 @@ impl IndexPublicationJournal {
 
     /// Returns acknowledged digests for restart comparison; parser caches remain volatile.
     /// Example: publish only paths whose source or projection digest changed.
+    #[cfg(test)]
     pub(crate) fn inventory(&self, control: &InvocationControl) -> Result<Vec<IndexPathDigest>> {
         self.header(control)?;
         Ok(self
@@ -179,54 +183,54 @@ impl IndexPublicationJournal {
         partition: &SemanticPartition,
         control: &InvocationControl,
     ) -> Result<Vec<CheckpointPath>> {
-        if partition.replace_paths.len() > 1 {
-            return self.paths_in_multiple_scopes(partition, control);
+        if partition.replace_paths.is_empty() {
+            return self.rows.scan("path/", control);
         }
         let mut paths = BTreeMap::new();
-        for prefix in partition
-            .replace_paths
-            .iter()
-            .map(String::as_str)
-            .chain(partition.replace_paths.is_empty().then_some(""))
-        {
-            for path in self
-                .rows
-                .scan::<CheckpointPath>(&storage::path_key(prefix), control)?
-            {
-                if partition.contains_path(&path.digest.path) {
+        if partition.replace_paths.len() <= SINGLE_READ_LIMIT {
+            for scope in &partition.replace_paths {
+                let below = format!("{}/", storage::path_key(scope.trim_end_matches('/')));
+                let below = self.rows.scan::<CheckpointPath>(&below, control)?;
+                let exact = self.rows.get(&storage::path_key(scope), control)?;
+                for path in exact.into_iter().chain(below) {
                     paths.insert(path.digest.path.clone(), path);
                 }
             }
+            return Ok(paths.into_values().collect());
         }
-        Ok(paths.into_values().collect())
-    }
-
-    fn paths_in_multiple_scopes(
-        &self,
-        partition: &SemanticPartition,
-        control: &InvocationControl,
-    ) -> Result<Vec<CheckpointPath>> {
-        // One paged inventory avoids a storage round trip for every changed file.
         let inventory: BTreeMap<String, CheckpointPath> = self
             .rows
             .scan::<CheckpointPath>("path/", control)?
             .into_iter()
             .map(|path| (path.digest.path.clone(), path))
             .collect();
-        let mut selected = BTreeMap::new();
         for scope in &partition.replace_paths {
-            if let Some(path) = inventory.get(scope) {
-                selected.insert(scope.clone(), path.clone());
-            }
             let prefix = format!("{}/", scope.trim_end_matches('/'));
-            for (name, path) in inventory
+            let below = inventory
                 .range(prefix.clone()..)
-                .take_while(|(name, _)| name.starts_with(&prefix))
-            {
-                selected.insert(name.clone(), path.clone());
+                .take_while(|(name, _)| name.starts_with(&prefix));
+            for (name, path) in inventory.get_key_value(scope).into_iter().chain(below) {
+                paths.insert(name.clone(), path.clone());
             }
         }
-        Ok(selected.into_values().collect())
+        Ok(paths.into_values().collect())
+    }
+
+    /// The rows of exactly these source paths, or every row when there are too many to read
+    /// one by one; the flag tells which.
+    pub(super) fn checkpoint_paths(
+        &self,
+        names: Option<&BTreeSet<&str>>,
+        control: &InvocationControl,
+    ) -> Result<(Vec<CheckpointPath>, bool)> {
+        let Some(names) = names.filter(|names| names.len() <= SINGLE_READ_LIMIT) else {
+            return Ok((self.rows.scan("path/", control)?, true));
+        };
+        let mut paths = Vec::new();
+        for name in names {
+            paths.extend(self.rows.get(&storage::path_key(name), control)?);
+        }
+        Ok((paths, false))
     }
 
     pub(super) fn validate_partition(&self, partition: &SemanticPartition) -> Result<()> {
