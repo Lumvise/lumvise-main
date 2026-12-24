@@ -910,11 +910,14 @@ fn assert_extended_exports(system: &PluginSystem, broker: &MemoryStorageBroker) 
     let first_events = invoke_value(system, HTTP_EVENTS_EXPORT_ID, first_poll);
     assert_eq!(first_events["events"].as_array().map(Vec::len), Some(2));
     assert_eq!(first_events["events"][0]["data"]["sourceId"], "/project");
-    assert_eq!(first_events["next_cursor"], "3:artifact-2");
+    assert_eq!(first_events["events"][1]["data"]["entityId"], "artifact-2");
+    assert_eq!(first_events["next_cursor"], first_events["events"][1]["id"]);
     assert_eq!(first_events["done"], false);
     let mut second_poll = get_input;
     second_poll["cursor"] = first_events["next_cursor"].clone();
     second_poll["max_events"] = serde_json::json!(2);
     let second_events = invoke_value(system, HTTP_EVENTS_EXPORT_ID, second_poll);
-    assert!(second_events["events"].is_array());
+    // The rest of the page's own batch comes before the next one.
+    assert_eq!(second_events["events"][0]["data"]["entityId"], "artifact-3");
+    assert_eq!(second_events["events"][1]["data"]["entityId"], "element-a");
 }

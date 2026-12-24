@@ -43,9 +43,12 @@ pub(crate) fn storage_change(
             StorageTriggerDisposition::Upserted => "upserted",
             StorageTriggerDisposition::Removal => "removal",
         };
+        // Row key and reader cursor in one: padded so text order is revision order, and with a
+        // letter in front so rows from before the padding sort as older.
+        let change_id = format!("r{:019}:{}", request.target_revision, changed.entity_id);
         let event = json!({
             "type": "knowledge.changed",
-            "changeId": format!("{}:{}", request.target_revision, changed.entity_id),
+            "changeId": change_id,
             "eventKind": format!("{}.{}", changed.entity_kind, disposition),
             "entityKind": changed.entity_kind,
             "entityId": changed.entity_id,
@@ -53,10 +56,7 @@ pub(crate) fn storage_change(
             "triggerId": trigger_id,
             "occurredAt": Utc::now().to_rfc3339()
         });
-        rows.push((
-            format!("{}:{}", request.target_revision, event["entityId"]),
-            event,
-        ));
+        rows.push((change_id, event));
     }
     // The host accepts at most 500 rows per storage.plugin mutation.
     const LIVE_EVENT_MUTATION_CHUNK_SIZE: usize = 500;
