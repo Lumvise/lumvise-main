@@ -7,6 +7,10 @@ use grafeo::{Config, GrafeoDB};
 use std::fs::{self, File};
 use std::path::{Path, PathBuf};
 
+mod block_copy;
+
+const STAGING_PREFIX: &str = ".lumvise-graph-compaction-";
+const ORIGINAL_BACKUP: &str = "original.grafeo";
 const GRAPH_FREE_PERCENT_THRESHOLD: u64 = 30;
 pub(in crate::local) const GRAPH_COPY_MARGIN_BYTES: u64 = 256 * 1024 * 1024;
 
@@ -117,6 +121,12 @@ pub(in crate::local) fn compact_graph_on_startup(
     config: &Config,
     environment: &impl StartupCheckpointEnvironment,
 ) -> Result<GrafeoDB> {
+    if let Err(error) = graph
+        .file_manager()
+        .map_or(Ok(()), |file| remove_interrupted_copies(file.path()))
+    {
+        tracing::warn!(target: "db-core::startup", event = "graph_compaction_cleanup_failed", %error);
+    }
     match prepare_packed_copy(&graph, environment) {
         Ok(Some(copy)) => install_packed_copy(graph, config, copy, environment),
         Ok(None) => Ok(graph),
@@ -125,6 +135,33 @@ pub(in crate::local) fn compact_graph_on_startup(
             Ok(graph)
         }
     }
+}
+
+/// Staging folders carry the graph's file name, so the startup lock proves nobody else uses them.
+fn staging_prefix(graph_path: &Path) -> String {
+    let name = graph_path.file_name().unwrap_or_default();
+    format!("{STAGING_PREFIX}{}-", name.to_string_lossy())
+}
+
+/// Removes copies that a killed start left behind. A folder that still holds the original
+/// stays: after a failed rollback it is the only intact graph.
+fn remove_interrupted_copies(graph_path: &Path) -> Result<()> {
+    let prefix = staging_prefix(graph_path);
+    for entry in fs::read_dir(parent_directory(graph_path))? {
+        let entry = entry?;
+        if !entry.file_name().to_string_lossy().starts_with(&prefix) || !entry.file_type()?.is_dir()
+        {
+            continue;
+        }
+        let path = entry.path();
+        if path.join(ORIGINAL_BACKUP).try_exists()? {
+            tracing::warn!(target: "db-core::startup", event = "graph_compaction_backup_kept", backup = %path.display());
+            continue;
+        }
+        fs::remove_dir_all(&path)?;
+        tracing::info!(target: "db-core::startup", event = "graph_compaction_leftover_removed", path = %path.display());
+    }
+    Ok(())
 }
 
 fn prepare_packed_copy(
@@ -188,10 +225,10 @@ fn stage_packed_copy(
         .file_manager()
         .ok_or_else(|| DbError::invalid_value("None", "persistent Grafeo file manager"))?;
     let directory = tempfile::Builder::new()
-        .prefix(".lumvise-graph-compaction-")
+        .prefix(&staging_prefix(file.path()))
         .tempdir_in(parent_directory(file.path()))?;
     let packed_path = directory.path().join("packed.grafeo");
-    graph.save(&packed_path).map_err(graph_error)?;
+    block_copy::copy_blocks(&file, &packed_path)?;
     fs::set_permissions(&packed_path, fs::metadata(file.path())?.permissions())?;
     File::options().write(true).open(&packed_path)?.sync_all()?;
     #[cfg(test)]
@@ -285,7 +322,7 @@ fn swap_packed_copy(
     }
     fs::hard_link(
         &copy.original_path,
-        copy.directory.path().join("original.grafeo"),
+        copy.directory.path().join(ORIGINAL_BACKUP),
     )?;
     sync_directory(copy.directory.path())?;
     sync_directory(parent_directory(&copy.original_path))?;
@@ -309,7 +346,7 @@ fn restore_original(copy: &PackedGraphCopy, swapped: bool) -> Result<()> {
         fs::rename(&copy.wal_path, copy.directory.path().join("rejected.wal"))?;
     }
     fs::rename(
-        copy.directory.path().join("original.grafeo"),
+        copy.directory.path().join(ORIGINAL_BACKUP),
         &copy.original_path,
     )?;
     sync_directory(parent_directory(&copy.original_path))

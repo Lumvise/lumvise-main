@@ -5,6 +5,8 @@ use crate::{
     LocalPersistence, SemanticElement, SemanticOperation, SemanticPersistence,
     SemanticRelationship, SemanticResult,
 };
+use grafeo_common::storage::SectionType;
+use grafeo_storage::file::GrafeoFileManager;
 use lumvise_resource_routing::InvocationControl;
 use serde_json::json;
 
@@ -271,6 +273,86 @@ fn post_rename_failure_restores_original_before_returning() {
     drop(graph);
     assert_semantic_reads(&LocalPersistence::open(&fixture.database_path).unwrap());
     fixture.assert_no_staging_files();
+}
+
+#[test]
+fn startup_removes_only_its_own_interrupted_copies() {
+    let fixture = CompactionFixture::new();
+    let staging = |name: &str, file: &str| {
+        let folder = fixture.directory.path().join(name);
+        fs::create_dir(&folder).unwrap();
+        fs::write(folder.join(file), "left behind").unwrap();
+        folder
+    };
+    let own = staging_prefix(&fixture.graph_path);
+    let interrupted = staging(&format!("{own}a"), "packed.grafeo");
+    let backup = staging(&format!("{own}b"), ORIGINAL_BACKUP);
+    let other = staging(
+        &format!("{}c", staging_prefix(Path::new("other.grafeo"))),
+        "packed.grafeo",
+    );
+
+    // Nothing is packed here: the cleanup does not depend on packing.
+    let config = fixture.graph_config();
+    let graph = GrafeoDB::with_config(config.clone()).unwrap();
+    drop(compact_graph_on_startup(graph, &config, &FixedDiskSpace(0)).unwrap());
+
+    assert!(!interrupted.exists());
+    assert!(backup.join(ORIGINAL_BACKUP).exists());
+    assert!(other.exists());
+}
+
+/// Every stored block's section and bytes.
+fn stored_blocks(file: &GrafeoFileManager) -> Vec<(SectionType, Vec<u8>)> {
+    file.read_image(|image| {
+        let mut blocks = Vec::new();
+        for kind in (0..=u8::MAX).filter_map(SectionType::from_u8) {
+            if let Some(source) = image.section_source(kind) {
+                for index in 0..source.chunks().len() {
+                    blocks.push((kind, source.fetch(index)?.to_vec()));
+                }
+            }
+        }
+        Ok(blocks)
+    })
+    .unwrap()
+}
+
+#[test]
+fn block_copy_keeps_every_block_and_leaves_out_free_space() {
+    let fixture = CompactionFixture::new();
+    fixture.churn();
+    let packed_path = fixture.directory.path().join("packed.grafeo");
+    let original = GrafeoFileManager::open_read_only(&fixture.graph_path, None).unwrap();
+    block_copy::copy_blocks(&original, &packed_path).unwrap();
+
+    let packed = GrafeoFileManager::open_read_only(&packed_path, None).unwrap();
+    assert!(packed.file_size().unwrap() * 10 < original.file_size().unwrap() * 8);
+    assert!(
+        stored_blocks(&packed) == stored_blocks(&original),
+        "blocks differ"
+    );
+}
+
+#[test]
+fn a_damaged_block_is_never_copied_as_a_sound_one() {
+    let fixture = CompactionFixture::new();
+    fixture.churn();
+    let original = GrafeoFileManager::open_read_only(&fixture.graph_path, None).unwrap();
+    let offset = original
+        .read_image(|image| {
+            let source = image.section_source(SectionType::LpgStore).unwrap();
+            Ok(source.place(source.chunks().len() - 1).unwrap().offset)
+        })
+        .unwrap();
+    drop(original);
+    let mut bytes = fs::read(&fixture.graph_path).unwrap();
+    bytes[usize::try_from(offset).unwrap()] ^= 0xFF;
+    fs::write(&fixture.graph_path, bytes).unwrap();
+
+    let original = GrafeoFileManager::open_read_only(&fixture.graph_path, None).unwrap();
+    let packed_path = fixture.directory.path().join("packed.grafeo");
+    assert!(block_copy::copy_blocks(&original, &packed_path).is_err());
 }
 
 #[test]

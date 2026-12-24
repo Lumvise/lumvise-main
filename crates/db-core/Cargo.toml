@@ -14,6 +14,7 @@ chrono.workspace = true
 grafeo = { version = "=0.6.4", default-features = false, features = ["storage"] }
 grafeo-common = "=0.6.4"
 grafeo-core = { version = "=0.6.4", default-features = false, features = ["lpg", "vector-index"] }
+grafeo-storage = { version = "=0.6.4", default-features = false, features = ["grafeo-file"] }
 metrics.workspace = true
 lumvise-resource-routing.workspace = true
 rusqlite.workspace = true
@@ -39,4 +40,3 @@ windows-sys.workspace = true
 [dev-dependencies]
 grafeo-common = { version = "=0.6.4", features = ["testing-crash-injection"] }
 grafeo-engine = { version = "=0.6.4", default-features = false, features = ["lpg"] }
-grafeo-storage = { version = "=0.6.4", default-features = false, features = ["wal"] }
