@@ -761,6 +761,57 @@ fn broken_membership_history_never_silently_selects_different_content() {
     assert!(delta.apply_to(None).is_err());
 }
 
+/// A project of ordinary size, saved often: every version removes one element and adds another.
+#[test]
+fn a_long_history_is_read_without_copying_the_project_per_version() {
+    const ELEMENTS: i64 = 30_000;
+    const VERSIONS: i64 = 4_000;
+    let member = |index: i64| SemanticRecordRef::element(&format!("{index:06}"));
+    let mut project = ProjectFixture::new();
+    project.initial();
+    let mut first = project.state.selection("working").unwrap().clone();
+    first.records = (0..ELEMENTS).map(member).collect();
+    let head_at = |generation: i64| {
+        let mut head = first.clone();
+        head.selection.generation = generation;
+        head.records = (generation - 1..ELEMENTS + generation - 1)
+            .map(member)
+            .collect();
+        head
+    };
+    let seed = SemanticRevisionSelectionDelta::between(None, &first, project.state.commit_version);
+    project.state.selection_history = std::iter::once(seed.clone())
+        .chain((2..=VERSIONS).map(|generation| {
+            let mut selection = seed.selection.clone();
+            selection.generation = generation;
+            SemanticRevisionSelectionDelta {
+                selection,
+                previous_generation: generation - 1,
+                commit_version: seed.commit_version,
+                added_records: vec![member(ELEMENTS + generation - 2)],
+                removed_records: vec![member(generation - 2)],
+                added_connection_ids: vec![],
+                removed_connection_ids: vec![],
+            }
+        }))
+        .collect();
+    let started = std::time::Instant::now();
+    let read = |state: &SemanticRevisionState, generation| {
+        state.selection_at_generation("working", generation)
+    };
+    for generation in [1, 2, VERSIONS] {
+        assert_eq!(
+            read(&project.state, generation).unwrap(),
+            Some(head_at(generation))
+        );
+    }
+    let elapsed = started.elapsed();
+    assert!(elapsed.as_secs() < 3, "read three versions in {elapsed:?}");
+    assert_eq!(read(&project.state, VERSIONS + 1).unwrap(), None);
+    project.state.selection_history.remove(500);
+    assert!(read(&project.state, VERSIONS).is_err());
+}
+
 #[test]
 fn scoped_artifact_basis_changes_only_its_memberships_and_requires_exact_coverage() {
     let mut project = ProjectFixture::new();

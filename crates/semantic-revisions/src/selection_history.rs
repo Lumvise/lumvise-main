@@ -75,11 +75,27 @@ impl SemanticRevisionState {
             })
             .collect::<Vec<_>>();
         history.sort_by_key(|delta| delta.selection.generation);
-        let mut selected = None;
-        for delta in history {
-            selected = Some(delta.apply_to(selected.as_ref())?);
+        // One membership changes in place: a copy per generation costs versions times project size.
+        let (mut records, mut connections) = (BTreeSet::new(), BTreeSet::new());
+        let mut reached = 0;
+        for delta in &history {
+            validate_generation(reached, delta)?;
+            reached = delta.selection.generation;
+            change_membership(&mut records, &delta.added_records, &delta.removed_records)?;
+            change_membership(
+                &mut connections,
+                &delta.added_connection_ids,
+                &delta.removed_connection_ids,
+            )?;
         }
-        Ok(selected.filter(|head| head.selection.generation == generation))
+        Ok(history
+            .last()
+            .filter(|_| reached == generation)
+            .map(|delta| SemanticRevisionSelectionState {
+                selection: delta.selection.clone(),
+                records: records.into_iter().cloned().collect(),
+                connection_ids: connections.into_iter().cloned().collect(),
+            }))
     }
 
     /// Finds indexed clean source content instead of minting another revision of an old checkout.
@@ -125,15 +141,23 @@ fn changed_membership<T: Ord + Clone + std::fmt::Debug>(
     added: &[T],
     removed: &[T],
 ) -> SemanticRevisionResult<Vec<T>> {
-    let mut members = previous.iter().cloned().collect::<BTreeSet<_>>();
+    let mut members = previous.iter().collect::<BTreeSet<_>>();
+    change_membership(&mut members, added, removed)?;
+    Ok(members.into_iter().cloned().collect())
+}
+
+fn change_membership<'a, T: Ord + std::fmt::Debug>(
+    members: &mut BTreeSet<&'a T>,
+    added: &'a [T],
+    removed: &[T],
+) -> SemanticRevisionResult<()> {
     for member in removed {
         validate_membership_change(member, members.remove(member), false)?;
     }
     for member in added {
-        let absent = members.insert(member.clone());
-        validate_membership_change(member, !absent, true)?;
+        validate_membership_change(member, !members.insert(member), true)?;
     }
-    Ok(members.into_iter().collect())
+    Ok(())
 }
 
 pub(crate) fn validate_generation(

@@ -37,11 +37,8 @@ pub(crate) fn plugin_mcp_bridge_response(
     if !request.path.starts_with(BRIDGE_ROUTE_PREFIX) {
         return None;
     }
-    if is_authenticated_bridge_request(app, request).is_err() {
-        return Some(error_response(
-            "401 Unauthorized",
-            "invalid or missing runtime bridge credential",
-        ));
+    if let Err(response) = require_bridge_credential(app, request) {
+        return Some(response);
     }
     match (request.method.as_str(), request.path.as_str()) {
         ("GET", "/api/mcp/plugins/surface") => Some(plugin_surface_response(app)),
@@ -53,6 +50,16 @@ pub(crate) fn plugin_mcp_bridge_response(
         _ => None,
     }
 }
+
+fn require_bridge_credential(app: &AppCore, request: &HttpRequest) -> Result<(), HttpResponse> {
+    is_authenticated_bridge_request(app, request).map_err(|_| {
+        error_response(
+            "401 Unauthorized",
+            "invalid or missing runtime bridge credential",
+        )
+    })
+}
+
 pub(crate) fn is_authenticated_bridge_request(
     app: &AppCore,
     request: &HttpRequest,
@@ -82,11 +89,12 @@ pub(crate) fn is_authenticated_bridge_request(
 }
 
 fn controlled_invoke_response(app: &AppCore, request: &HttpRequest) -> HttpResponse {
-    let (call, handle) = match start_controlled_invoke(app, request) {
-        Ok(started) => started,
-        Err(response) => return response,
-    };
-    controlled_invoke_result(call, handle.blocking_wait())
+    let started = prepare_controlled_invoke(app, request)
+        .and_then(|(call, request)| start_controlled_invoke(app, call, request));
+    match started {
+        Ok((call, handle)) => controlled_invoke_result(call, handle.blocking_wait()),
+        Err(response) => response,
+    }
 }
 
 /// The agent call that one invocation answers.
@@ -96,10 +104,13 @@ pub(crate) struct BridgeCall {
     export_id: String,
 }
 
-pub(crate) fn start_controlled_invoke<'app>(
-    app: &'app AppCore,
+/// Checks the credential, finds the route and authorizes the call. The async server calls this
+/// directly, past `plugin_mcp_bridge_response`. Blocks: the project may be looked up over the network.
+pub(crate) fn prepare_controlled_invoke(
+    app: &AppCore,
     request: &HttpRequest,
-) -> Result<(BridgeCall, PluginInvocationHandle<'app>), HttpResponse> {
+) -> Result<(BridgeCall, RuntimeInvocationRequest), HttpResponse> {
+    require_bridge_credential(app, request)?;
     let payload = AppBridgeInvocationRequestV3::decode(request.body.as_slice())
         .map_err(|error| error_response("400 Bad Request", error))?;
     validate_controlled_request(&payload)
@@ -115,15 +126,25 @@ pub(crate) fn start_controlled_invoke<'app>(
             ))
         })?;
     let call = BridgeCall {
-        request_id: request_id.clone(),
+        request_id,
         plugin_id: runtime_request.plugin_id().into(),
         export_id: runtime_request.export_id().into(),
     };
-    let handle = app
-        .plugin_system()
-        .start_controlled_invocation(runtime_request)
-        .map_err(|error| protobuf_response(bridge_runtime_error(request_id, error)))?;
-    Ok((call, handle))
+    Ok((call, runtime_request))
+}
+
+pub(crate) fn start_controlled_invoke(
+    app: &AppCore,
+    call: BridgeCall,
+    request: RuntimeInvocationRequest,
+) -> Result<(BridgeCall, PluginInvocationHandle<'_>), HttpResponse> {
+    match app.plugin_system().start_controlled_invocation(request) {
+        Ok(handle) => Ok((call, handle)),
+        Err(error) => Err(protobuf_response(bridge_runtime_error(
+            call.request_id,
+            error,
+        ))),
+    }
 }
 
 pub(crate) fn controlled_invoke_result(

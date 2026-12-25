@@ -333,21 +333,33 @@ async fn serve_controlled_invocation(
     route: String,
 ) {
     let started = Instant::now();
-    let (call, handle) =
-        match crate::plugin::mcp_http_bridge::start_controlled_invoke(&app, &request) {
-            Ok(started) => started,
-            Err(response) => {
-                crate::observability::record_http_request(
-                    &method,
-                    &route,
-                    &response.status,
-                    started.elapsed(),
-                );
-                let mut stream = stream;
-                let _ = write_async_http_response(&mut stream, response).await;
-                return;
-            }
-        };
+    let prepared = tokio::task::spawn_blocking({
+        let app = Arc::clone(&app);
+        move || crate::plugin::mcp_http_bridge::prepare_controlled_invoke(&app, &request)
+    })
+    .await
+    .unwrap_or_else(|error| {
+        Err(error_response(
+            "500 Internal Server Error",
+            error.to_string(),
+        ))
+    });
+    let (call, handle) = match prepared.and_then(|(call, request)| {
+        crate::plugin::mcp_http_bridge::start_controlled_invoke(&app, call, request)
+    }) {
+        Ok(started) => started,
+        Err(response) => {
+            crate::observability::record_http_request(
+                &method,
+                &route,
+                &response.status,
+                started.elapsed(),
+            );
+            let mut stream = stream;
+            let _ = write_async_http_response(&mut stream, response).await;
+            return;
+        }
+    };
     let (read_half, mut write_half) = stream.into_split();
     tokio::pin!(handle);
     tokio::select! {
@@ -686,6 +698,9 @@ fn http_error(error: std::io::Error) -> AppCoreError {
 }
 
 #[cfg(test)]
+mod blocking_project_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use std::io::Read;
@@ -909,7 +924,7 @@ mod tests {
             .unwrap();
         server.await.unwrap();
         assert!(
-            String::from_utf8_lossy(&response).contains("400 Bad Request"),
+            String::from_utf8_lossy(&response).contains("401 Unauthorized"),
             "invoke-v3 validation must run on the dedicated path"
         );
         assert_eq!(
