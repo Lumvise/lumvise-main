@@ -76,7 +76,7 @@ fn membership_discovery_preserves_invocation_cancellation() {
         .store(true, std::sync::atomic::Ordering::SeqCst);
     let control = InvocationControl::sixty_seconds();
     control.cancel();
-    assert!(project_grants(&source, "local-profile", &control).is_err());
+    assert!(project_grants(&source, "local-profile", &control, |_| true).is_err());
 }
 
 #[test]
@@ -141,7 +141,7 @@ fn remote_membership_is_fresh_and_keeps_its_authority_and_write_permission() {
     fixture.seed_project("/local");
     let source = remote(&fixture, false);
     let control = InvocationControl::sixty_seconds();
-    let grants = project_grants(&source, "local-profile", &control).unwrap();
+    let grants = project_grants(&source, "local-profile", &control, |_| true).unwrap();
     let remote = grants
         .iter()
         .find(|grant| grant.project.project_root == "/remote")
@@ -156,7 +156,7 @@ fn remote_membership_is_fresh_and_keeps_its_authority_and_write_permission() {
     assert!(local.writable);
     *source.remote.lock().unwrap() = SemanticProjectAccess::Denied;
     assert_eq!(
-        project_grants(&source, "local-profile", &control).unwrap(),
+        project_grants(&source, "local-profile", &control, |_| true).unwrap(),
         vec![local.clone()]
     );
     assert!(resolve_project(&source, "/remote", "local-profile", &control).is_err());

@@ -45,6 +45,7 @@ pub(super) fn project_grants(
     semantic: &dyn SemanticPersistence,
     authority: &str,
     control: &InvocationControl,
+    wanted: impl Fn(&str) -> bool,
 ) -> Result<Vec<KnowledgeProjectGrant>, HostCapabilityError> {
     let result = semantic
         .execute(SemanticOperation::ProjectRoots, control)
@@ -53,7 +54,10 @@ pub(super) fn project_grants(
         return Err(invalid(&json!(result), "project roots"));
     };
     let mut grants = Vec::new();
-    for root in roots.iter().filter(|root| !is_memory_root(root)) {
+    for root in roots
+        .iter()
+        .filter(|root| !is_memory_root(root) && wanted(root))
+    {
         if let Some(grant) = discover_project_grant(semantic, root, authority, control)? {
             grants.push(grant);
         }

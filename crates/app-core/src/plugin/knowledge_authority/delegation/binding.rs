@@ -152,7 +152,7 @@ pub(super) fn fresh_owner(
             "the original profile authority",
         ));
     }
-    let current = project_grants(semantic, &profile, control)?;
+    let current = project_grants(semantic, &profile, control, |_| true)?;
     scope.project_grants =
         refresh_grants(semantic, &profile, &scope.project_grants, &current, control)?;
     scope.source_projects = scope

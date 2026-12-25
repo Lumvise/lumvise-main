@@ -253,6 +253,34 @@ fn pending_desktop_bridge_delegates_after_install() {
 }
 
 #[test]
+fn an_upload_through_the_startup_bridge_reaches_the_workspace_activity() {
+    let app = Arc::new(AppCore::in_memory().unwrap());
+    app.install_bridge_credential_store(Arc::default()).unwrap();
+    let bridge = PendingDesktopBridge::new();
+    bridge
+        .install(Arc::new(AppCoreDesktopBridge::without_runtime(app.clone())))
+        .unwrap();
+    let shown = || {
+        let request = DesktopAppBridgeRequest {
+            method: "GET".into(),
+            path: "/api/workspace/activity".into(),
+            query: [("project_root".into(), "/repo".into())].into(),
+            body: None,
+        };
+        let body = bridge.app_bridge_request(request).unwrap().body;
+        serde_json::from_str::<serde_json::Value>(&body).unwrap()["entries"][0].clone()
+    };
+
+    let upload = bridge.upload_started("/repo");
+    assert_eq!(shown()["title"], "Uploading repo online");
+    bridge.upload_progress(&upload, 2, Some(4));
+    assert_eq!(shown()["progress"], json!({"completed": 2, "total": 4}));
+    bridge.upload_finished(&upload, Err("Sign in first.".into()));
+    assert_eq!(shown()["status"], "failed");
+    assert_eq!(shown()["detail"], "Sign in first.");
+}
+
+#[test]
 fn pending_desktop_bridge_queues_startup_phase_actions_before_install() {
     let app = Arc::new(AppCore::in_memory().unwrap());
     let bridge = PendingDesktopBridge::new();

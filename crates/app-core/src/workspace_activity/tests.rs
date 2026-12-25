@@ -266,3 +266,116 @@ fn start_callback_does_not_keep_ticket_alive() {
         .unwrap()[0];
     assert_eq!(entry.status, ActivityStatus::Cancelled);
 }
+
+fn upload_entries(activity: &WorkspaceActivity, root: &str) -> Vec<ActivityEntry> {
+    activity
+        .wait_for_changes(root, None, Duration::ZERO)
+        .entries
+        .unwrap()
+}
+
+#[test]
+fn upload_steps_wait_for_a_total_never_fall_and_read_100_only_when_finished() {
+    let activity = Arc::new(WorkspaceActivity::default());
+    let upload = activity.upload_started("/work/math");
+    let entry = upload_entries(&activity, "/work/math").remove(0);
+    assert_eq!(entry.id, upload);
+    assert_eq!(entry.title, "Uploading math online");
+    assert_eq!(entry.kind, ActivityKind::Upload);
+    assert_eq!(entry.status, ActivityStatus::Running);
+    assert_eq!(entry.progress, None);
+    activity.upload_progress(&upload, 0, None);
+    assert_eq!(upload_entries(&activity, "/work/math")[0].progress, None);
+    activity.upload_progress(&upload, 5, Some(10));
+    assert_eq!(
+        upload_entries(&activity, "/work/math")[0].progress,
+        Some(ActivityProgress {
+            completed: 5,
+            total: 10
+        })
+    );
+    // The total grew to 11 and the step fell to 4/11, which is below 5/10, so the shown step holds.
+    activity.upload_progress(&upload, 4, Some(11));
+    assert_eq!(
+        upload_entries(&activity, "/work/math")[0].progress,
+        Some(ActivityProgress {
+            completed: 5,
+            total: 10
+        })
+    );
+    activity.upload_progress(&upload, 6, Some(11));
+    assert_eq!(
+        upload_entries(&activity, "/work/math")[0].progress,
+        Some(ActivityProgress {
+            completed: 6,
+            total: 11
+        })
+    );
+    // Only the finish may show 100%.
+    activity.upload_progress(&upload, 11, Some(11));
+    assert_eq!(
+        upload_entries(&activity, "/work/math")[0].progress,
+        Some(ActivityProgress {
+            completed: 6,
+            total: 11
+        })
+    );
+    activity.upload_finished(&upload, Ok(Vec::new()));
+    let done = upload_entries(&activity, "/work/math").remove(0);
+    assert_eq!(done.status, ActivityStatus::Succeeded);
+    assert_eq!(done.detail, None);
+}
+
+#[test]
+fn upload_failure_keeps_its_error_and_success_names_the_files_left_out() {
+    let activity = Arc::new(WorkspaceActivity::default());
+    let failing = activity.upload_started("/work/a");
+    activity.upload_finished(
+        &failing,
+        Err("Upload to online project p failed: offline.".into()),
+    );
+    let failed = upload_entries(&activity, "/work/a").remove(0);
+    assert_eq!(failed.status, ActivityStatus::Failed);
+    assert_eq!(
+        failed.detail.as_deref(),
+        Some("Upload to online project p failed: offline.")
+    );
+
+    let succeeding = activity.upload_started("/work/b");
+    let left_out: Vec<String> = (1..=12).map(|index| format!("big{index}.bin")).collect();
+    activity.upload_finished(&succeeding, Ok(left_out));
+    let done = upload_entries(&activity, "/work/b").remove(0);
+    assert_eq!(done.status, ActivityStatus::Succeeded);
+    assert_eq!(
+        done.detail.as_deref(),
+        Some(
+            "Left out because they are too large for an online project: big1.bin, big2.bin, big3.bin, big4.bin, big5.bin, big6.bin, big7.bin, big8.bin, big9.bin, big10.bin and 2 more."
+        )
+    );
+}
+
+#[test]
+fn each_upload_is_finished_only_by_its_own_handle_even_for_the_same_root() {
+    let activity = Arc::new(WorkspaceActivity::default());
+    let first = activity.upload_started("/work/a");
+    let second = activity.upload_started("/work/a");
+    // A rejected second attempt ends its own entry and must not end the running first upload.
+    activity.upload_finished(
+        &second,
+        Err("Upload from \"/work/a\" is already running.".into()),
+    );
+    activity.upload_progress(&first, 2, Some(4));
+    let entries = upload_entries(&activity, "/work/a");
+    let shown_first = entries.iter().find(|entry| entry.id == first).unwrap();
+    let shown_second = entries.iter().find(|entry| entry.id == second).unwrap();
+    assert_eq!(shown_first.status, ActivityStatus::Running);
+    assert_eq!(
+        shown_first.progress,
+        Some(ActivityProgress {
+            completed: 2,
+            total: 4
+        })
+    );
+    assert_eq!(shown_second.status, ActivityStatus::Failed);
+    assert!(upload_entries(&activity, "/work/c").is_empty());
+}

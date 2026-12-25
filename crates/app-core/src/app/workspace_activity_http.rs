@@ -132,4 +132,29 @@ mod tests {
         assert_eq!(snapshot["entries"][0]["kind"], "assistant");
         assert_eq!(snapshot["entries"][0]["status"], "running");
     }
+
+    #[test]
+    fn native_activity_route_reports_upload_steps_for_its_project() {
+        let app = AppCore::in_memory().unwrap();
+        app.install_bridge_credential_store(std::sync::Arc::default())
+            .unwrap();
+        let activity = app.plugin_host_services.activity();
+        let upload = activity.upload_started("/repo");
+        activity.upload_progress(&upload, 2, Some(4));
+        let (status, body) = app.route_app_bridge_request(
+            "GET",
+            ACTIVITY_ENDPOINT,
+            BTreeMap::from([("project_root".into(), "/repo".into())]),
+            Vec::new(),
+        );
+        assert_eq!(status, 200, "{body}");
+        let value: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(value["entries"][0]["kind"], "upload");
+        assert_eq!(value["entries"][0]["status"], "running");
+        assert_eq!(value["entries"][0]["title"], "Uploading repo online");
+        assert_eq!(
+            value["entries"][0]["progress"],
+            serde_json::json!({"completed":2,"total":4})
+        );
+    }
 }

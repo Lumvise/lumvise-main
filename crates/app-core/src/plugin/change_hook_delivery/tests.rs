@@ -400,6 +400,68 @@ fn artifact_in(id: &str, element_id: &str, content: &str) -> SemanticArtifact {
     }
 }
 
+/// Refuses change hooks for one project, as the desktop does for online projects.
+struct RefusingHooks {
+    inner: std::sync::Arc<dyn lumvise_db_core::SemanticPersistence>,
+    refused_root: &'static str,
+}
+
+impl lumvise_db_core::SemanticPersistence for RefusingHooks {
+    fn execute(
+        &self,
+        operation: SemanticOperation,
+        control: &InvocationControl,
+    ) -> lumvise_db_core::Result<SemanticResult> {
+        if let SemanticOperation::RegisterChangeHook { scope, .. } = &operation
+            && scope.project_root == self.refused_root
+        {
+            return Err(lumvise_db_core::DbError::invalid_value(
+                self.refused_root,
+                "a local project",
+            ));
+        }
+        self.inner.execute(operation, control)
+    }
+
+    fn readiness(&self) -> lumvise_db_core::Result<lumvise_db_core::SemanticReadiness> {
+        self.inner.readiness()
+    }
+}
+
+#[test]
+fn a_project_that_refuses_hooks_does_not_stop_delivery_for_the_others() {
+    let mut app = crate::AppCore::in_memory().unwrap();
+    // Projects are visited in name order, so the refusing one comes first.
+    for (root, id) in [
+        ("lumvise://projects/a-refusing", "a"),
+        ("lumvise://projects/b-other", "b"),
+    ] {
+        execute(
+            &app,
+            SemanticOperation::SyncStructure {
+                project_root: root.into(),
+                elements: vec![element_in(root, id, "name")],
+                relationships: vec![],
+            },
+        );
+    }
+    app.plugin_endpoints()
+        .set_plugin_vectorizer(Box::new(TestVectorizer))
+        .unwrap();
+    app.semantic = std::sync::Arc::new(RefusingHooks {
+        inner: std::sync::Arc::clone(&app.semantic),
+        refused_root: "lumvise://projects/a-refusing",
+    });
+    let report = app.plugin_endpoints().run_change_hook_cycle(1).unwrap();
+    let ran = report
+        .hooks
+        .iter()
+        .filter(|run| run.delivered == 1 && run.acknowledged)
+        .map(|run| run.hook_name.clone())
+        .collect::<Vec<_>>();
+    assert_eq!(ran, [test_hook_name("lumvise://projects/b-other")]);
+}
+
 /// Fails `StoreArtifactTextVectors` for one poisoned project root (mirroring
 /// an artifact whose owning semantic element was deleted out from under
 /// it), passing every other operation through unchanged.

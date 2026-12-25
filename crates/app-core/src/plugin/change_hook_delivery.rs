@@ -160,13 +160,29 @@ impl PluginEndpoints<'_> {
                 .iter()
                 .map(|registration| (registration.hook_name.as_str(), &registration.scope))
                 .collect::<HashMap<_, _>>();
+            let mut known_refusals = self
+                .app
+                .plugin_host_services
+                .refused_hook_roots
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            let mut refused = HashSet::new();
             for (hook_name, scope) in &desired {
                 if current.get(hook_name.as_str()) == Some(&scope) {
                     continue;
                 }
-                self.register_hook(hook_name.clone(), scope.clone())?;
-                changed = true;
+                // Online projects refuse hooks; every other project still needs its own.
+                match self.register_hook(hook_name.clone(), scope.clone()) {
+                    Ok(()) => changed = true,
+                    Err(error) => {
+                        let root = &scope.project_root;
+                        if refused.insert(root.clone()) && !known_refusals.contains(root) {
+                            log_hook_error(hook_name, &error.to_string());
+                        }
+                    }
+                }
             }
+            *known_refusals = refused;
         }
         let wanted = desired
             .iter()

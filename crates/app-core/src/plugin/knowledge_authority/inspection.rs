@@ -102,7 +102,7 @@ impl KnowledgeAuthority {
             .cloned()
             .ok_or_else(|| unbound(context))?;
         let authority = self.identity(control)?;
-        let mut grants = project_grants(semantic, &authority, control)?;
+        let mut grants = project_grants(semantic, &authority, control, |_| true)?;
         if let Some(project) = &binding.space.shared_project {
             let grant = resolve_grant(semantic, &project.project_root, &authority, control)?;
             if grant.project != *project {

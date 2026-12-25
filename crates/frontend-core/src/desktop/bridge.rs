@@ -173,6 +173,17 @@ pub struct DesktopPluginViewAsset {
 
 /// Native seam for the canonical indexed semantic graph projection.
 pub trait DesktopSemanticGraphBridge: std::fmt::Debug + Send + Sync {
+    /// Shows one graph upload from an indexed root as workspace activity and returns its handle; defaults report nothing.
+    fn upload_started(&self, _project_root: &str) -> String {
+        String::new()
+    }
+
+    /// Reports an upload's steps by its handle; `total` stays unknown until the website has counted them.
+    fn upload_progress(&self, _upload: &str, _completed: u64, _total: Option<u64>) {}
+
+    /// Ends an upload by its handle with the paths left out, or with the error that stopped it.
+    fn upload_finished(&self, _upload: &str, _outcome: Result<Vec<String>, String>) {}
+
     /// Reads native source-access review. Example: Settings lists connector folder requests.
     fn connector_source_access(
         &self,

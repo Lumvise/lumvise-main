@@ -351,7 +351,7 @@ impl KnowledgeAuthority {
         }
         let binding = self.live_assistant_binding(context, control)?;
         let authority = self.identity(control)?;
-        let grants = project_grants(semantic, &authority, control)?;
+        let grants = project_grants(semantic, &authority, control, |_| true)?;
         if binding.source_projects.iter().any(|project| {
             !grants
                 .iter()

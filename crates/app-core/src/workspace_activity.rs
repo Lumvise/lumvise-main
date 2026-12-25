@@ -9,6 +9,7 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 mod embedding;
 pub(crate) use embedding::EmbeddingBatch;
+mod upload;
 
 const FINISHED_HISTORY: usize = 200;
 
@@ -35,6 +36,7 @@ pub(crate) enum ActivityKind {
     Assistant,
     Llm,
     Embedding,
+    Upload,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]

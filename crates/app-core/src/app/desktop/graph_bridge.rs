@@ -25,6 +25,27 @@ fn resolved_graph_project_root(request: &DesktopSemanticGraphRequest) -> Result<
 }
 
 impl DesktopSemanticGraphBridge for AppCoreDesktopBridge {
+    fn upload_started(&self, project_root: &str) -> String {
+        self.app
+            .plugin_host_services
+            .activity()
+            .upload_started(project_root)
+    }
+
+    fn upload_progress(&self, upload: &str, completed: u64, total: Option<u64>) {
+        self.app
+            .plugin_host_services
+            .activity()
+            .upload_progress(upload, completed, total);
+    }
+
+    fn upload_finished(&self, upload: &str, outcome: Result<Vec<String>, String>) {
+        self.app
+            .plugin_host_services
+            .activity()
+            .upload_finished(upload, outcome);
+    }
+
     fn connector_source_access(
         &self,
     ) -> Result<Vec<lumvise_contracts::ConnectorSourceAccess>, String> {
@@ -152,6 +173,24 @@ impl DesktopSemanticGraphBridge for AppCoreDesktopBridge {
 }
 
 impl DesktopSemanticGraphBridge for PendingDesktopBridge {
+    fn upload_started(&self, project_root: &str) -> String {
+        self.ready_delegate()
+            .map(|bridge| bridge.upload_started(project_root))
+            .unwrap_or_default()
+    }
+
+    fn upload_progress(&self, upload: &str, completed: u64, total: Option<u64>) {
+        if let Some(bridge) = self.ready_delegate() {
+            bridge.upload_progress(upload, completed, total);
+        }
+    }
+
+    fn upload_finished(&self, upload: &str, outcome: Result<Vec<String>, String>) {
+        if let Some(bridge) = self.ready_delegate() {
+            bridge.upload_finished(upload, outcome);
+        }
+    }
+
     fn connector_source_access(
         &self,
     ) -> Result<Vec<lumvise_contracts::ConnectorSourceAccess>, String> {

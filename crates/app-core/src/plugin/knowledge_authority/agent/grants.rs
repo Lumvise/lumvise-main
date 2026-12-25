@@ -12,8 +12,16 @@ impl KnowledgeAuthority {
         if self.is_delegated_executor(&evidence.agent_id, control)? {
             return Ok(Vec::new());
         }
-        let mut grants = project_grants(semantic, &self.identity(control)?, control)?;
-        if evidence.purpose != Some(AgentScopePurpose::OwnerControl) {
+        let owner_control = evidence.purpose == Some(AgentScopePurpose::OwnerControl);
+        // Asking for access to an online project is a web request, so only the agent's own projects are asked for.
+        let mut grants = project_grants(semantic, &self.identity(control)?, control, |root| {
+            owner_control
+                || evidence
+                    .grants
+                    .iter()
+                    .any(|grant| grant.project_root == root)
+        })?;
+        if !owner_control {
             grants.retain_mut(|grant| evidence.intersect_grant(grant));
         }
         if has_memory_origin(context) {
