@@ -13,6 +13,10 @@ pub struct SemanticRevisionSelectionDelta {
     pub removed_records: Vec<SemanticRecordRef>,
     pub added_connection_ids: Vec<String>,
     pub removed_connection_ids: Vec<String>,
+    /// Generations after this one and before the delta may be missing: they changed nothing and were
+    /// deleted on purpose. Any other missing generation is damage.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unchanged_since: Option<i64>,
 }
 
 impl SemanticRevisionSelectionDelta {
@@ -33,6 +37,7 @@ impl SemanticRevisionSelectionDelta {
             removed_records: additions(&next.records, old_records),
             added_connection_ids: additions(old_connections, &next.connection_ids),
             removed_connection_ids: additions(&next.connection_ids, old_connections),
+            unchanged_since: None,
         }
     }
 
@@ -60,6 +65,7 @@ impl SemanticRevisionSelectionDelta {
 
 impl SemanticRevisionState {
     /// Reconstructs an exact historical selection, including IDs whose payloads were pruned.
+    /// A deleted generation that changed nothing answers with the kept one before it.
     /// Example: `state.selection_at_generation("working", 3)?`.
     pub fn selection_at_generation(
         &self,
@@ -79,7 +85,7 @@ impl SemanticRevisionState {
         let (mut records, mut connections) = (BTreeSet::new(), BTreeSet::new());
         let mut reached = 0;
         for delta in &history {
-            validate_generation(reached, delta)?;
+            validate_history_step(reached, delta)?;
             reached = delta.selection.generation;
             change_membership(&mut records, &delta.added_records, &delta.removed_records)?;
             change_membership(
@@ -88,9 +94,19 @@ impl SemanticRevisionState {
                 &delta.removed_connection_ids,
             )?;
         }
+        let known = reached == generation
+            || self
+                .selection_history
+                .iter()
+                .filter(|delta| {
+                    delta.selection.selection_id == selection_id
+                        && delta.selection.generation > generation
+                })
+                .min_by_key(|delta| delta.selection.generation)
+                .is_some_and(|next| validate_history_step(reached, next).is_ok());
         Ok(history
             .last()
-            .filter(|_| reached == generation)
+            .filter(|_| known)
             .map(|delta| SemanticRevisionSelectionState {
                 selection: delta.selection.clone(),
                 records: records.into_iter().cloned().collect(),
@@ -158,6 +174,23 @@ fn change_membership<'a, T: Ord + std::fmt::Debug>(
         validate_membership_change(member, !members.insert(member), true)?;
     }
     Ok(())
+}
+
+/// Accepts `delta` after the kept generation `reached`, across generations deleted on purpose.
+pub(crate) fn validate_history_step(
+    reached: i64,
+    delta: &SemanticRevisionSelectionDelta,
+) -> SemanticRevisionResult<()> {
+    let deleted = reached < delta.previous_generation
+        && delta
+            .unchanged_since
+            .is_some_and(|kept| (1..=reached).contains(&kept));
+    let previous = if deleted {
+        delta.previous_generation
+    } else {
+        reached
+    };
+    validate_generation(previous, delta)
 }
 
 pub(crate) fn validate_generation(

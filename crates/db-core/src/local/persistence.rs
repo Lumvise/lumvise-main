@@ -206,9 +206,12 @@ impl SemanticPersistence for LocalPersistence {
             SemanticOperation::DeleteRemovedProjectHistory {
                 project_root,
                 project_id,
-            } => Ok(SemanticResult::RemovedProjectHistoryDeletion(
+            } => Ok(SemanticResult::HistoryDeletion(
                 storage.delete_removed_project_history(&project_root, &project_id)?,
             )),
+            SemanticOperation::DeleteUnchangedHistory { project_root } => Ok(
+                SemanticResult::HistoryDeletion(storage.delete_unchanged_history(&project_root)?),
+            ),
             SemanticOperation::ProjectArchive { project_root } => Ok(
                 SemanticResult::ProjectArchive(super::project_archive::capture(
                     &self.core.storage_manager(),

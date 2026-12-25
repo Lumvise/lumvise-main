@@ -217,7 +217,7 @@ fn notes_and_vectors_keep_a_loaded_structure_current() {
     let loaded = structure(&db);
     let revision = structure_revision(&db, ROOT);
     type Step = (&'static str, fn(&LocalPersistence));
-    let steps: [Step; 6] = [
+    let steps: [Step; 7] = [
         ("note update", |db| {
             publish(db, "update", None, vec![note("updated")], vec![]);
         }),
@@ -267,6 +267,19 @@ fn notes_and_vectors_keep_a_loaded_structure_current() {
         ("staged text vectors", store_generation),
         ("note removal", |db| {
             publish(db, "remove", None, vec![], vec!["note".into()]);
+        }),
+        ("deleted unchanged saves", |db| {
+            for id in ["same", "again"] {
+                publish(db, id, None, vec![], vec![]);
+            }
+            let operation = SemanticOperation::DeleteUnchangedHistory {
+                project_root: ROOT.into(),
+            };
+            let result = execute(db, operation);
+            assert!(
+                matches!(&result, SemanticResult::HistoryDeletion(done) if done.deleted_rows > 0),
+                "{result:?}"
+            );
         }),
     ];
     for (name, step) in steps {

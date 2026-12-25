@@ -792,6 +792,7 @@ fn a_long_history_is_read_without_copying_the_project_per_version() {
                 removed_records: vec![member(generation - 2)],
                 added_connection_ids: vec![],
                 removed_connection_ids: vec![],
+                unchanged_since: None,
             }
         }))
         .collect();

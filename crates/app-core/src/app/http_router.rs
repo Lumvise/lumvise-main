@@ -67,6 +67,11 @@ pub(crate) fn route_http_request(app: &AppCore, request: HttpRequest) -> HttpRes
     {
         return super::removed_projects::removed_projects_response(app, &request);
     }
+    if request.method == "POST"
+        && request.path == super::removed_projects::UNCHANGED_HISTORY_ENDPOINT
+    {
+        return super::removed_projects::unchanged_history_response(app, &request);
+    }
     // Debug builds hand the local development UI a short-lived bridge
     // credential so it can run in an ordinary browser through the vite dev
     // proxy. Release builds never expose this route: the packaged app routes

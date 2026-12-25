@@ -2,6 +2,9 @@
 use super::*;
 use engine::{ArchiveImportPlan, key};
 
+/// Fits one step's 128 fact queries beside the selection row and the missing generation itself.
+const MISSING_PER_STEP: i64 = 120;
+
 pub(super) fn selection(
     plan: &mut ArchiveImportPlan,
     head: &SemanticRevisionSelection,
@@ -64,6 +67,7 @@ fn context(
     }
     plan.checkpoint.section = 1;
     plan.checkpoint.generation = 1;
+    plan.checkpoint.reached = 0;
     plan.checkpoint.cursor = None;
     Ok(false)
 }
@@ -74,20 +78,19 @@ fn generation(
     catalog: Catalog,
 ) -> SemanticRevisionResult<bool> {
     let generation = plan.checkpoint.generation;
-    let identity = serde_json::to_string(&(&head.selection_id, generation))?;
-    let Some(row) = plan.key(catalog, key("history", &identity))? else {
-        return Ok(false);
+    let delta = match stored_delta(plan, head, catalog, generation)? {
+        Found::Waiting => return Ok(false),
+        Found::Delta(delta) => delta,
+        // A save that changed nothing may have been deleted. The next stored one must say so.
+        Found::Missing if generation < head.generation => return skip_missing(plan, head, catalog),
+        Found::Missing => {
+            return Err(invalid(
+                &head.selection_id,
+                "the current generation in its selection history",
+            ));
+        }
     };
-    let row = row.ok_or_else(|| {
-        invalid(
-            &identity,
-            "complete contiguous selection generation history",
-        )
-    })?;
-    let SemanticRevisionMetadata::History(delta) = canonical::metadata(&row)? else {
-        unreachable!()
-    };
-    crate::selection_history::validate_generation(generation - 1, &delta)?;
+    crate::selection_history::validate_history_step(plan.checkpoint.reached, &delta)?;
     if generation == head.generation && delta.selection != *head {
         return Err(invalid(
             &head.selection_id,
@@ -128,6 +131,55 @@ fn generation(
     plan.checkpoint.offset = end;
     if end == members.len() {
         next_collection(plan, generation == head.generation);
+    }
+    Ok(false)
+}
+
+enum Found {
+    Waiting,
+    Missing,
+    Delta(SemanticRevisionSelectionDelta),
+}
+
+fn stored_delta(
+    plan: &mut ArchiveImportPlan,
+    head: &SemanticRevisionSelection,
+    catalog: Catalog,
+    generation: i64,
+) -> SemanticRevisionResult<Found> {
+    let identity = serde_json::to_string(&(&head.selection_id, generation))?;
+    Ok(match plan.key(catalog, key("history", &identity))? {
+        None => Found::Waiting,
+        Some(None) => Found::Missing,
+        Some(Some(row)) => match canonical::metadata(&row)? {
+            SemanticRevisionMetadata::History(delta) => Found::Delta(delta),
+            _ => unreachable!(),
+        },
+    })
+}
+
+/// Looks past up to `MISSING_PER_STEP` deleted generations at once instead of one per request.
+fn skip_missing(
+    plan: &mut ArchiveImportPlan,
+    head: &SemanticRevisionSelection,
+    catalog: Catalog,
+) -> SemanticRevisionResult<bool> {
+    let first = plan.checkpoint.generation + 1;
+    let end = head
+        .generation
+        .min(plan.checkpoint.generation + MISSING_PER_STEP);
+    let mut next = None;
+    // Every generation is asked for in the same step, also when an earlier answer is still open.
+    for generation in first..=end {
+        let found = stored_delta(plan, head, catalog, generation)?;
+        if next.is_none() && !matches!(found, Found::Missing) {
+            next = Some((generation, matches!(found, Found::Waiting)));
+        }
+    }
+    let (generation, waiting) = next.unwrap_or((end, false));
+    if !waiting || generation > first {
+        plan.checkpoint.generation = generation;
+        plan.commit_prefix();
     }
     Ok(false)
 }
@@ -187,6 +239,9 @@ pub(super) fn reference_end<T: Serialize>(
 fn next_collection(plan: &mut ArchiveImportPlan, final_generation: bool) {
     plan.checkpoint.offset = 0;
     plan.checkpoint.section += 1;
+    if plan.checkpoint.section == 5 {
+        plan.checkpoint.reached = plan.checkpoint.generation;
+    }
     if plan.checkpoint.section == 5 && !final_generation {
         plan.checkpoint.generation += 1;
         plan.checkpoint.section = 1;

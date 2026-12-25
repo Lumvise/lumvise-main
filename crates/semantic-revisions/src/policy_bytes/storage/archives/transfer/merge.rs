@@ -159,7 +159,7 @@ fn merge_row(
     }
     let metadata = canonical::metadata(row)?;
     if let Some(previous) = previous {
-        if serde_json::to_vec(&canonical::metadata(previous)?)? != serde_json::to_vec(&metadata)? {
+        if !crate::archive_merge::same_history(&canonical::metadata(previous)?, &metadata)? {
             return Err(crate::archive_merge::history_conflict(&metadata)?);
         }
     }

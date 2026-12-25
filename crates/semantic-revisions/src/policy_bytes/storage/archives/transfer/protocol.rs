@@ -191,6 +191,9 @@ pub(super) struct Checkpoint {
     pub section: usize,
     #[serde(default)]
     pub generation: i64,
+    /// The last generation whose changes were applied.
+    #[serde(default)]
+    pub reached: i64,
     #[serde(default)]
     pub cursor: Option<StorageRowKey>,
     #[serde(default)]

@@ -64,7 +64,7 @@ impl SemanticStorage<'_> {
         &self,
         project_root: &str,
         project_id: &str,
-    ) -> Result<RemovedProjectHistoryDeletion> {
+    ) -> Result<HistoryDeletion> {
         require_local_source_project(project_root)?;
         let lineages = ProjectLineageRepository::new(self.conn).all()?;
         if !lineages
@@ -79,7 +79,7 @@ impl SemanticStorage<'_> {
         let prepare = |graph: &IndexedGraph| prepare_batch(graph, project_root);
         let initial = self.graph.plan(&prepare)?;
         if initial.value().nodes.is_empty() && initial.value().start.is_none() {
-            return Ok(RemovedProjectHistoryDeletion {
+            return Ok(HistoryDeletion {
                 deleted_rows: 0,
                 remaining_rows: 0,
             });
@@ -105,7 +105,7 @@ impl SemanticStorage<'_> {
                 for node in &batch.nodes {
                     graph.delete_node(*node)?;
                 }
-                Ok(RemovedProjectHistoryDeletion {
+                Ok(HistoryDeletion {
                     deleted_rows: batch.nodes.len(),
                     remaining_rows: batch.remaining_rows,
                 })

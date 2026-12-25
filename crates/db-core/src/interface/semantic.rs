@@ -82,6 +82,11 @@ pub enum SemanticOperation {
         project_root: String,
         project_id: String,
     },
+    /// Permanently deletes one bounded batch of saved generations that changed nothing, with their
+    /// receipts. Repeat until `remaining_rows` is 0. All content and every real change stay readable.
+    DeleteUnchangedHistory {
+        project_root: String,
+    },
     /// Creates and atomically publishes one complete validated PZ snapshot.
     CreatePzSnapshot {
         project_root: String,
@@ -367,7 +372,7 @@ pub enum SemanticResult {
     RevisionRetentionPlan(crate::SemanticRevisionRetentionPlan),
     RevisionRetention(crate::SemanticRevisionRetentionReceipt),
     RemovedProjects(Vec<crate::RemovedProject>),
-    RemovedProjectHistoryDeletion(crate::RemovedProjectHistoryDeletion),
+    HistoryDeletion(crate::HistoryDeletion),
     SyncStructure(SemanticBatchSyncReport),
     SyncPartition(SemanticBatchSyncReport),
     Element(Option<SemanticElement>),

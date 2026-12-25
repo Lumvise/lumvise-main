@@ -35,7 +35,8 @@ fn revision_root(operation: &SemanticOperation) -> Option<&str> {
         | UnavailableRevisions { project_root, .. }
         | InspectRevisionIntegrity { project_root, .. }
         | PlanRevisionRetention { project_root, .. }
-        | DeleteRemovedProjectHistory { project_root, .. } => Some(project_root),
+        | DeleteRemovedProjectHistory { project_root, .. }
+        | DeleteUnchangedHistory { project_root } => Some(project_root),
         RevisionConnections(query) => Some(&query.project_root),
         RevisionFamilies(query) => Some(&query.project_root),
         RevisionSelectionMembers(query) => Some(&query.project_root),

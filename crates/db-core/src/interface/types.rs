@@ -317,9 +317,9 @@ pub struct RemovedProject {
     pub stored_rows: usize,
 }
 
-/// Progress of one `DeleteRemovedProjectHistory` batch.
+/// Progress of one `DeleteRemovedProjectHistory` or `DeleteUnchangedHistory` batch.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct RemovedProjectHistoryDeletion {
+pub struct HistoryDeletion {
     pub deleted_rows: usize,
     pub remaining_rows: usize,
 }

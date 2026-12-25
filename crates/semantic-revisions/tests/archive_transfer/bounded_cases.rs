@@ -128,3 +128,36 @@ fn oversized_history_and_scratch_members_commit_validated_prefixes() {
     );
     assert!(adapter.peak_fact_bytes <= 5 * (adapter.largest_row + 1024 * 1024));
 }
+
+/// More deleted saves than one step looks past.
+#[test]
+fn an_archive_without_its_unchanged_saves_is_accepted() {
+    let mut project = common::ProjectFixture::new();
+    project.state.project_id = PROJECT_ID.into();
+    let mut save = |id: usize, body: &str| {
+        let edit = project.edit(&id.to_string(), vec![common::element("a", "a.rs", body)]);
+        project.publish(&edit);
+    };
+    (1..=300).for_each(|id| save(id, "A1"));
+    save(301, "A2");
+    project.state.accepted_operations.clear();
+    let batch = project.state.unchanged_history_batch(1000);
+    assert_eq!(batch.generations.len(), 299);
+    let first = project.state.selection_history[0].clone();
+    project.state.selection_history = vec![first, batch.marked[0].clone()];
+    let pages =
+        lumvise_semantic_revisions::encode_archive_transfer_pages(&archive_of(project)).unwrap();
+    let mut catalog = incremental::ArchiveCatalog::new(&pages, &json!([]), 0);
+    catalog.run().unwrap();
+
+    let mut damaged = incremental::ArchiveCatalog::new(&pages, &json!([]), 0);
+    for row in damaged.catalogs.get_mut("incoming").unwrap().values_mut() {
+        let metadata = row["metadata_json"].as_str().unwrap();
+        row["metadata_json"] = json!(metadata.replace(",\"unchanged_since\":1", ""));
+    }
+    let refusal = damaged.run().unwrap_err();
+    assert!(
+        refusal.contains("contiguous membership history"),
+        "{refusal}"
+    );
+}

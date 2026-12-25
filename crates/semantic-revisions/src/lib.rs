@@ -39,6 +39,7 @@ mod selection;
 mod selection_history;
 mod selection_snapshot;
 mod state;
+mod unchanged_history;
 mod validation;
 mod vector_payload;
 #[cfg(target_arch = "wasm32")]
@@ -66,6 +67,7 @@ pub use relationships::{
 pub use revision_index::revision_id as semantic_revision_successor_id;
 pub use revisions::*;
 pub use selection_history::SemanticRevisionSelectionDelta;
+pub use unchanged_history::SemanticUnchangedHistoryBatch;
 pub use vector_payload::validate_vector_payload;
 
 pub use state::*;

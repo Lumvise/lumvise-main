@@ -133,7 +133,7 @@ fn remove(local: &LocalPersistence, root: &str) {
     .unwrap();
 }
 
-fn delete(local: &LocalPersistence, root: &str) -> Result<RemovedProjectHistoryDeletion> {
+fn delete(local: &LocalPersistence, root: &str) -> Result<HistoryDeletion> {
     match run(
         local,
         SemanticOperation::DeleteRemovedProjectHistory {
@@ -141,7 +141,7 @@ fn delete(local: &LocalPersistence, root: &str) -> Result<RemovedProjectHistoryD
             project_id: project_id(local, root),
         },
     )? {
-        SemanticResult::RemovedProjectHistoryDeletion(progress) => Ok(progress),
+        SemanticResult::HistoryDeletion(progress) => Ok(progress),
         other => panic!("{other:?}; expected deletion progress"),
     }
 }

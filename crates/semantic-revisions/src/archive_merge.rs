@@ -179,7 +179,7 @@ fn merge_history(
         }
         let key = (row.kind(), row.identity()?);
         if let Some(previous) = rows.get(&key) {
-            if serde_json::to_vec(previous)? != serde_json::to_vec(&row)? {
+            if !same_history(previous, &row)? {
                 return Err(history_conflict(&row)?);
             }
         } else {
@@ -187,6 +187,21 @@ fn merge_history(
         }
     }
     Ok(rows.into_values().collect())
+}
+
+/// Two copies of a project may have deleted different unchanged generations before the same change.
+pub(crate) fn same_history(
+    left: &SemanticRevisionMetadata,
+    right: &SemanticRevisionMetadata,
+) -> SemanticRevisionResult<bool> {
+    let encoded = |row: &SemanticRevisionMetadata| {
+        let mut row = row.clone();
+        if let SemanticRevisionMetadata::History(delta) = &mut row {
+            delta.unchanged_since = None;
+        }
+        serde_json::to_vec(&row)
+    };
+    Ok(encoded(left)? == encoded(right)?)
 }
 
 fn available_bodies(

@@ -13,6 +13,7 @@ use std::collections::BTreeMap;
 
 mod integrity;
 mod membership_copies;
+mod unchanged_history;
 pub(super) use integrity::{
     inspect_revision_integrity, prepare_recovery_rows, unavailable_selection_headers,
 };

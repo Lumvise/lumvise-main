@@ -7,7 +7,8 @@ use super::jobs::RETAINED_FINISHED_JOBS;
 use super::*;
 use lumvise_db_core::{
     LocalPersistence, PersistenceResult, RelationalOperation, RelationalPersistence,
-    RelationalReadiness, RelationalResult, SemanticPersistence, SemanticRevisionSelectionSnapshot,
+    RelationalReadiness, RelationalResult, SemanticPersistence, SemanticRevisionPublication,
+    SemanticRevisionSelectionSnapshot, SemanticSelectionExpectation,
 };
 use lumvise_frontend_core::{AppSettingsPatch, FrontendCore};
 use lumvise_neural_core::LlmProviderRegistry;
@@ -431,12 +432,22 @@ fn removed_projects_route(
     native_interaction: bool,
     body: Option<Value>,
 ) -> (String, Value) {
+    let endpoint = crate::app::removed_projects::REMOVED_PROJECTS_ENDPOINT;
+    history_route(host, endpoint, native_interaction, body)
+}
+
+fn history_route(
+    host: &SharedImportHost,
+    endpoint: &str,
+    native_interaction: bool,
+    body: Option<Value>,
+) -> (String, Value) {
     let response = crate::app::http_router::route_http_request(
         &host.app,
         HttpRequest {
             native_interaction,
             method: if body.is_some() { "POST" } else { "GET" }.into(),
-            path: crate::app::removed_projects::REMOVED_PROJECTS_ENDPOINT.into(),
+            path: endpoint.into(),
             query: Default::default(),
             authorization: Some("Bearer removal-test".into()),
             body: serde_json::to_vec(&body).unwrap(),
@@ -609,6 +620,62 @@ fn an_import_during_a_history_deletion_fails_and_leaves_nothing_behind() {
     assert!(checkpoint_rows(&local).is_empty());
     host.import(folder.path()).unwrap();
     assert_eq!(host.selected().elements.len(), elements);
+}
+
+#[test]
+fn deleted_unchanged_saves_do_not_disturb_the_next_import() {
+    let local = Arc::new(LocalPersistence::in_memory().unwrap());
+    let folder = checkout();
+    let host = SharedImportHost::new(local.clone(), "client-a");
+    host.import(folder.path()).unwrap();
+    host.app
+        .install_bridge_credential_store(Arc::default())
+        .unwrap();
+    host.app
+        .set_bridge_credential(Some("removal-test".into()), u64::MAX)
+        .unwrap();
+    let project_id = project_id_of(&local);
+    for id in ["same-1", "same-2", "same-3"] {
+        let head = host.selected();
+        let request = SemanticRevisionPublication {
+            operation_id: id.into(),
+            project_root: PROJECT.into(),
+            project_id: project_id.clone(),
+            selection_id: "working".into(),
+            source_context: head.selection.source_context.clone(),
+            producer_base: None,
+            expected: SemanticSelectionExpectation {
+                generation: head.selection.generation,
+                ..Default::default()
+            },
+            structure: None,
+            artifacts: vec![],
+            removed_artifact_ids: vec![],
+            source_anchor: None,
+        };
+        SemanticPersistence::execute(
+            local.as_ref(),
+            lumvise_db_core::SemanticOperation::PublishRevisions(request),
+            &InvocationControl::sixty_seconds(),
+        )
+        .unwrap();
+    }
+    let delete = |person| {
+        let endpoint = crate::app::removed_projects::UNCHANGED_HISTORY_ENDPOINT;
+        let input = json!({"projectRoot": PROJECT});
+        history_route(&host, endpoint, person, Some(input))
+    };
+    assert_eq!(delete(false).0, "403 Forbidden");
+    let (status, body) = delete(true);
+    assert_eq!(status, "200 OK", "{body}");
+    assert!(body["deletedRows"].as_u64().unwrap() >= 2, "{body}");
+    assert_eq!(body["remainingRows"], 0);
+    assert_eq!(delete(true).1["deletedRows"], 0);
+
+    let elements = host.selected().elements.len();
+    std::fs::remove_file(folder.path().join("b.rs")).unwrap();
+    host.import(folder.path()).unwrap();
+    assert_eq!(host.selected().elements.len(), elements / 2);
 }
 
 /// Rows can outlive their producer pin, for example after an older version removed the project.
