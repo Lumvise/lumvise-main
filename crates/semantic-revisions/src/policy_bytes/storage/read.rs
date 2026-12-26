@@ -49,7 +49,8 @@ pub(in crate::policy_bytes) enum StorageQuery {
     IndexPage {
         names: Vec<String>,
         values: Vec<String>,
-        selection_id: String,
+        /// Only rows this selection holds; none for rows that belong to no selection, such as memberships.
+        selection_id: Option<String>,
         limit: usize,
         after: Option<String>,
     },
@@ -107,7 +108,10 @@ pub(super) fn plan(
         plan.expand_selected("working")?;
     } else if !matches!(
         intent,
-        ReadIntent::Content { .. } | ReadIntent::Vectors { .. } | ReadIntent::Unavailable { .. }
+        ReadIntent::Content { .. }
+            | ReadIntent::Vectors { .. }
+            | ReadIntent::Unavailable { .. }
+            | ReadIntent::Members { .. }
     ) && !intent.replay_available(&plan)?
     {
         plan.expand(!matches!(

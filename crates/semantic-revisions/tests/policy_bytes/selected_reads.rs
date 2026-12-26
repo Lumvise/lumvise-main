@@ -566,3 +566,54 @@ fn body_free_element_headers_preserve_paths_and_reject_forged_identity() {
     .unwrap();
     assert_eq!(response["status"], "rejected");
 }
+
+#[test]
+fn a_member_page_names_the_members_of_its_rows_and_reads_no_records() {
+    let mut project = ProjectFixture::new();
+    project.initial();
+    let request = json!({"operation":"members","selection_id":"working","limit":5000});
+    let prepared = storage(
+        json!({"action":"prepare","request_json":request.to_string(),"authenticated_actor":null}),
+    );
+    let intent: Value = serde_json::from_str(prepared["value_json"].as_str().unwrap()).unwrap();
+    let mut store = IndexedGatewayStorage::new(&project.state);
+    let facts = store.read(&project.state, intent);
+    assert_eq!(
+        store.queries.len(),
+        3,
+        "the project, the head and one page: {:?}",
+        store.queries
+    );
+    assert!(store.queries.contains(&json!(
+        {"query":"index_page","names":["selection_member"],"values":["working"],
+         "selection_id":null,"limit":5000,"after":null}
+    )));
+    let execute = |state: &SemanticRevisionState| -> Value {
+        let reply = storage(
+            json!({"action":"execute","request_json":request.to_string(),
+            "state_json":serde_json::to_string(state).unwrap(),"rows":[],"authenticated_actor":null,
+            "now_ms":"1","published_at":"now","next_commit":"9"}),
+        );
+        serde_json::from_str(reply["value_json"].as_str().unwrap()).unwrap()
+    };
+    let head = project.state.selection("working").unwrap();
+    assert!(!head.records.is_empty());
+    assert_eq!(execute(&facts), json!(head));
+    // A page holds the rows the adapter sent, not the whole list.
+    let mut page = facts.clone();
+    page.selections[0].records.truncate(1);
+    assert_eq!(execute(&page)["records"], json!([head.records[0]]));
+    for limit in [0, 5001] {
+        let refused = response(json!({"action":"read",
+            "context":{"project_root":ROOT,"project_id":PROJECT_ID,"commit_version":"1"},
+            "intent_json":json!({"operation":"members","selection_id":"working","limit":limit}).to_string(),
+            "rows":[],"completed":[]}));
+        assert!(
+            refused["message"]
+                .as_str()
+                .unwrap()
+                .contains("a member page limit from 1 to 5,000"),
+            "{refused}"
+        );
+    }
+}

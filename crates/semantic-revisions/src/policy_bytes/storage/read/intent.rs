@@ -1,6 +1,9 @@
 //! Operation-specific facts use existing typed inputs; the gateway never guesses revision ancestry.
 use super::*;
 
+/// The most IDs one page of a member list may hold; an ID is small, so pages are longer than those of records.
+const MAX_MEMBER_PAGE: usize = 5_000;
+
 #[derive(Deserialize, Serialize)]
 #[serde(tag = "operation", rename_all = "snake_case", deny_unknown_fields)]
 pub(in crate::policy_bytes::storage) enum ReadIntent {
@@ -67,6 +70,12 @@ pub(in crate::policy_bytes::storage) enum ReadIntent {
     },
     SelectionAt {
         selection_id: String,
+    },
+    Members {
+        selection_id: String,
+        limit: usize,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        after: Option<String>,
     },
     SourceAnchor {
         selection_id: String,
@@ -235,6 +244,26 @@ impl ReadIntent {
             Self::SelectionAt { selection_id } | Self::SourceAnchor { selection_id } => {
                 plan.selection(selection_id, false);
                 plan.index("history_selection", selection_id, None);
+            }
+            Self::Members {
+                selection_id,
+                limit,
+                after,
+            } => {
+                if !(1..=MAX_MEMBER_PAGE).contains(limit) {
+                    return Err(SemanticRevisionError::invalid_value(
+                        limit.to_string(),
+                        "a member page limit from 1 to 5,000",
+                    ));
+                }
+                plan.selection(selection_id, false);
+                plan.requested.insert(StorageQuery::IndexPage {
+                    names: vec!["selection_member".into()],
+                    values: vec![selection_id.clone()],
+                    selection_id: None,
+                    limit: *limit,
+                    after: after.clone(),
+                });
             }
             Self::All => {
                 plan.requested.insert(StorageQuery::All);

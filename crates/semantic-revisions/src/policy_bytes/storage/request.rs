@@ -80,6 +80,7 @@ pub(super) fn prepare(input: &str, actor: Option<String>) -> SemanticRevisionRes
         "snapshot" | "selection_at" | "source_anchor" | "unavailable" => {
             &["operation", "selection_id"]
         }
+        "members" => &["operation", "selection_id", "limit", "after"],
         "resolve" => &["operation", "record"],
         "history" | "retention_plan" | "collect" => {
             request.insert("operation".into(), json!("all"));
@@ -162,6 +163,13 @@ pub(super) fn execute(
         return encoded(
             "snapshot",
             &state.snapshot(&selection_id, &timestamp.rfc3339)?,
+        );
+    }
+    if operation == "members" {
+        // The selection as far as the page goes: its head and the members of these rows.
+        return encoded(
+            "membership",
+            &state.selection(&field::<String>(&request, "selection_id")?),
         );
     }
     if operation == "selection_at" {

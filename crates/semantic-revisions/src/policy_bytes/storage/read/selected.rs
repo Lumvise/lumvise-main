@@ -86,7 +86,7 @@ fn index_entry(
             plan.requested.insert(StorageQuery::IndexPage {
                 names: vec![name.into()],
                 values: vec![value.into()],
-                selection_id: selection.into(),
+                selection_id: Some(selection.into()),
                 limit,
                 after,
             });
@@ -158,7 +158,7 @@ impl SelectedQuery {
                         plan.requested.insert(StorageQuery::IndexPage {
                             names,
                             values: element_ids.clone(),
-                            selection_id: selection.into(),
+                            selection_id: Some(selection.into()),
                             limit,
                             after,
                         });

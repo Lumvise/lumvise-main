@@ -88,7 +88,9 @@ impl IndexedGatewayStorage {
                     values.iter().any(|value| {
                         has_index(row, name.as_str().unwrap(), value.as_str().unwrap())
                     })
-                }) && self.selected(row, query["selection_id"].as_str().unwrap())
+                }) && query["selection_id"]
+                    .as_str()
+                    .is_none_or(|id| self.selected(row, id))
             }
             "all" => true,
             other => panic!("unexpected storage query {other}"),
