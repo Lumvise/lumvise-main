@@ -112,13 +112,13 @@ pub(super) fn plan(
             | ReadIntent::Vectors { .. }
             | ReadIntent::Unavailable { .. }
             | ReadIntent::Members { .. }
+            // The answer is the definitions alone; which selections hold them is not part of it.
+            | ReadIntent::Connections { .. }
     ) && !intent.replay_available(&plan)?
     {
         plan.expand(!matches!(
             intent,
-            ReadIntent::Connections { .. }
-                | ReadIntent::SelectionAt { .. }
-                | ReadIntent::SourceAnchor { .. }
+            ReadIntent::SelectionAt { .. } | ReadIntent::SourceAnchor { .. }
         ))?;
     }
     let queries = plan
