@@ -474,6 +474,36 @@ fn checkpoint_persists_state_across_reopen() {
     assert_eq!(surviving, 1, "written node survives checkpoint and reopen");
 }
 
+/// A full rewrite needs the most space exactly when the disk is short of it.
+#[test]
+fn a_checkpoint_refused_for_disk_space_does_not_make_the_next_one_write_everything() {
+    let (_directory, store) = persistent_graph_store();
+    store
+        .write(|graph| {
+            for number in 0..150_000_i64 {
+                graph.create_node_with_props(&["Old"], [("number", number.into())])?;
+            }
+            Ok(())
+        })
+        .unwrap();
+    store.checkpoint().unwrap();
+
+    commit_semantic_entities(&store, 1, "New");
+    let refused = grafeo_storage::file::space::with_free_space(Some(0), || store.checkpoint());
+    assert!(matches!(
+        refused,
+        Err(DbError::Io(error)) if error.kind() == std::io::ErrorKind::StorageFull
+    ));
+    store.checkpoint().unwrap();
+
+    let file = store.opened().file_manager().unwrap();
+    let written = file.last_checkpoint_stats().unwrap();
+    assert!(
+        written.bytes_reused > written.bytes_written,
+        "unchanged blocks are reused: {written:?}"
+    );
+}
+
 #[test]
 fn thousand_logical_entities_checkpoint_once_into_main_graph_file() {
     let directory = tempfile::tempdir().unwrap();

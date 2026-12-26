@@ -40,3 +40,4 @@ windows-sys.workspace = true
 [dev-dependencies]
 grafeo-common = { version = "=0.6.4", features = ["testing-crash-injection"] }
 grafeo-engine = { version = "=0.6.4", default-features = false, features = ["lpg"] }
+grafeo-storage = { version = "=0.6.4", default-features = false, features = ["testing-crash-injection"] }
