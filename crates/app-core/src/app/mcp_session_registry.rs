@@ -86,21 +86,22 @@ fn register(app: &AppCore, request: &HttpRequest) -> HttpResponse {
         Ok(json) => json,
         Err(error) => return error_response("400 Bad Request", error.to_string()),
     };
-    let stored = app.relational.execute(
-        RelationalOperation::RegisterMcpInstance {
-            instance_id: register_request.instance_id,
-            project_root: register_request.project_root,
-            display_name: register_request.display_name.unwrap_or_default(),
-            capabilities_json,
-            control_channel_json,
-        },
-        &InvocationControl::sixty_seconds(),
-    );
+    let registration = RelationalOperation::RegisterMcpInstance {
+        instance_id: register_request.instance_id,
+        project_root: register_request.project_root,
+        display_name: register_request.display_name.unwrap_or_default(),
+        capabilities_json,
+        control_channel_json,
+    };
+    let stored = app
+        .relational
+        .execute(registration.clone(), &InvocationControl::sixty_seconds());
     match stored {
         Ok(RelationalResult::McpInstance(instance)) => remember_registration(
             app,
             instance,
             connector.as_ref().map(|id| id.connector_id.as_str()),
+            registration,
         ),
         Ok(other) => error_response(
             "500 Internal Server Error",
@@ -136,15 +137,25 @@ fn heartbeat(app: &AppCore, request: &HttpRequest) -> HttpResponse {
     {
         return error_response("403 Forbidden", error);
     }
-    let status = status_to_string(&heartbeat_request.status);
-    let stored = app.relational.execute(
-        RelationalOperation::HeartbeatMcpInstance {
-            instance_id: heartbeat_request.instance_id,
-            project_root: heartbeat_request.project_root,
-            status,
-        },
-        &InvocationControl::sixty_seconds(),
+    // The registry forgets a connection after a minute without a heartbeat, for example while the computer
+    // sleeps. One that never signed off is entered again.
+    let forgotten = app.mcp_session_membership.registration(
+        &heartbeat_request.instance_id,
+        &heartbeat_request.project_root,
     );
+    let beat = RelationalOperation::HeartbeatMcpInstance {
+        instance_id: heartbeat_request.instance_id,
+        project_root: heartbeat_request.project_root,
+        status: status_to_string(&heartbeat_request.status),
+    };
+    let execute = |operation| {
+        app.relational
+            .execute(operation, &InvocationControl::sixty_seconds())
+    };
+    let stored = execute(beat.clone()).or_else(|error| match forgotten {
+        Some(registration) => execute(registration).and_then(|_| execute(beat)),
+        None => Err(error),
+    });
     match stored {
         Ok(RelationalResult::McpInstance(instance)) => remember_heartbeat(app, instance),
         Ok(other) => error_response(
@@ -162,12 +173,13 @@ fn remember_registration(
     app: &AppCore,
     instance: McpInstance,
     connector: Option<&str>,
+    registration: RelationalOperation,
 ) -> HttpResponse {
-    if let Err(error) = app.mcp_session_membership.register_connector(
-        &instance.instance_id,
-        &instance.project_root,
-        connector,
-    ) {
+    let membership = &app.mcp_session_membership;
+    if let Err(error) = membership
+        .register_connector(&instance.instance_id, &instance.project_root, connector)
+        .and_then(|()| membership.remember(&instance.instance_id, registration))
+    {
         return error_response("500 Internal Server Error", error);
     }
     accepted_response(instance)
@@ -428,6 +440,55 @@ mod tests {
                 .len(),
             2
         );
+    }
+
+    #[test]
+    fn a_connection_forgotten_while_it_was_silent_returns_unless_it_signed_off() {
+        let app = AppCore::in_memory().unwrap();
+        let forget = || {
+            app.relational
+                .execute(
+                    RelationalOperation::DeregisterMcpInstance {
+                        instance_id: "agent".into(),
+                    },
+                    &InvocationControl::sixty_seconds(),
+                )
+                .unwrap();
+        };
+        let post = |path: &str, body: Value| {
+            app.route_app_bridge_request(
+                "POST",
+                path,
+                Default::default(),
+                serde_json::to_vec(&body).unwrap(),
+            )
+            .0
+        };
+        let beat = |root: &str, status: &str| {
+            post(
+                "/api/mcp/heartbeat",
+                json!({"instance_id":"agent","project_root":root,"status":status}),
+            )
+        };
+        assert_eq!(
+            post(
+                "/api/mcp/register",
+                json!({"instance_id":"agent","project_root":"/repo","display_name":"Claude Code","capabilities":["semantic_indexing"]}),
+            ),
+            200
+        );
+        forget();
+        assert_eq!(beat("/other", "ready"), 404, "another project");
+        assert_eq!(beat("/repo", "ready"), 200);
+        let active = observed_instances(&app, true)["instances"][0].clone();
+        assert_eq!(active["display_name"], "Claude Code");
+        assert_eq!(active["capabilities"], json!(["semantic_indexing"]));
+
+        // Signing off works after the silence too, and is final.
+        forget();
+        assert_eq!(beat("/repo", "unavailable"), 200);
+        forget();
+        assert_eq!(beat("/repo", "ready"), 404);
     }
 
     #[test]

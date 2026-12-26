@@ -1,5 +1,6 @@
 //! The MCP registry owns live connection membership and its revocation generation.
 //! Ingress captures a canonical project; memory authority rechecks that same scope.
+use lumvise_db_core::RelationalOperation;
 use std::collections::HashMap;
 use std::sync::{Mutex, MutexGuard};
 mod scoped_authority;
@@ -24,6 +25,8 @@ pub(crate) struct McpSessionMembership {
     incarnation: std::sync::OnceLock<String>,
     connections: Mutex<HashMap<String, Membership>>,
     connectors: Mutex<HashMap<String, Option<String>>>,
+    /// The latest registration of each connection, as it was stored.
+    registrations: Mutex<HashMap<String, RelationalOperation>>,
     scoped_tickets: Mutex<HashMap<String, ScopedMcpTicket>>,
 }
 
@@ -73,6 +76,27 @@ impl McpSessionMembership {
         self.register(connection, root)?;
         identities.insert(connection.into(), connector.map(str::to_owned));
         Ok(())
+    }
+
+    /// Keeps `registration` so a connection the registry forgot can be entered again.
+    pub(crate) fn remember(
+        &self,
+        connection: &str,
+        registration: RelationalOperation,
+    ) -> Result<(), String> {
+        self.registrations
+            .lock()
+            .map_err(|_| "MCP registration lock unavailable")?
+            .insert(connection.into(), registration);
+        Ok(())
+    }
+
+    /// The registration of a connection that is still a member of `root`.
+    pub(crate) fn registration(&self, connection: &str, root: &str) -> Option<RelationalOperation> {
+        if self.project_root(connection).ok()?.as_deref() != Some(root) {
+            return None;
+        }
+        self.registrations.lock().ok()?.get(connection).cloned()
     }
 
     pub(crate) fn require_connector(
