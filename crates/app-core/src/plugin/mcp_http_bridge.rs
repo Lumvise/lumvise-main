@@ -192,6 +192,7 @@ fn controlled_runtime_request(
                 .connector_connection_id
                 .as_deref()
                 .unwrap_or(&payload.session_id),
+            context.deadline(),
         )?;
         context.with_mcp_origin(origin)
     };
@@ -211,10 +212,12 @@ fn controlled_runtime_request(
     ))
 }
 
+/// `deadline` is the request's own, so a remote project recognizes this check as part of the same call.
 fn authenticated_mcp_origin(
     app: &AppCore,
     proof: Option<&str>,
     connection: &str,
+    deadline: Instant,
 ) -> Result<lumvise_plugin_runtime::PluginMcpOrigin, String> {
     let proof = proof.map(|value| lumvise_contracts::ConnectorCredential(value.into()));
     let connector_id = app
@@ -230,7 +233,7 @@ fn authenticated_mcp_origin(
         "connector-scope",
         "mcp",
         RuntimeInvocationClass::Foreground,
-        Instant::now() + Duration::from_secs(60),
+        deadline,
     )
     .with_route_identity(
         connection,
@@ -336,6 +339,7 @@ fn controlled_cancel_response(app: &AppCore, request: &HttpRequest) -> HttpRespo
                 .connector_connection_id
                 .as_deref()
                 .unwrap_or(&payload.session_id),
+            Instant::now() + Duration::from_secs(60),
         ) {
             Ok(origin) => Some(origin),
             Err(error) => return error_response("403 Forbidden", error),
@@ -593,6 +597,15 @@ mod tests {
         }
     }
 
+    fn origin_of(
+        app: &AppCore,
+        proof: Option<&str>,
+        connection: &str,
+    ) -> Result<lumvise_plugin_runtime::PluginMcpOrigin, String> {
+        let deadline = Instant::now() + Duration::from_secs(60);
+        authenticated_mcp_origin(app, proof, connection, deadline)
+    }
+
     struct FakeAuthenticatedConnector<'a> {
         app: &'a AppCore,
         connection: &'a str,
@@ -636,24 +649,21 @@ mod tests {
         };
         assert_eq!(one.register(), 200);
         assert_eq!(two.register(), 200);
-        let origin = authenticated_mcp_origin(&app, Some(&one.proof), "one").unwrap();
+        let origin = origin_of(&app, Some(&one.proof), "one").unwrap();
         assert!(origin.project_epoch.is_some());
         assert_eq!(one.heartbeat(Some(&one.proof)), 200);
         assert_eq!(one.heartbeat(Some(&two.proof)), 403);
         assert_eq!(one.heartbeat(None), 403);
-        assert!(authenticated_mcp_origin(&app, Some(&two.proof), "one").is_err());
-        assert!(authenticated_mcp_origin(&app, origin.connector_id.as_deref(), "one").is_err());
-        assert!(authenticated_mcp_origin(&app, Some(&one.proof), "unknown").is_err());
+        assert!(origin_of(&app, Some(&two.proof), "one").is_err());
+        assert!(origin_of(&app, origin.connector_id.as_deref(), "one").is_err());
+        assert!(origin_of(&app, Some(&one.proof), "unknown").is_err());
         let takeover = FakeAuthenticatedConnector {
             app: &app,
             connection: "one",
             proof: two.proof,
         };
         assert_eq!(takeover.register(), 403);
-        assert_eq!(
-            authenticated_mcp_origin(&app, Some(&one.proof), "one").unwrap(),
-            origin
-        );
+        assert_eq!(origin_of(&app, Some(&one.proof), "one").unwrap(), origin);
         let reconnect = FakeAuthenticatedConnector {
             app: &app,
             connection: "fresh-connection",
@@ -661,7 +671,7 @@ mod tests {
         };
         assert_eq!(reconnect.register(), 200);
         assert_eq!(
-            authenticated_mcp_origin(&app, Some(&reconnect.proof), reconnect.connection)
+            origin_of(&app, Some(&reconnect.proof), reconnect.connection)
                 .unwrap()
                 .connector_id,
             origin.connector_id

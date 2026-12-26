@@ -2,6 +2,15 @@
 use super::*;
 use serde_json::{Map, Value, json};
 
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SelectionAt {
+    #[serde(rename = "operation")]
+    _operation: String,
+    selection_id: String,
+    generation: i64,
+}
+
 pub(super) fn prepare(input: &str, actor: Option<String>) -> SemanticRevisionResult<StorageResult> {
     let (mut request, operation) = unbound(input)?;
     if operation == "blob_put" {
@@ -153,6 +162,14 @@ pub(super) fn execute(
         return encoded(
             "snapshot",
             &state.snapshot(&selection_id, &timestamp.rfc3339)?,
+        );
+    }
+    if operation == "selection_at" {
+        // A project's whole member list: the generic path below would hold it several times over.
+        let query: SelectionAt = serde_json::from_value(Value::Object(request))?;
+        return encoded(
+            "membership",
+            &state.selection_at_generation(&query.selection_id, query.generation)?,
         );
     }
     if operation == "collect" {
