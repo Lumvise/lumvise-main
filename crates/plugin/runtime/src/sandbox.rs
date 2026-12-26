@@ -133,7 +133,9 @@ impl PluginSandbox for ProductionPluginSandbox {
 fn platform_sandbox() -> Result<ProductionPluginSandbox, PluginSandboxError> {
     let sandbox_program = PathBuf::from("/usr/bin/sandbox-exec");
     require_regular_file(&sandbox_program)?;
-    let execution_cache = tempfile::tempdir().map_err(|error| {
+    let temporary = std::env::temp_dir();
+    remove_abandoned_caches(&temporary);
+    let execution_cache = execution_cache_in(&temporary).map_err(|error| {
         PluginSandboxError::new(
             "<runtime>",
             "sandbox_cache_unavailable",
@@ -152,6 +154,44 @@ fn platform_sandbox() -> Result<ProductionPluginSandbox, PluginSandboxError> {
         _execution_cache: Arc::new(execution_cache),
         execution_root,
     })
+}
+
+#[cfg(target_os = "macos")]
+const EXECUTION_CACHE_PREFIX: &str = "lumvise-plugins-";
+
+#[cfg(target_os = "macos")]
+fn execution_cache_in(temporary: &Path) -> std::io::Result<TempDir> {
+    tempfile::Builder::new()
+        .prefix(&format!("{EXECUTION_CACHE_PREFIX}{}-", std::process::id()))
+        .tempdir_in(temporary)
+}
+
+/// An app that exits does not drop its cache of about 100 MB, so the next start removes it.
+#[cfg(target_os = "macos")]
+fn remove_abandoned_caches(temporary: &Path) {
+    for entry in std::fs::read_dir(temporary).into_iter().flatten().flatten() {
+        let name = entry.file_name();
+        let owner = name
+            .to_str()
+            .and_then(|name| name.strip_prefix(EXECUTION_CACHE_PREFIX))
+            .and_then(|rest| rest.split_once('-'))
+            .and_then(|(owner, _)| owner.parse::<libc::pid_t>().ok())
+            .filter(|owner| *owner > 0);
+        let is_folder = entry.file_type().is_ok_and(|kind| kind.is_dir());
+        if !is_folder || owner.is_none_or(process_exists) {
+            continue;
+        }
+        if let Err(error) = std::fs::remove_dir_all(entry.path()) {
+            tracing::warn!(path = %entry.path().display(), %error, "abandoned plugin cache was not removed");
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn process_exists(process: libc::pid_t) -> bool {
+    // SAFETY: signal 0 sends nothing; it only reports whether the process exists.
+    let reached = unsafe { libc::kill(process, 0) } == 0;
+    reached || std::io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH)
 }
 
 #[cfg(target_os = "macos")]
@@ -457,5 +497,30 @@ mod tests {
 
         assert_eq!(command.get_program(), executable.as_os_str());
         assert_eq!(command.get_current_dir(), Some(package_root.as_path()));
+    }
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod cache_tests {
+    use super::*;
+
+    #[test]
+    fn only_caches_of_ended_processes_are_removed() {
+        let temporary = tempfile::tempdir().unwrap();
+        let mut ended = Command::new("/usr/bin/true").spawn().unwrap();
+        ended.wait().unwrap();
+        let folder = |name: String| {
+            let path = temporary.path().join(name);
+            std::fs::create_dir_all(path.join("plugin/digest")).unwrap();
+            path
+        };
+        let abandoned = folder(format!("{EXECUTION_CACHE_PREFIX}{}-a", ended.id()));
+        let foreign = folder(format!("other-{}-a", ended.id()));
+        let running = execution_cache_in(temporary.path()).unwrap();
+
+        remove_abandoned_caches(temporary.path());
+
+        assert!(!abandoned.exists());
+        assert!(foreign.exists() && running.path().exists());
     }
 }
