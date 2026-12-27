@@ -18,6 +18,7 @@ use lumvise_plugin_runtime::{
 };
 use lumvise_plugin_sdk::{HostCallTransport, PluginApplication, PluginContext, PluginError};
 use lumvise_plugin_semantic::SemanticPlugin;
+use sha2::{Digest, Sha256};
 use std::sync::{
     Mutex,
     atomic::{AtomicBool, Ordering},
@@ -1009,6 +1010,66 @@ impl HostPluginInvoker for SpentPublicationStep {
     }
 }
 
+/// A program that writes to a file of the project whenever a save lands, like a running log.
+struct SteadyWriter {
+    semantic: Arc<SemanticImportPublisher>,
+    log: std::path::PathBuf,
+    saves: Mutex<usize>,
+}
+
+impl ImportPublicationPort for SteadyWriter {}
+
+impl HostPluginInvoker for SteadyWriter {
+    fn invoke_plugin(&self, request: HostPluginInvocation) -> Result<Value, HostCapabilityError> {
+        let output = self.semantic.invoke_plugin(request)?;
+        if output["ingestion_status"] == "completed" {
+            let mut saves = self.saves.lock().unwrap();
+            *saves += 1;
+            std::fs::write(&self.log, format!("written after save {saves}\n")).unwrap();
+        }
+        Ok(output)
+    }
+}
+
+#[test]
+fn a_file_that_keeps_changing_is_saved_once_per_refresh() {
+    let root = tempfile::tempdir().unwrap();
+    let file = |name: &str| root.path().join(name);
+    // The call stays ambiguous, so another definition brings its unchanged file into the scan.
+    std::fs::write(file("caller.rs"), "fn caller() { shared(); }\n").unwrap();
+    for name in ["one.rs", "two.rs"] {
+        std::fs::write(file(name), "fn shared() {}\n").unwrap();
+    }
+    let host = SharedImportHost::new(Arc::new(LocalPersistence::in_memory().unwrap()), "client");
+    let writer = Arc::new(SteadyWriter {
+        semantic: host.publisher.clone(),
+        log: file("run.txt"),
+        saves: Mutex::new(0),
+    });
+    for refresh in 1..=3 {
+        std::fs::write(file(&format!("new_{refresh}.rs")), "fn shared() {}\n").unwrap();
+        drive_import(&host, root.path(), writer.clone()).unwrap();
+        assert_eq!(*writer.saves.lock().unwrap(), refresh);
+    }
+
+    drive_import(&host, root.path(), host.publisher.clone()).unwrap();
+    let saved = host
+        .selected()
+        .elements
+        .into_iter()
+        .filter(|element| element.path == "run.txt")
+        .map(|element| element.metadata["indexer_metadata"]["source_digest_sha256"].clone())
+        .collect::<Vec<_>>();
+    assert_eq!(
+        saved,
+        [json!(format!(
+            "{:x}",
+            Sha256::digest(b"written after save 3\n")
+        ))],
+        "the last change arrives with the next refresh"
+    );
+}
+
 #[test]
 fn accepted_publication_acknowledges_after_its_step_budget_is_spent() {
     let root = checkout();
@@ -1513,11 +1574,7 @@ fn a_restarted_refresh_reads_only_changed_photos() {
 
     write("two.jpg", b"\xff\0new");
     let host = start();
-    assert_eq!(
-        import(&host, true),
-        2,
-        "the second scan knows the new photo"
-    );
+    assert_eq!(import(&host, true), 3, "both code files and the new photo");
     assert_ne!(digest(&host, "two.jpg"), old);
 }
 

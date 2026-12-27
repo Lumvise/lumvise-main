@@ -10,6 +10,7 @@ use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet},
     path::Path,
+    sync::Mutex,
 };
 
 const SETTLED_SCAN_KEY: &str = "settled-scan";
@@ -18,6 +19,8 @@ const BINARY_FILES_KEY: &str = "binary-files";
 pub(crate) struct IndexSourceCheckout {
     journal: IndexPublicationJournal,
     source: SemanticSourceUpsert,
+    /// While changes over the size limit wait: the paths that had their turn, so that others go first.
+    sent: Mutex<BTreeSet<String>>,
 }
 
 pub(crate) struct IndexSourceBase {
@@ -75,6 +78,7 @@ impl IndexSourceCheckout {
                 project_root.into(),
             )?,
             source,
+            sent: Mutex::default(),
         })
     }
 
@@ -202,9 +206,11 @@ impl IndexSourceCheckout {
         control: &InvocationControl,
     ) -> Result<Option<FrozenIndexPublication>> {
         self.freeze_batch_with_failures(batch, full, before, &[], control)
+            .map(|frozen| frozen.map(|(publication, _)| publication))
     }
 
-    /// Failed source paths retain their last accepted records and checkpoint.
+    /// Failed source paths retain their last accepted records and checkpoint. The flag tells that
+    /// changes over the size limit were left for the next publication.
     /// Example: freeze healthy files with `failed_paths = &["broken.pdf".into()]`.
     pub(crate) fn freeze_batch_with_failures(
         &self,
@@ -213,7 +219,7 @@ impl IndexSourceCheckout {
         before: IndexSourceBase,
         failed_paths: &[String],
         control: &InvocationControl,
-    ) -> Result<Option<FrozenIndexPublication>> {
+    ) -> Result<Option<(FrozenIndexPublication, bool)>> {
         let recovery = before.recovery_observation.as_ref();
         if recovery.is_some()
             && (!full
@@ -306,10 +312,26 @@ impl IndexSourceCheckout {
         changed.extend(successfully_projected_invalidations);
         changed.retain(|path| !protected.contains(path.as_str()));
         let mut callers = source_projection::affected_callers(&batch, &changed);
+        let mut left_over = false;
         if !whole && before.invalidated_paths.is_empty() && recovery.is_none() {
-            callers.extend(self.outdated_callers(&batch, &paths, complete, control)?);
+            let known = self.accepted_elements(&batch, &paths, complete, control)?;
+            callers.extend(self.outdated_callers(&batch, &paths, &known, control)?);
             callers.retain(|path| !protected.contains(path.as_str()));
-            changed = source_projection::bounded_changed_paths(&batch, &changed, &callers);
+            let mut sent = self.sent.lock().unwrap_or_else(|error| error.into_inner());
+            let selected = source_projection::bounded_changed_paths(
+                &batch, &changed, &callers, &accepted, &sent,
+            );
+            let mut waiting = &changed | &callers;
+            waiting.retain(|path| !selected.contains(path));
+            left_over = !waiting.is_empty();
+            if waiting.is_subset(&sent) {
+                sent.clear(); // Every path had its turn.
+            }
+            if left_over {
+                sent.extend(selected.iter().cloned());
+            }
+            changed = selected;
+            source_projection::postpone_connections(&mut batch, &changed, &known);
         } else {
             changed.extend(callers);
         }
@@ -365,7 +387,7 @@ impl IndexSourceCheckout {
         } else {
             self.journal.freeze(&frozen, control)?;
         }
-        Ok(Some(frozen))
+        Ok(Some((frozen, left_over)))
     }
 
     /// Advances only the scope that Semantic actually accepted.
@@ -574,14 +596,15 @@ impl IndexSourceCheckout {
         Ok(())
     }
 
+    /// The accepted ID of each element in `paths` and of each connection target by its scanner ID.
     /// `complete` tells that `paths` holds every row, so an unknown target is a new element.
-    fn outdated_callers(
+    fn accepted_elements(
         &self,
         batch: &IndexBatchRequest,
         paths: &[CheckpointPath],
         complete: bool,
         control: &InvocationControl,
-    ) -> Result<BTreeSet<String>> {
+    ) -> Result<BTreeMap<String, String>> {
         let mut accepted: BTreeMap<String, String> = paths
             .iter()
             .flat_map(|path| path.elements.clone())
@@ -600,6 +623,16 @@ impl IndexSourceCheckout {
                 }
             }
         }
+        Ok(accepted)
+    }
+
+    fn outdated_callers(
+        &self,
+        batch: &IndexBatchRequest,
+        paths: &[CheckpointPath],
+        accepted: &BTreeMap<String, String>,
+        control: &InvocationControl,
+    ) -> Result<BTreeSet<String>> {
         // A connection is stored with the path of its source, so other paths hold none of these.
         let sources: BTreeSet<_> = batch
             .semantic_elements
@@ -618,7 +651,7 @@ impl IndexSourceCheckout {
             .acknowledged_connections(&connections, control)?;
         Ok(source_projection::outdated_callers(
             batch,
-            &accepted,
+            accepted,
             &connections,
         ))
     }

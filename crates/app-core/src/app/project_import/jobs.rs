@@ -633,12 +633,6 @@ fn freeze_import_projection(
     let Some(batch) = prepared.batch.take() else {
         return Ok(());
     };
-    let projected_paths = batch
-        .semantic_elements
-        .iter()
-        .map(|element| &element.path)
-        .collect::<BTreeSet<_>>()
-        .len();
     let failed: Vec<_> = prepared
         .failures
         .iter()
@@ -648,7 +642,7 @@ fn freeze_import_projection(
         .scan
         .as_ref()
         .is_some_and(PreparedProjectScan::is_full_snapshot);
-    state.frozen = prepared
+    let frozen = prepared
         .session
         .source_checkout
         .as_ref()
@@ -664,10 +658,8 @@ fn freeze_import_projection(
             execution.control,
         )
         .map_err(revisions::source_failure)?;
-    prepared.more_chunks = state
-        .frozen
-        .as_ref()
-        .is_some_and(|frozen| frozen.inventory.len() < projected_paths);
+    prepared.more_chunks = frozen.as_ref().is_some_and(|(_, left_over)| *left_over);
+    state.frozen = frozen.map(|(publication, _)| publication);
     Ok(())
 }
 

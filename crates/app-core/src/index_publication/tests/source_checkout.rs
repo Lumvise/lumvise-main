@@ -229,7 +229,7 @@ fn an_unaccepted_failed_path_does_not_expand_a_full_import_into_path_scopes() {
     let checkout = fixture.checkout(fixture.root.path(), "A");
     let before = checkout.before_scan(&control()).unwrap();
     let batch = fixture.projected_batch(&checkout, fixture.root.path());
-    let frozen = checkout
+    let (frozen, _) = checkout
         .freeze_batch_with_failures(
             batch,
             true,

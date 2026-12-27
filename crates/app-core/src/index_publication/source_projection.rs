@@ -57,6 +57,8 @@ pub(super) fn bounded_changed_paths(
     batch: &IndexBatchRequest,
     changed: &std::collections::BTreeSet<String>,
     callers: &std::collections::BTreeSet<String>,
+    accepted: &[IndexPathDigest],
+    sent: &std::collections::BTreeSet<String>,
 ) -> std::collections::BTreeSet<String> {
     let mut counts = BTreeMap::<&str, usize>::new();
     for element in &batch.semantic_elements {
@@ -67,8 +69,9 @@ pub(super) fn bounded_changed_paths(
         .iter()
         .map(|path| path.trim_end_matches('/'))
         .collect();
-    let mut selected = std::collections::BTreeSet::new();
-    let mut elements = 0;
+    let known: std::collections::BTreeSet<&str> =
+        accepted.iter().map(|entry| entry.path.as_str()).collect();
+    let mut groups = Vec::new();
     for path in &candidates {
         // A replace scope owns its whole subtree (SemanticPartition::contains_path), so a path
         // inside another candidate's scope travels with that scope's group.
@@ -88,14 +91,43 @@ pub(super) fn bounded_changed_paths(
             .map(|(member, _)| *member)
             .collect();
         let count: usize = group.iter().map(|member| counts[member]).sum();
+        groups.push((*path, group, count));
+    }
+    // What was sent before goes last, so a file that keeps changing holds nothing back. New files
+    // go first, because removed files leave with the first publication, and a renamed one keeps
+    // its history only if both ends are in it. Callers stay behind what they call.
+    groups.sort_by_key(|(path, _, _)| (sent.contains(*path), known.contains(path.as_str())));
+    let mut selected = std::collections::BTreeSet::new();
+    let mut elements = 0;
+    for (path, group, count) in groups {
         if !selected.is_empty() && elements + count > INCREMENTAL_PUBLICATION_ELEMENT_CAP {
             continue;
         }
-        selected.insert((*path).clone());
+        selected.insert(path.clone());
         selected.extend(group.into_iter().map(str::to_owned));
         elements += count;
     }
     selected
+}
+
+/// Leaves out connections to elements that only a later publication stores; `outdated_callers`
+/// then sends their files again.
+pub(super) fn postpone_connections(
+    batch: &mut IndexBatchRequest,
+    selected: &std::collections::BTreeSet<String>,
+    accepted: &BTreeMap<String, String>,
+) {
+    let later: std::collections::BTreeSet<_> = batch
+        .semantic_elements
+        .iter()
+        .filter(|element| !selected.contains(&element.path))
+        .map(|element| &element.semantic_element_id)
+        .filter(|id| !accepted.contains_key(*id))
+        .collect();
+    batch.semantic_relationships.retain(|edge| {
+        let target = edge.target_element_id.as_ref();
+        target.is_none_or(|target| !later.contains(target))
+    });
 }
 
 pub(super) fn outdated_callers(

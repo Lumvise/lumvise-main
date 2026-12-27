@@ -257,7 +257,7 @@ fn recovery_republishes_without_a_failing_path_whose_records_survived() {
             .projected_batch(checkout, source.fixture.root.path()),
         "b.rs",
     );
-    let frozen = checkout
+    let (frozen, _) = checkout
         .freeze_batch_with_failures(batch, true, before, &["b.rs".into()], &control())
         .unwrap()
         .unwrap();
