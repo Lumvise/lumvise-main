@@ -43,8 +43,10 @@ impl SemanticPartition {
         if self.replace_paths.is_empty() {
             return self.provider_instance_id.is_some();
         }
+        // Runs for every element and every replaced path of a save, so it must not allocate.
         self.replace_paths.iter().any(|replace| {
-            path == replace || path.starts_with(&format!("{}/", replace.trim_end_matches('/')))
+            let below = path.strip_prefix(replace.trim_end_matches('/'));
+            path == replace || below.is_some_and(|rest| rest.starts_with('/'))
         })
     }
 }
