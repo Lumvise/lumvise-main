@@ -139,7 +139,7 @@ impl<'db> SemanticStorage<'db> {
 
     /// Runs graph-dependent preparation outside the Grafeo writer gate, then
     /// applies only the prepared IDs while holding it. A conflicting graph
-    /// write retries preparation before opening SQL.
+    /// write repeats the preparation before opening SQL, and others wait for it.
     pub(crate) fn commit_preplanned_graph_write<P, R>(
         &self,
         prepare: impl Fn(&IndexedGraph) -> Result<P>,
@@ -154,7 +154,7 @@ impl<'db> SemanticStorage<'db> {
     /// For example, structure synchronization passes its no-op inspection plan.
     pub(crate) fn commit_prepared_graph_write<P, R>(
         &self,
-        initial: VersionedGraphPlan<P>,
+        initial: VersionedGraphPlan<'_, P>,
         prepare: impl Fn(&IndexedGraph) -> Result<P>,
         apply: impl Fn(&GraphTransaction<'_>, i64, &mut ChangeCollector, P) -> Result<R>,
     ) -> Result<R> {
@@ -164,7 +164,7 @@ impl<'db> SemanticStorage<'db> {
     /// Includes blob cleanup in the same publication fence; readers cannot race a new reference.
     pub(crate) fn commit_prepared_graph_write_with_sql<P, R>(
         &self,
-        initial: VersionedGraphPlan<P>,
+        initial: VersionedGraphPlan<'_, P>,
         prepare: impl Fn(&IndexedGraph) -> Result<P>,
         apply: impl Fn(&GraphTransaction<'_>, i64, &mut ChangeCollector, P) -> Result<R>,
         sql_finish: impl Fn(&Transaction<'_>, &R) -> Result<()>,
@@ -182,41 +182,37 @@ impl<'db> SemanticStorage<'db> {
     /// Validates and stages SQL records before the graph mutates, inside the same publication fence.
     pub(crate) fn commit_prepared_graph_write_with_sql_start<P, R>(
         &self,
-        initial: VersionedGraphPlan<P>,
+        initial: VersionedGraphPlan<'_, P>,
         prepare: impl Fn(&IndexedGraph) -> Result<P>,
         reserve: impl Fn(&Connection, &P) -> Result<i64>,
         stage: impl Fn(&Transaction<'_>, &P) -> Result<()>,
         apply: impl Fn(&GraphTransaction<'_>, i64, &mut ChangeCollector, P) -> Result<R>,
         sql_finish: impl Fn(&Transaction<'_>, &R) -> Result<()>,
     ) -> Result<R> {
-        const MAX_STALE_PLAN_RETRIES: usize = 8;
-        let mut pending_plan = Some(initial);
-        for _ in 0..MAX_STALE_PLAN_RETRIES {
+        let mut plan = initial;
+        loop {
             self.check_active()?;
-            let plan = pending_plan
-                .take()
-                .map_or_else(|| self.graph.plan(&prepare), Ok)?;
             let outcome =
                 self.commit_prepared_graph_attempt(plan, &reserve, &stage, &apply, &sql_finish)?;
             if let ConditionalGraphWrite::Applied(publication) = outcome {
                 return self.complete_graph_publication(publication);
             }
+            // Someone wrote after the plan was made. Nothing can outdate the next one.
+            self.check_active()?;
+            plan = self.graph.plan_reserved(&prepare)?;
         }
-        Err(DbError::Grafeo(
-            "semantic graph write remained stale after bounded retries".to_string(),
-        ))
     }
 
-    pub(super) fn commit_prepared_graph_attempt<P, R>(
+    fn commit_prepared_graph_attempt<P, R>(
         &self,
-        plan: VersionedGraphPlan<P>,
+        plan: VersionedGraphPlan<'_, P>,
         reserve: &impl Fn(&Connection, &P) -> Result<i64>,
         stage: &impl Fn(&Transaction<'_>, &P) -> Result<()>,
         apply: &impl Fn(&GraphTransaction<'_>, i64, &mut ChangeCollector, P) -> Result<R>,
         sql_finish: &impl Fn(&Transaction<'_>, &R) -> Result<()>,
     ) -> Result<ConditionalGraphWrite<GraphPostCommit<PublishedGraphValue<R>>>> {
-        let (revision, plan) = plan.into_parts();
-        self.graph.publish_exclusively(|lease| {
+        let (revision, plan, reserved) = plan.into_parts();
+        self.graph.publish_exclusively(reserved, |lease| {
             let conn = self.conn.write_conn();
             let publication = SemanticSqlPublication::new(&conn);
             let outcome = lease.commit(
@@ -274,7 +270,7 @@ impl<'db> SemanticStorage<'db> {
         Ok((value, commit_version, collector))
     }
 
-    pub(super) fn complete_graph_publication<R>(
+    fn complete_graph_publication<R>(
         &self,
         publication: GraphPostCommit<PublishedGraphValue<R>>,
     ) -> Result<R> {
@@ -482,26 +478,59 @@ mod tests {
     }
 
     #[test]
-    fn stale_preplanning_attempts_commit_no_sql_transaction() {
-        let db = DbCore::in_memory().unwrap();
-        let storage = db.storage_manager().semantic_storage();
-        super::reset_graph_publication_sql_commits();
-
-        let error = storage
-            .commit_preplanned_graph_write(
-                |_database| {
-                    storage.graph.write(|graph| {
-                        graph.create_node_with_props(&["AlwaysIntervening"], [])?;
-                        Ok(())
-                    })?;
+    fn a_write_gets_through_while_others_never_pause() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+        for outdated_before_commit in [false, true] {
+            let db = DbCore::in_memory().unwrap();
+            let storage = db.storage_manager().semantic_storage();
+            let passes = AtomicUsize::new(0);
+            super::reset_graph_publication_sql_commits();
+            std::thread::scope(|others| {
+                // Someone else starts to write in every pass; only the first can be overtaken.
+                let prepare = |_: &crate::local::grafeo::indexed_graph::IndexedGraph| {
+                    let pass = passes.fetch_add(1, Ordering::SeqCst);
+                    let (done, written) = mpsc::channel();
+                    let db = &db;
+                    others.spawn(move || {
+                        let other = element(&format!("other-{pass}"), "other");
+                        let storage = db.storage_manager().semantic_storage();
+                        storage.upsert_element(&other).unwrap();
+                        let _ = done.send(());
+                    });
+                    let first = pass == 0 && !outdated_before_commit;
+                    let wait = Duration::from_millis(if first { 10_000 } else { 200 });
+                    assert_eq!(written.recv_timeout(wait).is_ok(), first);
                     Ok(())
-                },
-                |_graph, _commit_version, _collector, ()| Ok(()),
-            )
-            .unwrap_err();
-
-        assert!(error.to_string().contains("remained stale"));
-        assert_eq!(super::graph_publication_sql_commits(), 0);
+                };
+                let initial = if outdated_before_commit {
+                    let initial = storage.graph.plan(|_| Ok(())).unwrap();
+                    storage
+                        .upsert_element(&element("before", "before"))
+                        .unwrap();
+                    initial
+                } else {
+                    storage.graph.plan(prepare).unwrap()
+                };
+                let commits = super::graph_publication_sql_commits();
+                storage
+                    .commit_prepared_graph_write(initial, prepare, |graph, version, _, ()| {
+                        let own = element("own", "own");
+                        super::super::graph_rows::insert_element_node(graph, &own, version)
+                            .map(|_| ())
+                    })
+                    .unwrap();
+                assert_eq!(super::graph_publication_sql_commits(), commits + 1);
+            });
+            let passes = passes.into_inner();
+            assert_eq!(passes, if outdated_before_commit { 1 } else { 2 });
+            let counts = storage.project_element_counts("/repo").unwrap();
+            let everyone = 1 + passes + usize::from(outdated_before_commit);
+            assert!(
+                matches!(counts, crate::SemanticResult::ProjectElementCounts { total_elements, .. } if total_elements as usize == everyone),
+                "{counts:?}"
+            );
+        }
     }
 
     fn gate_scan_work_after_relationship(

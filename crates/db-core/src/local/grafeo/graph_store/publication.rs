@@ -3,7 +3,7 @@
 
 use super::{
     ConditionalGraphWrite, GraphPostCommit, GraphState, GraphTransaction,
-    GraphTransactionCompletion,
+    GraphTransactionCompletion, WriterReservation, lock_ignoring_poison,
 };
 use crate::Result;
 use std::cell::Cell;
@@ -19,14 +19,15 @@ pub(crate) struct GraphPublication<'graph> {
 impl GraphState {
     /// Acquires the graph gate before a participant can acquire SQL.
     /// For example, semantic publication opens its SQL transaction in this callback.
-    pub(crate) fn publish_exclusively<R>(
-        &self,
+    pub(crate) fn publish_exclusively<'graph, R>(
+        &'graph self,
+        reserved: Option<WriterReservation<'graph>>,
         publish: impl FnOnce(&GraphPublication<'_>) -> Result<R>,
     ) -> Result<R> {
         // Initialize before taking any gate: startup publishes through these gates itself.
         // Held, so no release can close the graph and require a second initialization.
         let _graph = self.snapshot()?;
-        let (admission, writer) = self.acquire_publication_gate();
+        let (admission, writer) = self.acquire_publication_gate(reserved);
         let publication = GraphPublication {
             store: self,
             checkpoint_due: Cell::new(false),
@@ -40,16 +41,19 @@ impl GraphState {
         result
     }
 
-    fn acquire_publication_gate(&self) -> (MutexGuard<'_, ()>, RwLockWriteGuard<'_, ()>) {
+    fn acquire_publication_gate<'graph>(
+        &'graph self,
+        reserved: Option<WriterReservation<'graph>>,
+    ) -> (MutexGuard<'graph, ()>, RwLockWriteGuard<'graph, ()>) {
         #[cfg(test)]
         self.work
             .publication_attempts
             .fetch_add(1, Ordering::Release);
         let wait_started = Instant::now();
-        let admission = self
-            .write_admission
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let admission = match reserved {
+            Some(reserved) => reserved.admission,
+            None => lock_ignoring_poison(&self.write_admission),
+        };
         let writer = self
             .graph_gate
             .write()

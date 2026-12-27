@@ -250,7 +250,7 @@ fn stale_plan_retries_without_losing_the_intervening_write() {
         super::ConditionalGraphWrite::Stale
     ));
 
-    let (revision, ()) = store.plan(|_| Ok(())).unwrap().into_parts();
+    let (revision, (), _) = store.plan(|_| Ok(())).unwrap().into_parts();
     store
         .write_if_revision(revision, |graph| {
             graph.create_node_with_props(&["Retried"], [])?;
@@ -295,25 +295,37 @@ fn failed_optimistic_plan_preserves_errors_from_an_unchanged_graph() {
 }
 
 #[test]
-fn failed_optimistic_plan_keeps_its_retry_bound_under_continuous_writes() {
+fn a_plan_that_fails_again_on_an_unchanged_graph_reports_its_error() {
     let store = GraphStore::new(GrafeoDB::new_in_memory());
     let calls = std::cell::Cell::new(0);
     let result = store.plan::<()>(|_| {
         calls.set(calls.get() + 1);
-        store.write(|writer| writer.create_node_with_props(&["Intervening"], []))?;
+        if calls.get() == 1 {
+            store.write(|writer| writer.create_node_with_props(&["Intervening"], []))?;
+        }
         Err(DbError::invalid_value(
-            "continuously changed revision",
-            "a coherent read",
+            "missing body",
+            "an available revision body",
         ))
     });
+    assert!(result.err().unwrap().to_string().contains("missing body"));
     assert_eq!(calls.get(), 2);
-    assert!(
-        result
-            .err()
-            .unwrap()
-            .to_string()
-            .contains("continuously changed revision")
-    );
+}
+
+#[test]
+fn a_write_that_panicked_ends_later_plans_with_an_error() {
+    let store = GraphStore::new(GrafeoDB::new_in_memory());
+    let write = std::panic::AssertUnwindSafe(|| {
+        store.write_semantic_through_post_commit(|_| -> Result<()> { panic!() }, Ok, |()| 0)
+    });
+    assert!(std::panic::catch_unwind(write).is_err());
+
+    for plan in [
+        store.plan(|_| Ok(())).err(),
+        store.plan_reserved(|_| Ok(())).err(),
+    ] {
+        assert!(plan.unwrap().to_string().contains("stopped midway"));
+    }
 }
 
 #[test]

@@ -10,7 +10,7 @@ use grafeo_common::utils::error::TransactionError;
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, RwLock, Weak};
+use std::sync::{Arc, Mutex, MutexGuard, RwLock, Weak};
 use std::thread::{JoinHandle, ThreadId};
 use std::time::{Duration, Instant};
 
@@ -158,9 +158,17 @@ struct CachedProjection {
     projection: SemanticGraphProjection,
 }
 
-pub(crate) struct VersionedGraphPlan<T> {
+pub(crate) struct VersionedGraphPlan<'graph, T> {
     revision: u64,
     value: T,
+    reserved: Option<WriterReservation<'graph>>,
+}
+
+/// Lets no one else write until it is used or dropped. It also holds the graph: opening a released
+/// one again would write itself.
+pub(crate) struct WriterReservation<'graph> {
+    admission: MutexGuard<'graph, ()>,
+    _graph: Arc<IndexedGraph>,
 }
 
 pub(crate) enum ConditionalGraphWrite<T> {
@@ -223,13 +231,13 @@ pub(crate) struct GraphGateWork {
     pub(crate) stable_read_attempts: usize,
 }
 
-impl<T> VersionedGraphPlan<T> {
+impl<'graph, T> VersionedGraphPlan<'graph, T> {
     pub(crate) fn value(&self) -> &T {
         &self.value
     }
 
-    pub(crate) fn into_parts(self) -> (u64, T) {
-        (self.revision, self.value)
+    pub(crate) fn into_parts(self) -> (u64, T, Option<WriterReservation<'graph>>) {
+        (self.revision, self.value, self.reserved)
     }
 }
 
@@ -673,33 +681,57 @@ impl GraphState {
         });
     }
 
-    /// Runs a graph-dependent planner against an unlocked snapshot. It retries
-    /// once when a concurrent writer advances the revision, then returns the
-    /// observed revision for a conditional writer to validate. Returning a
-    /// stale plan after bounded planning prevents a planner that continuously
-    /// induces writes from spinning forever outside the writer gate.
+    /// Runs a graph-dependent planner while others may write. If one of them did, it runs again
+    /// while they wait: otherwise small writes could outdate the plan of a large one forever.
     pub(crate) fn plan<T>(
         &self,
         plan: impl Fn(&IndexedGraph) -> Result<T>,
-    ) -> Result<VersionedGraphPlan<T>> {
-        const MAX_PLANNING_ATTEMPTS: usize = 2;
+    ) -> Result<VersionedGraphPlan<'_, T>> {
         let database = self.snapshot()?;
-        let mut attempts = 0;
-
-        loop {
-            let revision = self.revision.load(Ordering::Acquire);
-            if !revision.is_multiple_of(2) {
-                std::hint::spin_loop();
-                continue;
-            }
-            let value = plan(database.as_ref());
-            attempts += 1;
-            if self.revision.load(Ordering::Acquire) == revision
-                || attempts == MAX_PLANNING_ATTEMPTS
-            {
-                return value.map(|value| VersionedGraphPlan { revision, value });
-            }
+        let revision = self.settled_revision().or_else(|_| {
+            // A publication is under way; it holds this gate until it is done.
+            let _done = self.graph_gate.read().unwrap_or_else(|p| p.into_inner());
+            self.settled_revision()
+        })?;
+        let value = plan(database.as_ref());
+        if self.revision.load(Ordering::Acquire) != revision {
+            return self.plan_reserved(plan);
         }
+        value.map(|value| VersionedGraphPlan {
+            revision,
+            value,
+            reserved: None,
+        })
+    }
+
+    /// Runs a planner while no one else can write, so nothing outdates its plan before it is
+    /// published. The planner must not write itself: it would wait for its own reservation.
+    pub(crate) fn plan_reserved<T>(
+        &self,
+        plan: impl Fn(&IndexedGraph) -> Result<T>,
+    ) -> Result<VersionedGraphPlan<'_, T>> {
+        let graph = self.snapshot()?;
+        let admission = lock_ignoring_poison(&self.write_admission);
+        Ok(VersionedGraphPlan {
+            revision: self.settled_revision()?,
+            value: plan(graph.as_ref())?,
+            reserved: Some(WriterReservation {
+                admission,
+                _graph: graph,
+            }),
+        })
+    }
+
+    /// The revision unless a publication is under way. One that panicked never ends: without
+    /// this error, later writes would wait for it forever.
+    fn settled_revision(&self) -> Result<u64> {
+        let revision = self.revision.load(Ordering::Acquire);
+        if revision.is_multiple_of(2) {
+            return Ok(revision);
+        }
+        Err(DbError::Grafeo(
+            "an earlier graph write stopped midway".to_string(),
+        ))
     }
 
     /// Checkpoints a published graph while allowing stable readers to proceed.
@@ -928,7 +960,7 @@ impl GraphState {
         after_commit: impl FnOnce(R) -> Result<T>,
         mutation_count: impl FnOnce(&T) -> usize,
     ) -> Result<GraphPostCommit<T>> {
-        match self.publish_exclusively(|publication| {
+        match self.publish_exclusively(None, |publication| {
             publication.commit(None, write, after_commit, mutation_count)
         })? {
             ConditionalGraphWrite::Applied(result) => Ok(result),

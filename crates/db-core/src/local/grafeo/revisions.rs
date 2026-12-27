@@ -42,6 +42,7 @@ impl<'db> SemanticStorage<'db> {
             return Ok(replay);
         }
         let prepare = |graph: &IndexedGraph| {
+            self.check_active()?; // Others may have to wait for this.
             require_no_history_deletion(graph, &request.project_root)?;
             let commit_version = latest_published_commit_version(&self.conn.read_conn())?;
             let scoped = super::revision_basis::load_publication_basis(
