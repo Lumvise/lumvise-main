@@ -14,7 +14,7 @@ impl SemanticStructureReconciliation {
         incoming: &[SemanticElement],
         matched_at: &str,
     ) -> Self {
-        reconcile_semantic_elements(existing, incoming, matched_at)
+        reconcile_semantic_elements(existing, BTreeSet::new(), incoming, matched_at)
     }
 }
 
@@ -34,12 +34,15 @@ pub struct SemanticStructureReconciliation {
     pub remaps: Vec<SemanticIdentityRemap>,
 }
 
+/// `settled` IDs are not matched by content, although their elements are not among the existing ones.
 pub(crate) fn reconcile_semantic_elements(
     existing_elements: &[SemanticElement],
+    settled: BTreeSet<String>,
     incoming_elements: &[SemanticElement],
     matched_at: &str,
 ) -> SemanticStructureReconciliation {
-    let index = ExistingElementIndex::new(existing_elements);
+    let mut index = ExistingElementIndex::new(existing_elements);
+    index.ids.extend(settled);
     let mut remap_by_incoming = BTreeMap::new();
     let mut remaps = Vec::new();
     let mut active_elements = Vec::new();
@@ -147,6 +150,11 @@ fn match_candidate<'a>(
     let distance = fingerprint_hamming_distance(left, right)?;
     (distance <= MAX_SIMHASH_DISTANCE)
         .then(|| MatchCandidate::similar(existing, distance, context_score))
+}
+
+pub(crate) fn similar_fingerprints(left: &str, right: &str) -> bool {
+    fingerprint_hamming_distance(left, right)
+        .is_some_and(|distance| distance <= MAX_SIMHASH_DISTANCE)
 }
 
 fn fingerprint_algorithms_match(left: &SemanticElement, right: &SemanticElement) -> bool {
@@ -372,11 +380,13 @@ impl<'a> MatchCandidate<'a> {
         }
     }
 
-    fn sort_key(&self) -> (u32, u8, u8, String) {
+    fn sort_key(&self) -> (u32, u8, u8, Option<i64>, String) {
         (
             self.distance.unwrap_or(0),
             u8::MAX.saturating_sub(self.context_score),
             100u8.saturating_sub(self.confidence),
+            // Several with the same text keep their order.
+            self.element.start_line,
             self.element.semantic_element_id.clone(),
         )
     }

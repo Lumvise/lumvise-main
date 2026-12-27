@@ -414,7 +414,15 @@ impl<'a> RevisionBasisRows<'a> {
                 continue;
             }
             // Policy follows the same ancestry links; intermediate bodies are not publication input.
-            pending.extend(self.successors(&record)?);
+            let newer = self.successors(&record)?;
+            if newer.is_empty() && record.kind == SemanticRecordKind::Element {
+                self.record(&record)?;
+                if self.records.contains_key(&record) {
+                    // An element that comes back takes the notes from where it ended.
+                    self.associations(&record.record_id)?;
+                }
+            }
+            pending.extend(newer);
         }
         Ok(())
     }

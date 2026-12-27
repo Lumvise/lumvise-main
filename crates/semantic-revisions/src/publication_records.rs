@@ -1,4 +1,6 @@
 //! Element revision allocation, working artifact updates and exact endpoint remapping.
+use crate::fingerprint::fingerprints_match_exactly;
+use crate::matching::{reconcile_semantic_elements, similar_fingerprints};
 use crate::revision_index::*;
 use crate::*;
 use std::collections::{BTreeMap, BTreeSet};
@@ -34,11 +36,17 @@ pub(crate) fn prepare_structure(
                 .is_none_or(|partition| partition.contains_element(element))
         })
         .collect::<Vec<_>>();
+    let in_scope = crate::publication_basis::scoped_selected_elements(
+        state,
+        head,
+        &structure_coverage(request),
+    );
     let reconciled = reconcile_structure(
         state,
         request,
         head,
         &existing,
+        &in_scope,
         &structure.elements,
         timestamp,
     )?;
@@ -51,16 +59,94 @@ pub(crate) fn prepare_structure(
         commit_version,
     )?;
     // Header scope survives acknowledged loss; replacing only readable bodies leaves broken members selected.
-    plan.replaced = crate::publication_basis::scoped_selected_elements(
-        state,
-        head,
-        &structure_coverage(request),
-    )
-    .into_iter()
-    .collect();
+    plan.replaced = in_scope.into_iter().collect();
     plan.removed_connections = owned_connection_ids(state, head, &plan.replaced);
     plan.connections = prepare_connections(state, request, head, &plan, &structure.relationships)?;
     Ok(plan)
+}
+
+type ElementPlace<'a> = (&'a str, &'a str, &'a str);
+
+fn element_place(element: &SemanticElement) -> ElementPlace<'_> {
+    (&element.path, &element.element_kind, &element.name)
+}
+
+/// The elements at each place in the order of their file, such as methods of one name.
+fn by_place<'a>(
+    elements: impl Iterator<Item = &'a SemanticElement>,
+) -> BTreeMap<ElementPlace<'a>, Vec<&'a SemanticElement>> {
+    let mut places = BTreeMap::<_, Vec<_>>::new();
+    for element in elements {
+        places
+            .entry(element_place(element))
+            .or_default()
+            .push(element);
+    }
+    for elements in places.values_mut() {
+        elements.sort_by_key(|element| element.start_line);
+    }
+    places
+}
+
+/// The stored and the sent ID of what is unchanged at one place. Several with the same text keep
+/// their order; when one of them was added, changed or removed, the others keep their number.
+fn unchanged_at_place<'a>(
+    stored: &[&'a SemanticElement],
+    incoming: &[&'a SemanticElement],
+) -> Vec<(&'a str, &'a str)> {
+    let mut same_text = BTreeMap::<&str, [Vec<(usize, &str)>; 2]>::new();
+    for (side, elements) in [stored, incoming].into_iter().enumerate() {
+        for (number, element) in elements.iter().enumerate() {
+            if let Some(text) = element.content_fingerprint.as_deref() {
+                let same = same_text.entry(text).or_default();
+                same[side].push((number, &element.semantic_element_id));
+            }
+        }
+    }
+    let mut pairs = Vec::new();
+    for mut sides in same_text.into_values() {
+        if sides[0].len() != sides[1].len() {
+            let [before, now] = sides.each_ref().map(|side| {
+                let numbers = side.iter().map(|(number, _)| *number);
+                numbers.collect::<BTreeSet<_>>()
+            });
+            for side in &mut sides {
+                side.sort_by_key(|(number, _)| !(before.contains(number) && now.contains(number)));
+            }
+        }
+        let [stored, incoming] = sides;
+        let ids = stored.into_iter().zip(incoming);
+        pairs.extend(ids.map(|((_, stored), (_, sent))| (stored, sent)));
+    }
+    pairs
+}
+
+fn content_matches(
+    stored: &SemanticStoredRevision,
+    incoming: &SemanticElement,
+    matches: fn(&str, &str) -> bool,
+) -> bool {
+    let SemanticRevisionBody::Element(stored) = &stored.body else {
+        return false;
+    };
+    let prints = stored.content_fingerprint.as_deref();
+    prints
+        .zip(incoming.content_fingerprint.as_deref())
+        .is_some_and(|(stored, incoming)| matches(stored, incoming))
+}
+
+/// The ID of a version whose sent ID already belongs to a stored one.
+fn next_revision_id(
+    state: &SemanticRevisionState,
+    request: &SemanticRevisionPublication,
+    sent: &str,
+) -> SemanticRevisionResult<String> {
+    revision_id(
+        &state.project_id,
+        &request.source_context,
+        &request.operation_id,
+        &SemanticRecordRef::element(sent),
+    )
 }
 
 fn reconcile_structure(
@@ -68,32 +154,177 @@ fn reconcile_structure(
     request: &SemanticRevisionPublication,
     head: &SemanticRevisionSelectionState,
     existing: &[SemanticElement],
+    in_scope: &BTreeSet<SemanticRecordRef>,
     incoming: &[SemanticElement],
     timestamp: &SemanticRevisionTimestamp,
 ) -> SemanticRevisionResult<Vec<(String, SemanticElement)>> {
+    let index = record_index(state);
+    let body = |record: &SemanticRecordRef| match &index.get(record)?.body {
+        SemanticRevisionBody::Element(element) => Some(element),
+        _ => None,
+    };
+    let place = |record: &SemanticRecordRef| body(record).map(element_place);
+    let mut in_scope = in_scope.clone();
     let selected = head.records.iter().cloned().collect::<BTreeSet<_>>();
     let successors = source_successors(state, &request.source_context);
+    // An ID that does not come from the place says by itself that this is the element that moved.
+    let independent = |element: &SemanticElement| {
+        let own = SemanticRecordRef::element(&element.semantic_element_id);
+        place(&own).is_some_and(|first| first != element_place(element))
+    };
     let mut aliases = BTreeMap::new();
-    for element in incoming {
-        let original = SemanticRecordRef::element(&element.semantic_element_id);
-        if let Some(accepted) = selected_successor(&successors, &original, &selected)? {
-            aliases.insert(original.record_id, accepted.record_id);
+    // What such an ID leads to is not matched by its place.
+    let mut claimed = BTreeSet::new();
+    for element in incoming.iter().filter(|element| independent(element)) {
+        let own = SemanticRecordRef::element(&element.semantic_element_id);
+        claimed.extend(latest_successors(&successors, &own, &selected).0);
+    }
+    // What is unchanged at its place is itself. Its ID can be another one now, because the
+    // scanner numbers elements of one name by their position in the file.
+    let before = by_place(existing.iter().filter(|element| {
+        !claimed.contains(&SemanticRecordRef::element(&element.semantic_element_id))
+    }));
+    let placed = by_place(incoming.iter().filter(|element| !independent(element)));
+    for (place, now) in &placed {
+        let before = before.get(place).map_or(&[][..], Vec::as_slice);
+        for (there, id) in unchanged_at_place(before, now) {
+            aliases.insert(id.to_owned(), there.to_owned());
         }
     }
-    let normalized = incoming
+    let mut owned = aliases.values().cloned().collect::<BTreeSet<_>>();
+    let mut away = Vec::new();
+    let mut gone = BTreeMap::new();
+    let mut former = BTreeMap::new();
+    let mut unsure = BTreeSet::new();
+    // One history can hold the IDs of several places. Its end belongs to the element sent under
+    // that very ID; without one, the latest of those sent speaks for it.
+    let mut latest_first = incoming
         .iter()
-        .cloned()
-        .map(|mut element| {
-            element.semantic_element_id = aliases
-                .get(&element.semantic_element_id)
-                .cloned()
-                .unwrap_or(element.semantic_element_id);
-            element.parent_element_id = element
-                .parent_element_id
-                .map(|id| aliases.get(&id).cloned().unwrap_or(id));
-            element
-        })
+        .filter(|element| !aliases.contains_key(&element.semantic_element_id))
         .collect::<Vec<_>>();
+    latest_first.sort_by_key(|element| {
+        let own = SemanticRecordRef::element(&element.semantic_element_id);
+        let superseded = successors.contains_key(&own) && !selected.contains(&own);
+        let created = index.get(&own).map(|stored| stored.created_at_ms);
+        (superseded, std::cmp::Reverse(created))
+    });
+    for element in latest_first {
+        let original = SemanticRecordRef::element(&element.semantic_element_id);
+        let here = Some(element_place(element));
+        let (mut alive, ended) = latest_successors(&successors, &original, &selected);
+        if alive.is_empty() {
+            // What is gone counts as if it were still at its last place, so it comes back with its notes.
+            let last = ended
+                .iter()
+                .filter_map(|record| Some((index.get(record)?, body(record)?)))
+                .max_by_key(|(stored, _)| stored.created_at_ms);
+            if let Some((stored, body)) = last {
+                former.entry(element_place(body)).or_insert(body);
+                in_scope.insert(stored.record.clone());
+                alive.insert(stored.record.clone());
+                gone.insert(stored.record.record_id.clone(), *stored);
+                if !independent(element) && !content_matches(stored, element, similar_fingerprints)
+                {
+                    unsure.insert(&element.semantic_element_id);
+                }
+            }
+        }
+        let (mut accepted, moved): (BTreeSet<_>, BTreeSet<_>) =
+            alive.into_iter().partition(|record| place(record) == here);
+        if accepted.is_empty() && independent(element) {
+            accepted = moved.intersection(&in_scope).cloned().collect();
+        }
+        match only_successor(&original, accepted)? {
+            Some(accepted) if owned.insert(accepted.record_id.clone()) => {
+                aliases.insert(original.record_id, accepted.record_id);
+            }
+            Some(taken) => away.push((element, [taken].into())),
+            None if !moved.is_empty() => away.push((element, moved)),
+            None => {}
+        }
+    }
+    // What no ID led to continues the one that is left at its place. What was there formerly
+    // gives way to it, unless it resembles what arrives or the one left there moves back.
+    let open = incoming.iter().filter(|element| {
+        let id = &element.semantic_element_id;
+        !aliases.contains_key(id) || unsure.contains(id)
+    });
+    let arriving = by_place(open);
+    let left = existing
+        .iter()
+        .filter(|element| !owned.contains(&element.semantic_element_id));
+    let mut left = by_place(left);
+    for (place, element) in former {
+        left.entry(place).or_insert_with(|| vec![element]);
+    }
+    let returning = away
+        .iter()
+        .flat_map(|(_, moved)| moved)
+        .map(|record| record.record_id.as_str())
+        .collect::<BTreeSet<_>>();
+    for (place, arriving) in arriving {
+        if let ([element], Some([there])) = (&arriving[..], left.get(&place).map(Vec::as_slice)) {
+            let (id, there) = (&element.semantic_element_id, &there.semantic_element_id);
+            if !(aliases.contains_key(id) && returning.contains(there.as_str()))
+                && owned.insert(there.clone())
+            {
+                aliases.insert(id.clone(), there.clone());
+            }
+        }
+    }
+    let decide = |aliases: &BTreeMap<String, String>| {
+        let named = incoming
+            .iter()
+            .cloned()
+            .map(|mut element| {
+                element.semantic_element_id = aliases
+                    .get(&element.semantic_element_id)
+                    .cloned()
+                    .unwrap_or(element.semantic_element_id);
+                element.parent_element_id = element
+                    .parent_element_id
+                    .map(|id| aliases.get(&id).cloned().unwrap_or(id));
+                element
+            })
+            .collect::<Vec<_>>();
+        // What comes back unchanged is itself, even when a copy of it leaves in this save.
+        let settled = named
+            .iter()
+            .filter(|element| {
+                gone.get(&element.semantic_element_id)
+                    .is_some_and(|stored| {
+                        content_matches(stored, element, fingerprints_match_exactly)
+                    })
+            })
+            .map(|element| element.semantic_element_id.clone())
+            .collect();
+        let decided = reconcile_semantic_elements(existing, settled, &named, &timestamp.rfc3339);
+        (named, decided)
+    };
+    // What arrives under the ID of an element that lives on elsewhere is new, unless that one is back.
+    away.retain(|(element, _)| !aliases.contains_key(&element.semantic_element_id));
+    for (element, _) in &away {
+        let id = &element.semantic_element_id;
+        aliases.insert(id.clone(), next_revision_id(state, request, id)?);
+    }
+    let mut continued = BTreeSet::new();
+    if !away.is_empty() {
+        let remaps = decide(&aliases).1.remaps.into_iter();
+        continued.extend(remaps.map(|remap| remap.resolved_id));
+    }
+    for (element, moved) in away {
+        // It is not back when another one took it over, when it moves on, or when this save cannot tell.
+        let back = moved.into_iter().find(|record| {
+            let moves_on = continued.contains(&record.record_id)
+                && !content_matches(index[record], element, fingerprints_match_exactly);
+            in_scope.contains(record) && !owned.contains(&record.record_id) && !moves_on
+        });
+        if let Some(back) = back {
+            owned.insert(back.record_id.clone());
+            aliases.insert(element.semantic_element_id.clone(), back.record_id);
+        }
+    }
+    let (normalized, reconciled) = decide(&aliases);
     unique_nonempty(
         &normalized
             .iter()
@@ -101,14 +332,12 @@ fn reconcile_structure(
             .collect::<Vec<_>>(),
         "one incoming record per selected revision family",
     )?;
-    let reconciled =
-        SemanticStructureReconciliation::between(existing, &normalized, &timestamp.rfc3339);
     let resolved = reconciled
         .remaps
         .iter()
         .map(|remap| (&remap.incoming_id, &remap.resolved_id))
         .collect::<BTreeMap<_, _>>();
-    Ok(incoming
+    let elements = incoming
         .iter()
         .zip(reconciled.active_elements)
         .map(|(original, mut element)| {
@@ -121,7 +350,8 @@ fn reconcile_structure(
             }
             (original.semantic_element_id.clone(), element)
         })
-        .collect())
+        .collect();
+    Ok(elements)
 }
 
 fn allocate_elements(
@@ -138,30 +368,20 @@ fn allocate_elements(
         .collect::<BTreeMap<_, _>>();
     let mut changed = changed_element_ids(state, &incoming, &old);
     propagate_changed_parents(&incoming, &mut changed);
+    let index = record_index(state);
     let mut ids = BTreeMap::new();
-    for (_, element) in &incoming {
-        let previous = SemanticRecordRef::element(&element.semantic_element_id);
-        let id = if changed.contains(&element.semantic_element_id) {
-            revision_id(
-                &state.project_id,
-                &request.source_context,
-                &request.operation_id,
-                &previous,
-            )?
-        } else {
+    for (sent, element) in &incoming {
+        let id = if !changed.contains(&element.semantic_element_id) {
             element.semantic_element_id.clone()
+        } else if !index.contains_key(&SemanticRecordRef::element(sent)) {
+            // Only a record under the sent ID lets the element be found again once it is gone.
+            sent.clone()
+        } else {
+            next_revision_id(state, request, sent)?
         };
         ids.insert(element.semantic_element_id.clone(), id);
     }
-    finish_elements(
-        state,
-        request,
-        incoming,
-        &old,
-        &ids,
-        timestamp,
-        commit_version,
-    )
+    finish_elements(state, request, incoming, &ids, timestamp, commit_version)
 }
 
 fn changed_element_ids(
@@ -243,7 +463,6 @@ fn finish_elements(
     state: &SemanticRevisionState,
     request: &SemanticRevisionPublication,
     incoming: Vec<(String, SemanticElement)>,
-    old: &BTreeMap<&String, &SemanticElement>,
     ids: &BTreeMap<String, String>,
     timestamp: &SemanticRevisionTimestamp,
     commit_version: i64,
@@ -258,8 +477,10 @@ fn finish_elements(
             .parent_element_id
             .map(|parent| ids.get(&parent).cloned().unwrap_or(parent));
         if accepted == previous {
-            if let Some(previous) = old.get(&accepted.record_id) {
-                element.match_evidence = previous.match_evidence.clone();
+            if let Some(SemanticRevisionBody::Element(stored)) =
+                index.get(&accepted).map(|stored| &stored.body)
+            {
+                element.match_evidence = stored.match_evidence.clone();
             }
         }
         record_body(

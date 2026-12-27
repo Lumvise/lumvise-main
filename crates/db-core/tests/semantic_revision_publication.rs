@@ -578,6 +578,45 @@ fn resource_membership_reads_and_known_source_anchors_restore_the_exact_old_ids(
 }
 
 #[test]
+fn a_file_that_comes_back_has_its_notes_again() {
+    let local = LocalPersistence::in_memory().unwrap();
+    let save = |operation: &str, elements, file: &str| {
+        let mut request = edit(&local, operation, elements);
+        path_edit(&mut request, file);
+        publish(&local, request);
+    };
+    save("first", vec![element("a", "a.rs", 1)], "a.rs");
+    save("edit", vec![element("a", "a.rs", 2)], "a.rs");
+    let target = ArtifactDependencyTarget::SemanticElement {
+        semantic_element_id: "a".into(),
+    };
+    let mut note = edit(&local, "note", vec![]);
+    note.structure = None;
+    note.artifacts
+        .push(evidence_artifact("note", "body", target));
+    publish(&local, note);
+
+    let mut file = "a.rs";
+    // Unchanged, edited, and in another file under an ID of its own.
+    for (next, revision) in [("a.rs", 2), ("a.rs", 3), ("b.rs", 3)] {
+        save(&format!("gone before {next} {revision}"), vec![], file);
+        file = next;
+        let back = vec![element("a", file, revision)];
+        save(&format!("back in {next} {revision}"), back, file);
+        let found = selection(&local).unwrap();
+        let owners = found
+            .associations
+            .iter()
+            .map(|row| &row.semantic_element_id);
+        assert!(
+            owners.eq([&found.elements[0].semantic_element_id]),
+            "{next} {revision}: {:?}",
+            found.associations
+        );
+    }
+}
+
+#[test]
 fn a_second_empty_writable_selection_cannot_claim_an_existing_source_context() {
     let local = LocalPersistence::in_memory().unwrap();
     publish(

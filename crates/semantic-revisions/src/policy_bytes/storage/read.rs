@@ -285,6 +285,7 @@ impl ReadPlan {
                 &serde_json::to_string(&(context, &record))?,
                 None,
             );
+            let known = pending.len();
             pending.extend(self.metadata.iter().filter_map(|row| match row {
                 SemanticRevisionMetadata::Link(link)
                     if link.source_context == context && link.older == record =>
@@ -293,6 +294,17 @@ impl ReadPlan {
                 }
                 _ => None,
             }));
+            let key = StorageRowKey {
+                kind: "record".into(),
+                identity: serde_json::to_string(&record)?,
+            };
+            if pending.len() == known
+                && record.kind == SemanticRecordKind::Element
+                && self.rows.contains_key(&key)
+            {
+                // An element that comes back takes the notes from where it ended, even from another file.
+                self.index("association_element", &record.record_id, None);
+            }
         }
         Ok(())
     }

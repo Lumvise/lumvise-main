@@ -24,6 +24,8 @@ impl std::io::Write for RevisionDigestWriter {
 
 /// Plans an ID when a change needs a frozen-state successor or explicit checkpoint, not a working edit.
 /// Publication still decides acceptance and reuses unchanged bodies; this function does not mutate state.
+/// An element that arrives under an ID without a record is stored under that ID instead, any other
+/// changed element under the ID planned from the one it arrived with.
 /// Example: `semantic_revision_successor_id("lineage", "local", "edit-1", &SemanticRecordRef::artifact("body"))?`.
 pub fn revision_id(
     project_id: &str,
@@ -77,14 +79,16 @@ pub(crate) fn selected_elements(
         .collect()
 }
 
-pub(crate) fn selected_successor(
+/// Every selected record in which the requested one lives on, more than one is a fork, and where it ended otherwise.
+pub(crate) fn latest_successors(
     successors: &BTreeMap<&SemanticRecordRef, Vec<&SemanticRecordRef>>,
     requested: &SemanticRecordRef,
     selected: &BTreeSet<SemanticRecordRef>,
-) -> SemanticRevisionResult<Option<SemanticRecordRef>> {
+) -> (BTreeSet<SemanticRecordRef>, BTreeSet<SemanticRecordRef>) {
     let mut pending = vec![requested.clone()];
     let mut visited = BTreeSet::new();
     let mut candidates = BTreeSet::new();
+    let mut ended = BTreeSet::new();
     while let Some(record) = pending.pop() {
         if !visited.insert(record.clone()) {
             continue;
@@ -93,14 +97,29 @@ pub(crate) fn selected_successor(
             candidates.insert(record);
             continue;
         }
-        pending.extend(
-            successors
-                .get(&record)
-                .into_iter()
-                .flatten()
-                .map(|record| (*record).clone()),
-        );
+        match successors.get(&record) {
+            Some(newer) => pending.extend(newer.iter().map(|record| (*record).clone())),
+            None => _ = ended.insert(record),
+        }
     }
+    (candidates, ended)
+}
+
+pub(crate) fn selected_successor(
+    successors: &BTreeMap<&SemanticRecordRef, Vec<&SemanticRecordRef>>,
+    requested: &SemanticRecordRef,
+    selected: &BTreeSet<SemanticRecordRef>,
+) -> SemanticRevisionResult<Option<SemanticRecordRef>> {
+    only_successor(
+        requested,
+        latest_successors(successors, requested, selected).0,
+    )
+}
+
+pub(crate) fn only_successor(
+    requested: &SemanticRecordRef,
+    candidates: BTreeSet<SemanticRecordRef>,
+) -> SemanticRevisionResult<Option<SemanticRecordRef>> {
     if candidates.len() > 1 {
         return Err(SemanticRevisionError::invalid_value(
             &requested.record_id,

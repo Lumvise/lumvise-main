@@ -250,6 +250,50 @@ fn scoped_fetches_load_owned_connections_but_do_not_walk_the_whole_code_graph() 
 }
 
 #[test]
+fn an_element_that_comes_back_is_fetched_with_the_notes_from_the_file_where_it_ended() {
+    let mut project = ProjectFixture::new();
+    let save = |project: &mut ProjectFixture, id: &str, elements, file: &str| {
+        let mut edit = project.edit(id, elements);
+        path_edit(&mut edit, file);
+        project.publish(&edit);
+    };
+    save(
+        &mut project,
+        "first",
+        vec![element("a", "a.rs", "A")],
+        "a.rs",
+    );
+    // An ID of its own keeps the element when it moves.
+    let edit = project.edit("move", vec![element("a", "b.rs", "A")]);
+    project.publish(&edit);
+    let mut note = project.edit("note", vec![]);
+    note.structure = None;
+    note.artifacts.push(SemanticArtifactRevisionWrite {
+        checkpoint: false,
+        artifact: artifact("note", "a", "Note"),
+        media_type: "text/plain".into(),
+    });
+    project.publish(&note);
+    save(&mut project, "gone", vec![], "b.rs");
+
+    let mut back = project.edit("back", vec![element("a", "a.rs", "A")]);
+    path_edit(&mut back, "a.rs");
+    // The writer saw nothing in this file, so nothing else names the note.
+    back.expected.records.clear();
+    back.expected.artifact_edits.clear();
+    let intent = json!({"operation":"publication","request":back});
+    let facts = IndexedGatewayStorage::new(&project.state).read(&project.state, intent);
+    let full = project.plan(&back);
+    let commit = project.state.commit_version + 1;
+    let fetched = facts
+        .plan_publication(&back, &timestamp(project.now), commit)
+        .unwrap();
+    assert_eq!(full.associations.len(), 1);
+    assert_eq!(fetched.associations, full.associations);
+    assert_eq!(fetched.revision_links, full.revision_links);
+}
+
+#[test]
 fn accepted_operation_is_fetched_before_any_mutable_body_or_selection() {
     let mut project = connected_project();
     let edit = scoped_edit(&project);

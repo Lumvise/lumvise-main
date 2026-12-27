@@ -2,6 +2,7 @@
 use lumvise_contracts::{ArtifactDependency, ArtifactDependencyTarget};
 use lumvise_semantic_revisions::*;
 use serde_json::json;
+use std::collections::BTreeSet;
 
 mod common;
 use common::*;
@@ -62,7 +63,7 @@ fn disjoint_instances_preserve_both_edits_and_overlapping_stale_writers_conflict
             .elements
             .iter()
             .map(|element| element.metadata["body"].as_str().unwrap())
-            .collect::<std::collections::BTreeSet<_>>(),
+            .collect::<BTreeSet<_>>(),
         ["A2", "B2"].into_iter().collect()
     );
     let conflict = project.plan(&stale);
@@ -874,4 +875,622 @@ fn scoped_artifact_basis_changes_only_its_memberships_and_requires_exact_coverag
             )
             .is_err()
     );
+}
+
+/// An element as the indexer sends it: its ID is its place, the print follows the content.
+fn at(place: &str, body: &str, print: &str) -> SemanticElement {
+    let (path, name) = place.split_once(':').unwrap();
+    let mut element = element(place, path, body);
+    element.name = name.into();
+    element.content_fingerprint = Some(format!("fp1:{print}"));
+    element
+}
+
+// No two of these are similar, so only an ID or a place can connect them.
+const FIRST: &str = "0000000000000000:aa";
+const OTHER: &str = "ffffffffffffffff:bb";
+const THIRD: &str = "00000000ffffffff:cc";
+const FOURTH: &str = "ffffffff00000000:dd";
+
+/// Saves these files, or the whole project without any, and returns the ID each element got.
+fn save(
+    project: &mut ProjectFixture,
+    operation: &str,
+    elements: Vec<SemanticElement>,
+    files: &[&str],
+) -> Vec<String> {
+    let sent = elements
+        .iter()
+        .map(|element| element.semantic_element_id.clone())
+        .collect::<Vec<_>>();
+    let mut request = project.edit(operation, elements);
+    if !files.is_empty() {
+        request.structure.as_mut().unwrap().partition = Some(SemanticPartition {
+            project_root: ROOT.into(),
+            replace_paths: files.iter().map(|file| (*file).into()).collect(),
+            provider_instance_id: None,
+        });
+    }
+    let receipt = project.publish(&request);
+    sent.iter().map(|id| accepted_id(&receipt, id)).collect()
+}
+
+/// The versions right before this one.
+fn earlier(project: &ProjectFixture, id: &str) -> Vec<String> {
+    project
+        .state
+        .revision_links
+        .iter()
+        .filter(|link| link.newer.record_id == id)
+        .map(|link| link.older.record_id.clone())
+        .collect()
+}
+
+fn note(project: &mut ProjectFixture, name: &str, on: &str) {
+    let mut request = project.edit(name, vec![]);
+    request.structure = None;
+    request.artifacts.push(SemanticArtifactRevisionWrite {
+        checkpoint: false,
+        artifact: artifact(name, on, name),
+        media_type: "text/plain".into(),
+    });
+    project.publish(&request);
+}
+
+fn notes_on(project: &ProjectFixture, id: &str) -> BTreeSet<String> {
+    let rows = project.selected().associations;
+    let mine = rows.into_iter().filter(|row| row.semantic_element_id == id);
+    mine.map(|row| row.artifact_id).collect()
+}
+
+/// The functions `f` of `a.rs`, one per line, numbered by position like the indexer does.
+fn functions(prints: &[&str]) -> Vec<SemanticElement> {
+    let mut functions = vec![];
+    for (line, print) in prints.iter().enumerate() {
+        let mut function = at("a.rs:f", &format!("line {line}"), print);
+        function.start_line = Some(line as i64 + 1);
+        if line > 0 {
+            function.semantic_element_id = format!("a.rs:f#{}", line + 1);
+        }
+        functions.push(function);
+    }
+    functions
+}
+
+/// `a.rs:f` is now at another place; returns the ID it has there.
+fn moved_to(place: &str) -> (ProjectFixture, String) {
+    let mut project = ProjectFixture::new();
+    save(&mut project, "first", vec![at("a.rs:f", "f", FIRST)], &[]);
+    let after = vec![at(place, "f", FIRST)];
+    let moved = save(&mut project, "move", after, &["a.rs", "b.rs"]);
+    assert_eq!(earlier(&project, &moved[0]), ["a.rs:f"]);
+    (project, moved[0].clone())
+}
+
+#[test]
+fn something_new_at_the_old_place_of_a_moved_element_starts_its_own_history() {
+    for place in ["b.rs:f", "a.rs:g"] {
+        for (body, print) in [("new", OTHER), ("f", FIRST)] {
+            let (mut project, moved) = moved_to(place);
+            let mut inside = at("a.rs:inside", "inside", THIRD);
+            inside.parent_element_id = Some("a.rs:f".into());
+            let all = vec![at("a.rs:f", body, print), inside, at(place, "f2", FIRST)];
+            let ids = save(&mut project, "all at once", all, &[]);
+            assert!(earlier(&project, &ids[0]).is_empty(), "{place} {body}");
+            assert_eq!(earlier(&project, &ids[2]), [moved], "{place} {body}");
+            let selected = project.selected().elements;
+            let parents = selected
+                .iter()
+                .filter_map(|row| row.parent_element_id.as_ref());
+            assert_eq!(parents.collect::<Vec<_>>(), [&ids[0]], "{place} {body}");
+        }
+    }
+    for (body, print) in [("new", OTHER), ("f", FIRST)] {
+        let (mut project, moved) = moved_to("b.rs:f");
+        let new = save(
+            &mut project,
+            "new",
+            vec![at("a.rs:f", body, print)],
+            &["a.rs"],
+        );
+        assert!(earlier(&project, &new[0]).is_empty(), "{body}");
+        assert!(new[0] != "a.rs:f" && new[0] != moved, "{body}: {new:?}");
+        let b = save(
+            &mut project,
+            "b",
+            vec![at("b.rs:f", "f2", FIRST)],
+            &["b.rs"],
+        );
+        assert_eq!(earlier(&project, &b[0]), [moved], "{body}");
+        assert_eq!(project.selected().elements.len(), 2, "{body}");
+    }
+}
+
+#[test]
+fn an_element_rewritten_at_its_place_keeps_its_history() {
+    let (mut project, moved) = moved_to("b.rs:f");
+    let b = save(
+        &mut project,
+        "b",
+        vec![at("b.rs:f", "rewritten", OTHER)],
+        &["b.rs"],
+    );
+    assert_eq!(earlier(&project, &b[0]), [moved]);
+    let new = save(
+        &mut project,
+        "new",
+        vec![at("a.rs:f", "new", FIRST)],
+        &["a.rs"],
+    );
+    let a = save(
+        &mut project,
+        "a",
+        vec![at("a.rs:f", "rewritten", THIRD)],
+        &["a.rs"],
+    );
+    assert_eq!(earlier(&project, &a[0]), new);
+    // The moved file is gone now, but this is still the new one.
+    let last = save(
+        &mut project,
+        "b is gone",
+        vec![at("a.rs:f", "again", FIRST)],
+        &[],
+    );
+    assert_eq!(earlier(&project, &last[0]), a);
+
+    // Two methods of one name share a place, so only their content can tell which of them is which.
+    let f = |id: &str, print| SemanticElement {
+        semantic_element_id: id.into(),
+        ..at("b.rs:f", id, print)
+    };
+    for (before, after, same) in [
+        (
+            vec![f("x", FIRST)],
+            vec![f("y", OTHER), f("z", FIRST)],
+            vec!["x"],
+        ),
+        (
+            vec![f("y", OTHER), f("x", FIRST)],
+            vec![f("z", FIRST)],
+            vec!["x"],
+        ),
+        (
+            vec![f("x", FIRST)],
+            vec![f("y", OTHER), f("z", THIRD)],
+            vec![],
+        ),
+        (
+            vec![f("y", OTHER), f("x", FIRST)],
+            vec![f("z", THIRD)],
+            vec![],
+        ),
+    ] {
+        let mut project = ProjectFixture::new();
+        save(&mut project, "before", before, &[]);
+        let ids = save(&mut project, "after", after, &[]);
+        let continued = ids.iter().flat_map(|id| earlier(&project, id));
+        assert_eq!(continued.collect::<Vec<_>>(), same);
+    }
+}
+
+#[test]
+fn a_file_that_comes_back_keeps_its_history_and_notes() {
+    let mut project = ProjectFixture::new();
+    let f = |body| vec![at("a.rs:f", body, FIRST)];
+    save(&mut project, "first", f("one"), &["a.rs"]);
+    note(&mut project, "early", "a.rs:f");
+    let two = save(&mut project, "edit", f("two"), &["a.rs"]);
+    note(&mut project, "late", "a.rs:f");
+    let notes = notes_on(&project, &two[0]);
+    assert_eq!(notes, ["early", "late"].map(String::from).into());
+
+    save(&mut project, "gone", vec![], &["a.rs"]);
+    let back = save(&mut project, "back", f("two"), &["a.rs"]);
+    assert_eq!(back, two, "nothing changed");
+    assert_eq!(notes_on(&project, &back[0]), notes);
+
+    save(&mut project, "gone again", vec![], &["a.rs"]);
+    let three = save(&mut project, "back edited", f("three"), &["a.rs"]);
+    assert_eq!(earlier(&project, &three[0]), two);
+    assert_eq!(notes_on(&project, &three[0]), notes);
+
+    // Earlier releases continued a file that came back from its first version; the newest end counts.
+    project.state.revision_links.last_mut().unwrap().older = SemanticRecordRef::element("a.rs:f");
+    save(&mut project, "gone once more", vec![], &["a.rs"]);
+    let four = save(&mut project, "back once more", f("four"), &["a.rs"]);
+    assert_eq!(earlier(&project, &four[0]), three);
+}
+
+#[test]
+fn the_latest_of_several_ids_of_one_element_speaks_for_it() {
+    // `f` went from one file to the next. The first two are here again and the third is not.
+    for gone_before in [false, true] {
+        let (mut project, _) = moved_to("b.rs:f");
+        let on = |file: &str| at(&format!("{file}:f"), "f", FIRST);
+        let c = save(&mut project, "c", vec![on("c.rs")], &["b.rs", "c.rs"]);
+        note(&mut project, "note", &c[0]);
+        if gone_before {
+            save(&mut project, "gone", vec![], &["c.rs"]);
+        }
+        let ids = save(&mut project, "back", vec![on("a.rs"), on("b.rs")], &[]);
+        assert_eq!(earlier(&project, &ids[1]), c, "{gone_before}");
+        assert_eq!(notes_on(&project, &ids[1]), ["note".into()].into());
+        assert!(earlier(&project, &ids[0]).is_empty(), "{gone_before}");
+        assert!(notes_on(&project, &ids[0]).is_empty(), "{gone_before}");
+    }
+    // Both functions of one name are in one place, and the second one was elsewhere in between.
+    let (mut project, _) = moved_to("b.rs:f");
+    let second = |print| SemanticElement {
+        semantic_element_id: "a.rs:f#2".into(),
+        ..at("a.rs:f", "second", print)
+    };
+    let both = |print| vec![at("a.rs:f", "new", OTHER), second(print)];
+    let ids = save(&mut project, "back", both(FIRST), &[]);
+    note(&mut project, "one", &ids[0]);
+    note(&mut project, "two", &ids[1]);
+    let ids = save(&mut project, "edited", both(THIRD), &[]);
+    assert_eq!(notes_on(&project, &ids[0]), ["one".into()].into());
+    assert_eq!(notes_on(&project, &ids[1]), ["two".into()].into());
+}
+
+#[test]
+fn moved_elements_that_were_gone_come_back_with_their_notes() {
+    // Another `f` took the old place. Both files vanish and return, as when the user looks at another branch.
+    // Earlier releases stored the moved one under an ID to which its new place did not lead.
+    for id in ["b.rs:f", "generated"] {
+        let mut project = ProjectFixture::new();
+        save(&mut project, "first", vec![at("a.rs:f", "f", FIRST)], &[]);
+        let there = SemanticElement {
+            semantic_element_id: id.into(),
+            ..at("b.rs:f", "f", FIRST)
+        };
+        let moved = save(&mut project, "move", vec![there], &["a.rs", "b.rs"]);
+        note(&mut project, "moved", &moved[0]);
+        let new = || at("a.rs:f", "new", OTHER);
+        save(&mut project, "new", vec![new()], &["a.rs"]);
+        save(&mut project, "gone", vec![], &["a.rs", "b.rs"]);
+        let both = vec![new(), at("b.rs:f", "f", FIRST)];
+        let ids = save(&mut project, "back", both, &["a.rs", "b.rs"]);
+        assert_eq!(ids[1], moved[0], "nothing changed");
+        assert_eq!(notes_on(&project, &ids[1]), ["moved".into()].into());
+        assert!(notes_on(&project, &ids[0]).is_empty());
+    }
+
+    // It moves back in two saves, the first of which only sees that the other file is gone.
+    let (mut project, moved) = moved_to("b.rs:f");
+    note(&mut project, "moved", &moved);
+    save(&mut project, "gone", vec![], &["b.rs"]);
+    let first = vec![at("a.rs:f", "f", FIRST)];
+    let ids = save(&mut project, "back", first, &["a.rs"]);
+    assert_eq!(earlier(&project, &ids[0]), [moved]);
+    assert_eq!(notes_on(&project, &ids[0]), ["moved".into()].into());
+
+    // Something else is at its last place by now and stays there. It is back all the same.
+    let (mut project, moved) = moved_to("b.rs:f");
+    save(&mut project, "gone", vec![], &["b.rs"]);
+    let there = |id: &str, body, print| SemanticElement {
+        semantic_element_id: id.into(),
+        ..at("b.rs:f", body, print)
+    };
+    let other = vec![there("x", "other", OTHER)];
+    let x = save(&mut project, "other", other, &["b.rs"]);
+    let both = vec![at("a.rs:f", "f", FIRST), there("y", "edited", THIRD)];
+    let ids = save(&mut project, "both", both, &["a.rs", "b.rs"]);
+    assert_eq!(earlier(&project, &ids[0]), [moved]);
+    assert_eq!(earlier(&project, &ids[1]), x);
+}
+
+#[test]
+fn what_came_after_the_first_save_also_comes_back_with_its_notes() {
+    // `g` is written into a known file on a branch. The user looks at the other branch and returns.
+    let mut project = ProjectFixture::new();
+    let inside = |place, print| SemanticElement {
+        parent_element_id: Some("a.rs:file".into()),
+        ..at(place, "body", print)
+    };
+    let main = || vec![at("a.rs:file", "f", FIRST), inside("a.rs:f", FIRST)];
+    let branch = || {
+        let file = at("a.rs:file", "f g", OTHER);
+        vec![file, inside("a.rs:f", FIRST), inside("a.rs:g", THIRD)]
+    };
+    save(&mut project, "main", main(), &["a.rs"]);
+    let ids = save(&mut project, "branch", branch(), &["a.rs"]);
+    note(&mut project, "g", &ids[2]);
+    save(&mut project, "main again", main(), &["a.rs"]);
+    let ids = save(&mut project, "branch again", branch(), &["a.rs"]);
+    assert_eq!(notes_on(&project, &ids[2]), ["g".into()].into());
+
+    // A moved element returns alone, unchanged or after it was rewritten at its new place.
+    for (body, print) in [("f", FIRST), ("rewritten", OTHER)] {
+        let (mut project, _) = moved_to("b.rs:f");
+        let there = || vec![at("b.rs:f", body, print)];
+        let ids = save(&mut project, "there", there(), &["b.rs"]);
+        note(&mut project, "moved", &ids[0]);
+        save(&mut project, "gone", vec![], &["b.rs"]);
+        assert_eq!(save(&mut project, "back", there(), &["b.rs"]), ids);
+        assert_eq!(notes_on(&project, &ids[0]), ["moved".into()].into());
+    }
+}
+
+#[test]
+fn a_moved_element_that_moves_on_takes_its_notes_along() {
+    for place in ["c.rs:f", "b.rs:g"] {
+        let (mut project, moved) = moved_to("b.rs:f");
+        note(&mut project, "moved", &moved);
+        let both = vec![at("a.rs:f", "new", OTHER), at(place, "f", FIRST)];
+        let ids = save(&mut project, "again", both, &[]);
+        assert_eq!(earlier(&project, &ids[1]), [moved], "{place}");
+        assert_eq!(notes_on(&project, &ids[1]), ["moved".into()].into());
+        assert!(notes_on(&project, &ids[0]).is_empty(), "{place}");
+    }
+    // Here it is back itself, and the other one is a copy.
+    let (mut project, moved) = moved_to("b.rs:f");
+    note(&mut project, "moved", &moved);
+    let both = vec![at("c.rs:f", "f", FIRST), at("a.rs:f", "f", FIRST)];
+    let ids = save(&mut project, "back", both, &[]);
+    assert_eq!(earlier(&project, &ids[1]), [moved]);
+    assert_eq!(notes_on(&project, &ids[1]), ["moved".into()].into());
+}
+
+#[test]
+fn what_comes_back_unchanged_is_itself_even_when_a_copy_leaves() {
+    // Cut and pasted in two saves, undone in one, and done again in one.
+    let mut project = ProjectFixture::new();
+    let f = |file: &str| vec![at(&format!("{file}:f"), "f", FIRST)];
+    let a = save(&mut project, "first", f("a.rs"), &[]);
+    note(&mut project, "a", &a[0]);
+    save(&mut project, "cut", vec![], &["a.rs"]);
+    let c = save(&mut project, "paste", f("c.rs"), &["c.rs"]);
+    note(&mut project, "c", &c[0]);
+    for (file, same, name) in [("a.rs", &a, "a"), ("c.rs", &c, "c")] {
+        let ids = save(&mut project, file, f(file), &["a.rs", "c.rs"]);
+        assert_eq!(&ids, same);
+        assert_eq!(notes_on(&project, &ids[0]), [name.into()].into());
+    }
+    // Something else was here before: this is the element from the other file.
+    let mut project = ProjectFixture::new();
+    save(&mut project, "first", vec![at("a.rs:f", "old", OTHER)], &[]);
+    save(&mut project, "gone", vec![], &["a.rs"]);
+    let c = save(&mut project, "other", f("c.rs"), &["c.rs"]);
+    let ids = save(&mut project, "move", f("a.rs"), &["a.rs", "c.rs"]);
+    assert_eq!(earlier(&project, &ids[0]), c);
+}
+
+#[test]
+fn functions_of_one_name_keep_their_notes_when_their_numbers_change() {
+    let mut project = ProjectFixture::new();
+    let ids = save(&mut project, "first", functions(&[FIRST, OTHER]), &["a.rs"]);
+    note(&mut project, "one", &ids[0]);
+    note(&mut project, "two", &ids[1]);
+    for (operation, prints, notes) in [
+        (
+            "new one above",
+            vec![THIRD, FIRST, OTHER],
+            vec!["", "one", "two"],
+        ),
+        (
+            "rewritten",
+            vec![THIRD, FOURTH, OTHER],
+            vec!["", "one", "two"],
+        ),
+        (
+            "trade places",
+            vec![OTHER, FOURTH, THIRD],
+            vec!["two", "one", ""],
+        ),
+        ("new one gone", vec![OTHER, FOURTH], vec!["two", "one"]),
+        ("a copy", vec![OTHER, OTHER, FOURTH], vec!["two", "", "one"]),
+        (
+            "new one above two with the same text",
+            vec![THIRD, OTHER, OTHER, FOURTH],
+            vec!["", "two", "", "one"],
+        ),
+        (
+            "the upper one of them rewritten",
+            vec![THIRD, "0f0f0f0f0f0f0f0f:ee", OTHER, FOURTH],
+            vec!["", "two", "", "one"],
+        ),
+        (
+            "and back",
+            vec![THIRD, OTHER, OTHER, FOURTH],
+            vec!["", "two", "", "one"],
+        ),
+    ] {
+        let ids = save(&mut project, operation, functions(&prints), &["a.rs"]);
+        let found = ids.iter().map(|id| notes_on(&project, id));
+        let found = found.map(|notes| Vec::from_iter(notes).join(" "));
+        assert_eq!(found.collect::<Vec<_>>(), notes, "{operation}");
+        let again = format!("{operation} again");
+        let same = save(&mut project, &again, functions(&prints), &["a.rs"]);
+        assert_eq!(same, ids, "{operation}: nothing changed");
+    }
+
+    // One that was gone comes back together with a new one.
+    let mut project = ProjectFixture::new();
+    save(&mut project, "first", functions(&[FIRST]), &["a.rs"]);
+    note(&mut project, "one", "a.rs:f");
+    save(&mut project, "gone", vec![], &["a.rs"]);
+    let ids = save(&mut project, "back", functions(&[FIRST, OTHER]), &["a.rs"]);
+    assert_eq!(notes_on(&project, &ids[0]), ["one".into()].into());
+    assert!(notes_on(&project, &ids[1]).is_empty());
+}
+
+#[test]
+fn functions_with_the_same_text_keep_their_order_in_a_renamed_file() {
+    let mut project = ProjectFixture::new();
+    let mut twins = functions(&[OTHER, OTHER]);
+    // The IDs of later versions are in no order.
+    for (twin, id) in twins.iter_mut().zip(["z", "a"]) {
+        twin.semantic_element_id = id.into();
+    }
+    save(&mut project, "first", twins.clone(), &["a.rs"]);
+    note(&mut project, "upper", "z");
+    note(&mut project, "lower", "a");
+    for (twin, id) in twins.iter_mut().zip(["b.rs:f", "b.rs:f#2"]) {
+        twin.semantic_element_id = id.into();
+        twin.path = "b.rs".into();
+    }
+    let ids = save(&mut project, "renamed", twins, &["a.rs", "b.rs"]);
+    assert_eq!(notes_on(&project, &ids[0]), ["upper".into()].into());
+    assert_eq!(notes_on(&project, &ids[1]), ["lower".into()].into());
+}
+
+#[test]
+fn two_functions_of_one_name_are_saved_although_the_clock_was_set_back() {
+    for clock in [100_000, -100_000] {
+        let (mut project, _) = moved_to("b.rs:f");
+        save(&mut project, "new one", functions(&[OTHER]), &["a.rs"]);
+        project.now += clock;
+        // The ID of the new one still leads to the old one, which is now the second in this file.
+        let both = functions(&[OTHER, FIRST]);
+        let ids = save(&mut project, "moved back", both, &["a.rs", "b.rs"]);
+        note(&mut project, "new", &ids[0]);
+        note(&mut project, "old", &ids[1]);
+        let both = functions(&[THIRD, FOURTH]);
+        let ids = save(&mut project, "both rewritten", both, &["a.rs"]);
+        assert_eq!(notes_on(&project, &ids[0]), ["new".into()].into());
+        assert_eq!(notes_on(&project, &ids[1]), ["old".into()].into());
+    }
+}
+
+#[test]
+fn what_took_the_place_of_a_deleted_element_keeps_its_notes() {
+    let resembles_first = "0000000000000001:ee";
+    for (then, notes) in [
+        (vec![at("a.rs:f", "rewritten", THIRD)], vec!["current"]),
+        // The deleted one is back: its content tells so, or the other one moves back.
+        (
+            vec![at("a.rs:f", "edited", resembles_first)],
+            vec!["former"],
+        ),
+        (
+            vec![at("a.rs:f", "new", THIRD), at("b.rs:f", "new", FOURTH)],
+            vec!["former", "current"],
+        ),
+    ] {
+        let mut project = ProjectFixture::new();
+        let former = vec![at("a.rs:f", "f", FIRST)];
+        save(&mut project, "first", former, &["a.rs"]);
+        note(&mut project, "former", "a.rs:f");
+        save(&mut project, "deleted", vec![], &["a.rs"]);
+        let current = vec![at("b.rs:f", "f", OTHER)];
+        save(&mut project, "other", current, &["b.rs"]);
+        note(&mut project, "current", "b.rs:f");
+        let both = ["a.rs", "b.rs"];
+        let moved = vec![at("a.rs:f", "f", OTHER)];
+        save(&mut project, "moved", moved, &both);
+        let ids = save(&mut project, "then", then, &both);
+        let found = ids.iter().map(|id| notes_on(&project, id));
+        let found = found.map(|notes| Vec::from_iter(notes).join(" "));
+        assert_eq!(found.collect::<Vec<_>>(), notes);
+    }
+}
+
+#[test]
+fn a_project_that_already_holds_two_successors_of_one_file_is_saved_again() {
+    let (mut project, moved) = moved_to("b.rs:f");
+    let new = save(
+        &mut project,
+        "new",
+        vec![at("a.rs:f", "new", OTHER)],
+        &["a.rs"],
+    );
+    // Earlier releases continued the moved file in the new one as well.
+    project.state.revision_links.push(SemanticRevisionLink {
+        project_root: ROOT.into(),
+        source_context: "git:main".into(),
+        older: SemanticRecordRef::element(&moved),
+        newer: SemanticRecordRef::element(&new[0]),
+        created_at_ms: 1,
+        commit_version: 1,
+    });
+    let b = save(
+        &mut project,
+        "b",
+        vec![at("b.rs:f", "f2", FIRST)],
+        &["b.rs"],
+    );
+    for files in [&["a.rs"][..], &["a.rs", "b.rs"], &[]] {
+        let mut project = ProjectFixture {
+            state: project.state.clone(),
+            now: project.now,
+        };
+        let mut elements = vec![at("a.rs:f", "rewritten", THIRD)];
+        if files != ["a.rs"] {
+            elements.push(at("b.rs:f", "f2", FIRST));
+        }
+        let ids = save(&mut project, "again", elements, files);
+        assert_eq!(earlier(&project, &ids[0]), new, "{files:?}");
+        assert!(ids.get(1).is_none_or(|id| *id == b[0]), "{files:?}");
+    }
+}
+
+#[test]
+fn an_id_follows_its_element_to_another_place() {
+    // Agents may name an element independently of its place. This one replaces another and leaves a wrapper behind.
+    let mut project = ProjectFixture::new();
+    let x = |path, body| SemanticElement {
+        name: "f".into(),
+        ..element("x", path, body)
+    };
+    let first = vec![x("a.rs", "X1"), at("b.rs:f", "replaced", THIRD)];
+    save(&mut project, "first", first, &[]);
+    let edited = save(&mut project, "edit", vec![x("a.rs", "X2")], &["a.rs"]);
+    let after = vec![at("a.rs:f", "wrapper", OTHER), x("b.rs", "X3")];
+    let ids = save(&mut project, "other file", after, &[]);
+    assert!(earlier(&project, &ids[0]).is_empty());
+    assert_eq!(earlier(&project, &ids[1]), edited);
+
+    // It replaces a copy of itself, and returns rewritten after something else took its place.
+    let mut project = ProjectFixture::new();
+    let x = |path, print| SemanticElement {
+        semantic_element_id: "x".into(),
+        ..at(&format!("{path}:f"), print, print)
+    };
+    let first = vec![x("a.rs", FIRST), at("b.rs:f", "copy", FIRST)];
+    save(&mut project, "first", first, &[]);
+    note(&mut project, "x", "x");
+    let ids = save(&mut project, "one of them", vec![x("b.rs", FIRST)], &[]);
+    assert_eq!(notes_on(&project, &ids[0]), ["x".into()].into());
+    save(&mut project, "gone", vec![], &[]);
+    let other = vec![at("b.rs:f", "other", OTHER)];
+    save(&mut project, "other", other, &[]);
+    let ids = save(&mut project, "return", vec![x("b.rs", THIRD)], &[]);
+    assert_eq!(notes_on(&project, &ids[0]), ["x".into()].into());
+
+    // Another one with the same text beside it does not take its place.
+    let mut project = ProjectFixture::new();
+    save(&mut project, "first", vec![x("a.rs", FIRST)], &[]);
+    save(&mut project, "other file", vec![x("b.rs", FIRST)], &[]);
+    let both = || {
+        let mut copy = at("b.rs:f", "copy", FIRST);
+        copy.start_line = Some(9);
+        vec![x("b.rs", FIRST), copy]
+    };
+    let ids = save(&mut project, "copy", both(), &[]);
+    let again = save(&mut project, "again", both(), &[]);
+    assert_eq!(again, ids, "nothing changed");
+
+    // An element that returns rewritten, while the other file stays.
+    let (mut project, moved) = moved_to("b.rs:f");
+    let after = vec![
+        at("a.rs:f", "rewritten", OTHER),
+        at("b.rs:rest", "rest", THIRD),
+    ];
+    let ids = save(&mut project, "return", after, &["a.rs", "b.rs"]);
+    assert_eq!(earlier(&project, &ids[0]), [moved]);
+}
+
+#[test]
+fn one_id_used_in_several_files_is_saved_for_each_of_them() {
+    // Agents' batches name an external package by itself and file it under every file that uses it.
+    let mut project = ProjectFixture::new();
+    let package = |file| vec![element("external:serde", file, "serde")];
+    let ids = ["a.rs", "b.rs", "c.rs"]
+        .map(|file| save(&mut project, file, package(file), &[file]).remove(0));
+    let again = save(&mut project, "b again", package("b.rs"), &["b.rs"]);
+    assert_eq!(again, [ids[1].clone()], "nothing changed");
+    save(&mut project, "a without it", vec![], &["a.rs"]);
+    save(&mut project, "d", package("d.rs"), &["d.rs"]);
+    assert_eq!(project.selected().elements.len(), 3);
 }
