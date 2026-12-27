@@ -610,6 +610,16 @@ pub fn signed_install(workspace: &Path, signing_key: &SigningKey) -> (PathBuf, I
     .expect("verify Semantic package");
     let installed = install_verified_package(&verified, &workspace.join("installed"))
         .expect("install Semantic package");
+    // Installed folders are write-protected: the test's temporary folder would stay behind, 64 MB each.
+    #[cfg(unix)]
+    for folder in installed.executable().ancestors().skip(1) {
+        use std::os::unix::fs::PermissionsExt;
+        if folder == workspace {
+            break;
+        }
+        std::fs::set_permissions(folder, std::fs::Permissions::from_mode(0o755))
+            .expect("make the installed folder removable");
+    }
     (archive, installed)
 }
 

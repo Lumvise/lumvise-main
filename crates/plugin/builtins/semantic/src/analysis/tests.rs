@@ -270,6 +270,7 @@ fn schema_metrics_and_coverage_report_observed_evidence() {
     assert_eq!(coverage["status_counts"]["parsed"], 1);
     host.snapshot["elements"][0]["metadata"] = Value::Null;
     host.snapshot["commit_version"] = json!(8);
+    host.structure_revision = 8;
     assert_eq!(
         host.invoke("check_index_coverage", json!({})).unwrap()["status_counts"]["unknown"],
         1

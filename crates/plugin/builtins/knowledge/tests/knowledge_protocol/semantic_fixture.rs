@@ -69,6 +69,8 @@ fn verify_fixture(workspace: &Path, archive: &Path, signing_key: &SigningKey) ->
         &HostCompatibility::new(PACKAGE_PROTOCOL_VERSION, TARGET),
     )
     .expect("verify Semantic fixture package");
-    install_verified_package(&verified, &workspace.join("semantic-installed"))
-        .expect("install Semantic fixture package")
+    let installed = install_verified_package(&verified, &workspace.join("semantic-installed"))
+        .expect("install Semantic fixture package");
+    make_tree_writable(workspace);
+    installed
 }

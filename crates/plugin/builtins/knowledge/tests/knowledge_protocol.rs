@@ -968,8 +968,10 @@ fn install_test_plugin(
         &HostCompatibility::new(PACKAGE_PROTOCOL_VERSION, target),
     )
     .expect("verify real plugin package");
-    install_verified_package(&verified, &workspace.join("installed"))
-        .expect("install real plugin package")
+    let installed = install_verified_package(&verified, &workspace.join("installed"))
+        .expect("install real plugin package");
+    make_tree_writable(workspace);
+    installed
 }
 
 fn artifact_ids(list: &serde_json::Value) -> Vec<String> {

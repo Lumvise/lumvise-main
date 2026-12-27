@@ -54,8 +54,6 @@ pub(crate) fn make_tree_writable(root: &Path) {
         if path.is_dir() {
             make_tree_writable(&path);
         }
-        let mode = if path.is_dir() { 0o755 } else { 0o644 };
-        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode));
     }
     let _ = std::fs::set_permissions(root, std::fs::Permissions::from_mode(0o755));
 }
