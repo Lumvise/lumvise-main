@@ -422,13 +422,13 @@ fn semantic_composition_keeps_the_local_relational_owner_and_propagates_failure(
         Arc::new(LocalPersistence::in_memory().unwrap());
     let expected = replacement.clone();
     let composed = resources
-        .compose_semantic(move |local| {
+        .compose_semantic(move |local, _| {
             assert!(Arc::ptr_eq(&local, &original));
             Ok(replacement)
         })
         .unwrap();
     assert!(Arc::ptr_eq(&composed.semantic, &expected));
     assert!(Arc::ptr_eq(&composed.relational, &factory.relational));
-    let failure = composed.compose_semantic(|_| Err("offline adapter".into()));
+    let failure = composed.compose_semantic(|_, _| Err("offline adapter".into()));
     assert_eq!(failure.err().unwrap(), "offline adapter");
 }

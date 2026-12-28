@@ -59,18 +59,31 @@ pub(super) fn bounded_changed_paths(
     callers: &std::collections::BTreeSet<String>,
     accepted: &[IndexPathDigest],
     sent: &std::collections::BTreeSet<String>,
+    removes_nothing: bool,
 ) -> std::collections::BTreeSet<String> {
     let mut counts = BTreeMap::<&str, usize>::new();
     for element in &batch.semantic_elements {
         *counts.entry(&element.path).or_default() += 1;
     }
     let candidates: Vec<&String> = changed.iter().chain(callers.difference(changed)).collect();
+    let known: std::collections::BTreeSet<&str> =
+        accepted.iter().map(|entry| entry.path.as_str()).collect();
+    // Replacing a new folder removes nothing, so it can go ahead of its files, which name it as
+    // their parent. This is what divides a first import, where every folder is new. While paths
+    // are removed, the folder may be a renamed one, whose files keep their history only together.
+    let new_folder = |scope: &str| {
+        let (below, after) = (format!("{scope}/"), format!("{scope}0"));
+        let below = (Included(below.as_str()), Excluded(after.as_str()));
+        removes_nothing
+            && !known.contains(scope)
+            && known.range::<str, _>(below).next().is_none()
+            && counts.range::<str, _>(below).next().is_some()
+    };
     let scopes: std::collections::BTreeSet<&str> = candidates
         .iter()
         .map(|path| path.trim_end_matches('/'))
+        .filter(|scope| !new_folder(scope))
         .collect();
-    let known: std::collections::BTreeSet<&str> =
-        accepted.iter().map(|entry| entry.path.as_str()).collect();
     let mut groups = Vec::new();
     for path in &candidates {
         // A replace scope owns its whole subtree (SemanticPartition::contains_path), so a path
@@ -82,7 +95,11 @@ pub(super) fn bounded_changed_paths(
         {
             continue;
         }
-        // shortcut: a changed directory whose subtree alone exceeds the cap is published as one
+        if new_folder(scope) {
+            groups.push((*path, vec![path.as_str()], counts[path.as_str()], true));
+            continue;
+        }
+        // shortcut: a known changed directory whose subtree alone exceeds the cap is published as one
         // oversized chunk and may still hit the deadline; upgrade with path-exact replace scopes.
         let (below, after) = (format!("{scope}/"), format!("{scope}0"));
         let group: Vec<&str> = counts
@@ -91,15 +108,22 @@ pub(super) fn bounded_changed_paths(
             .map(|(member, _)| *member)
             .collect();
         let count: usize = group.iter().map(|member| counts[member]).sum();
-        groups.push((*path, group, count));
+        groups.push((*path, group, count, false));
     }
     // What was sent before goes last, so a file that keeps changing holds nothing back. New files
     // go first, because removed files leave with the first publication, and a renamed one keeps
-    // its history only if both ends are in it. Callers stay behind what they call.
-    groups.sort_by_key(|(path, _, _)| (sent.contains(*path), known.contains(path.as_str())));
+    // its history only if both ends are in it. Callers stay behind what they call. New folders go
+    // before everything, also when a save that held them failed: a file never precedes its parent.
+    groups.sort_by_key(|(path, _, _, new_folder)| {
+        (
+            !new_folder,
+            sent.contains(*path),
+            known.contains(path.as_str()),
+        )
+    });
     let mut selected = std::collections::BTreeSet::new();
     let mut elements = 0;
-    for (path, group, count) in groups {
+    for (path, group, count, _) in groups {
         if !selected.is_empty() && elements + count > INCREMENTAL_PUBLICATION_ELEMENT_CAP {
             continue;
         }
@@ -108,26 +132,6 @@ pub(super) fn bounded_changed_paths(
         elements += count;
     }
     selected
-}
-
-/// Leaves out connections to elements that only a later publication stores; `outdated_callers`
-/// then sends their files again.
-pub(super) fn postpone_connections(
-    batch: &mut IndexBatchRequest,
-    selected: &std::collections::BTreeSet<String>,
-    accepted: &BTreeMap<String, String>,
-) {
-    let later: std::collections::BTreeSet<_> = batch
-        .semantic_elements
-        .iter()
-        .filter(|element| !selected.contains(&element.path))
-        .map(|element| &element.semantic_element_id)
-        .filter(|id| !accepted.contains_key(*id))
-        .collect();
-    batch.semantic_relationships.retain(|edge| {
-        let target = edge.target_element_id.as_ref();
-        target.is_none_or(|target| !later.contains(target))
-    });
 }
 
 pub(super) fn outdated_callers(

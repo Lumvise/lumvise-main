@@ -1,5 +1,7 @@
 use lumvise_db_core::{CentralizedPersistence, LocalPersistence};
-use lumvise_db_core::{RelationalPersistence, SemanticPersistence};
+use lumvise_db_core::{
+    RelationalPersistence, SemanticOperation, SemanticPersistence, SemanticResult,
+};
 
 use lumvise_neural_core::{
     CentralizedLlmProvider, CentralizedSpeechRecognizer, CentralizedSpeechSynthesizer,
@@ -28,6 +30,10 @@ use lumvise_resource_routing::{ResourcePlacement, ResourceRoutingConfig};
 use std::path::PathBuf;
 use std::{fmt, sync::Arc};
 
+/// Tells whether parts of a local project's import are still missing, e.g. before it is uploaded.
+/// Example: `unfinished("/work/project")? == false`.
+pub type ImportUnfinished = Arc<dyn Fn(&str) -> Result<bool, String> + Send + Sync>;
+
 /// Startup-only resource selection; consumers keep their selected adapters until exit.
 /// Private products supply an authenticated transport, never database internals.
 /// Example: `AppResourceSelection::RemoteStorage { client, client_instance_id }`.
@@ -37,11 +43,14 @@ pub enum AppResourceSelection {
     Environment,
     Local,
     /// Decorates the selected local semantic store without changing its relational owner.
-    /// Example: `LocalWithSemantic { client_instance_id, compose: Box::new(|local| Ok(local)) }`.
+    /// Example: `LocalWithSemantic { client_instance_id, compose: Box::new(|local, _| Ok(local)) }`.
     LocalWithSemantic {
         client_instance_id: String,
         compose: Box<
-            dyn FnOnce(Arc<dyn SemanticPersistence>) -> Result<Arc<dyn SemanticPersistence>, String>
+            dyn FnOnce(
+                    Arc<dyn SemanticPersistence>,
+                    ImportUnfinished,
+                ) -> Result<Arc<dyn SemanticPersistence>, String>
                 + Send,
         >,
     },
@@ -72,11 +81,32 @@ impl RoutedResources {
         mut self,
         compose: impl FnOnce(
             Arc<dyn SemanticPersistence>,
+            ImportUnfinished,
         ) -> Result<Arc<dyn SemanticPersistence>, String>,
     ) -> Result<Self, String> {
-        self.semantic = compose(self.semantic)?;
+        let (semantic, relational) = (self.semantic.clone(), self.relational.clone());
+        self.semantic = compose(self.semantic, import_unfinished(semantic, relational))?;
         Ok(self)
     }
+}
+
+pub(super) fn import_unfinished(
+    semantic: Arc<dyn SemanticPersistence>,
+    relational: Arc<dyn RelationalPersistence>,
+) -> ImportUnfinished {
+    Arc::new(move |root| {
+        let identity = SemanticOperation::ProjectIdentity {
+            project_root: root.into(),
+        };
+        let identity = semantic
+            .execute(identity, &InvocationControl::sixty_seconds())
+            .map_err(|error| error.to_string())?;
+        let SemanticResult::ProjectIdentity(identity) = identity else {
+            return Err(format!("project `{root}`; expected its identity"));
+        };
+        crate::index_publication::import_unfinished(&relational, &identity.project_id)
+            .map_err(|error| error.to_string())
+    })
 }
 
 /// Construction boundary for resource ownership.

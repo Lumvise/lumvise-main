@@ -10,6 +10,7 @@ use sha2::{Digest, Sha256};
 
 const OWNER: &str = "app.index-publication";
 const TABLE: &str = "source-publications";
+const UNFINISHED_KEY: &str = "unfinished-import";
 pub(crate) const PRODUCER_PREFIX: &str = "producer:";
 
 #[derive(Clone)]
@@ -63,6 +64,23 @@ impl CheckpointRows {
 
     pub(super) fn use_invocations(&mut self, invocations: IndexPublicationInvocations) {
         self.invocations = invocations;
+    }
+
+    /// Remembers across app starts whether parts of a first import are still to be stored.
+    pub(super) fn set_unfinished(
+        &self,
+        unfinished: bool,
+        control: &InvocationControl,
+    ) -> Result<()> {
+        if self.get::<bool>(UNFINISHED_KEY, control)?.is_some() == unfinished {
+            return Ok(());
+        }
+        let row = if unfinished {
+            self.put(UNFINISHED_KEY, &true)?
+        } else {
+            self.delete(UNFINISHED_KEY)
+        };
+        self.apply(vec![row], control)
     }
 
     pub(super) fn ensure(&self, control: &InvocationControl) -> Result<()> {
@@ -224,6 +242,39 @@ pub(crate) fn forget_project_checkouts(
     relational: Arc<dyn RelationalPersistence>,
     project_id: &str,
 ) -> Result<()> {
+    each_checkout(&relational, |rows, owner| {
+        if owner == Some(project_id) {
+            forget_rows(relational.clone(), rows.prefix.clone())?;
+        }
+        Ok(())
+    })
+}
+
+/// Whether a first import of this project stored some of its parts and still has to store the rest.
+/// A checkout that stored nothing does not count: it may never be imported again.
+/// Example: an upload of the project waits until this is `false`.
+pub(crate) fn import_unfinished(
+    relational: &Arc<dyn RelationalPersistence>,
+    project_id: &str,
+) -> Result<bool> {
+    let control = InvocationControl::sixty_seconds();
+    let mut unfinished = false;
+    each_checkout(relational, |rows, owner| {
+        unfinished |= owner == Some(project_id)
+            && rows.get::<bool>(UNFINISHED_KEY, &control)?.is_some()
+            && rows
+                .get::<CheckpointHeader>("header", &control)?
+                .is_some_and(|header| header.producer_generation > 0);
+        Ok(())
+    })?;
+    Ok(unfinished)
+}
+
+/// Visits every checkout with the project it belongs to, without reading its other rows.
+fn each_checkout(
+    relational: &Arc<dyn RelationalPersistence>,
+    mut visit: impl FnMut(&CheckpointRows, Option<&str>) -> Result<()>,
+) -> Result<()> {
     let control = InvocationControl::sixty_seconds();
     let mut after_key = None;
     loop {
@@ -257,9 +308,7 @@ pub(crate) fn forget_project_checkouts(
                 .get::<IndexCheckoutBinding>("binding", &control)?
                 .map(|binding| binding.project_id),
         };
-        if owner.as_deref() == Some(project_id) {
-            forget_rows(relational.clone(), rows.prefix)?;
-        }
+        visit(&rows, owner.as_deref())?;
         // '0' follows '/', so this skips the remaining rows of this checkout.
         after_key = Some(format!("{digest}0"));
     }

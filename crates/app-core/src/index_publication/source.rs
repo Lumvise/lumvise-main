@@ -125,6 +125,11 @@ impl IndexSourceCheckout {
         self.journal.rows.get(SETTLED_SCAN_KEY, control)
     }
 
+    /// Every part of the first import is stored, so the project may be uploaded.
+    pub(crate) fn finish_first_import(&self, control: &InvocationControl) -> Result<()> {
+        self.journal.rows.set_unfinished(false, control)
+    }
+
     /// Lets a later app start skip reading this checkout while `scan` stays the same.
     /// Example: derive `scan` from `before_scan(control)?.token` and the file listing.
     pub(crate) fn remember_settled_scan(
@@ -155,6 +160,22 @@ impl IndexSourceCheckout {
     /// Example: replay this batch through Semantic with the same operation ID after restart.
     pub(crate) fn pending(
         &self,
+        control: &InvocationControl,
+    ) -> Result<Option<FrozenIndexPublication>> {
+        self.replayable(false, control)
+    }
+
+    /// Like `pending`, for the producer that divides its first acceptance.
+    pub(crate) fn pending_import(
+        &self,
+        control: &InvocationControl,
+    ) -> Result<Option<FrozenIndexPublication>> {
+        self.replayable(true, control)
+    }
+
+    fn replayable(
+        &self,
+        sends_the_rest: bool,
         control: &InvocationControl,
     ) -> Result<Option<FrozenIndexPublication>> {
         self.journal.rows.ensure(control)?;
@@ -189,7 +210,7 @@ impl IndexSourceCheckout {
         if unavailable.is_empty()
             && self
                 .journal
-                .supersede_oversized_pending(&publication, control)?
+                .supersede_oversized_pending(&publication, sends_the_rest, control)?
         {
             return Ok(None);
         }
@@ -197,6 +218,7 @@ impl IndexSourceCheckout {
     }
 
     /// Filters unchanged stale files and freezes exact changed input for the Semantic boundary.
+    /// For a producer that publishes once per scan, so a first acceptance is never split.
     /// Example: a full scan after restart publishes only changes against this checkout's old base.
     pub(crate) fn freeze_batch(
         &self,
@@ -205,19 +227,31 @@ impl IndexSourceCheckout {
         before: IndexSourceBase,
         control: &InvocationControl,
     ) -> Result<Option<FrozenIndexPublication>> {
-        self.freeze_batch_with_failures(batch, full, before, &[], control)
+        self.freeze(&batch, full, before, &[], false, control)
             .map(|frozen| frozen.map(|(publication, _)| publication))
     }
 
     /// Failed source paths retain their last accepted records and checkpoint. The flag tells that
-    /// changes over the size limit were left for the next publication.
+    /// changes over the size limit were left for the next publication, which takes the same batch.
     /// Example: freeze healthy files with `failed_paths = &["broken.pdf".into()]`.
     pub(crate) fn freeze_batch_with_failures(
         &self,
-        mut batch: IndexBatchRequest,
+        batch: &IndexBatchRequest,
         full: bool,
         before: IndexSourceBase,
         failed_paths: &[String],
+        control: &InvocationControl,
+    ) -> Result<Option<(FrozenIndexPublication, bool)>> {
+        self.freeze(batch, full, before, failed_paths, true, control)
+    }
+
+    fn freeze(
+        &self,
+        batch: &IndexBatchRequest,
+        full: bool,
+        before: IndexSourceBase,
+        failed_paths: &[String],
+        sends_the_rest: bool,
         control: &InvocationControl,
     ) -> Result<Option<(FrozenIndexPublication, bool)>> {
         let recovery = before.recovery_observation.as_ref();
@@ -240,7 +274,7 @@ impl IndexSourceCheckout {
             failed_paths
         };
         let protected: BTreeSet<_> = failed_paths.iter().map(String::as_str).collect();
-        let mut inventory = source_projection::projected_inventory(&batch)?;
+        let mut inventory = source_projection::projected_inventory(batch)?;
         let projected: BTreeSet<_> = inventory.iter().map(|entry| entry.path.clone()).collect();
         let successfully_projected_invalidations = before
             .invalidated_paths
@@ -302,24 +336,38 @@ impl IndexSourceCheckout {
                 "a complete first acceptance to protect the verified source base",
             ));
         }
-        // Also after a removal: chunks may only reference files that are already published.
-        let whole = initial || (full && accepted.is_empty());
-        let mut changed = if whole || recovery.is_some() {
+        // A verified existing base is pinned by one complete acceptance: its unchanged paths would
+        // never be sent again. Without a base, a producer that sends the rest may start with a part.
+        let whole = (initial && !accepted.is_empty())
+            || (full && accepted.is_empty() && !sends_the_rest)
+            || !before.invalidated_paths.is_empty()
+            || recovery.is_some();
+        let mut changed = if initial || recovery.is_some() {
             inventory.iter().map(|entry| entry.path.clone()).collect()
         } else {
             changed_paths(&inventory, &accepted)
         };
         changed.extend(successfully_projected_invalidations);
         changed.retain(|path| !protected.contains(path.as_str()));
-        let mut callers = source_projection::affected_callers(&batch, &changed);
+        let mut removed = removed_paths(batch, full, &inventory, &accepted);
+        removed.retain(|path| !protected.contains(path.as_str()));
+        let mut callers = source_projection::affected_callers(batch, &changed);
         let mut left_over = false;
-        if !whole && before.invalidated_paths.is_empty() && recovery.is_none() {
-            let known = self.accepted_elements(&batch, &paths, complete, control)?;
-            callers.extend(self.outdated_callers(&batch, &paths, &known, control)?);
+        let mut known = None;
+        if whole {
+            changed.extend(callers);
+        } else {
+            let elements = self.accepted_elements(batch, &paths, complete, control)?;
+            callers.extend(self.outdated_callers(batch, &paths, &elements, control)?);
             callers.retain(|path| !protected.contains(path.as_str()));
             let mut sent = self.sent.lock().unwrap_or_else(|error| error.into_inner());
             let selected = source_projection::bounded_changed_paths(
-                &batch, &changed, &callers, &accepted, &sent,
+                batch,
+                &changed,
+                &callers,
+                &accepted,
+                &sent,
+                removed.is_empty(),
             );
             let mut waiting = &changed | &callers;
             waiting.retain(|path| !selected.contains(path));
@@ -330,13 +378,13 @@ impl IndexSourceCheckout {
             if left_over {
                 sent.extend(selected.iter().cloned());
             }
+            if left_over && accepted.is_empty() {
+                // Before the part is stored: a stop in between must not let it pass for the whole.
+                self.journal.rows.set_unfinished(true, control)?;
+            }
             changed = selected;
-            source_projection::postpone_connections(&mut batch, &changed, &known);
-        } else {
-            changed.extend(callers);
+            known = Some(elements);
         }
-        let mut removed = removed_paths(&batch, full, &inventory, &accepted);
-        removed.retain(|path| !protected.contains(path.as_str()));
         if changed.is_empty()
             && removed.is_empty()
             && self
@@ -352,7 +400,7 @@ impl IndexSourceCheckout {
             .iter()
             .any(|entry| protected.contains(entry.path.as_str()));
         let replace_all = full && !protects_accepted && changed.len() == inventory.len();
-        retain_changed(&mut batch, &changed, &removed);
+        let mut batch = selected_batch(batch, &changed, &removed, known.as_ref());
         if replace_all {
             // A complete source replacement needs one provider scope, not thousands of path filters.
             batch.replace_paths.clear();
@@ -646,9 +694,13 @@ impl IndexSourceCheckout {
             .collect::<BTreeSet<_>>()
             .into_iter()
             .collect::<Vec<_>>();
-        let connections = self
-            .journal
-            .acknowledged_connections(&connections, control)?;
+        // Before the first acceptance the project does not exist, so it cannot be asked.
+        let connections = if connections.is_empty() {
+            vec![]
+        } else {
+            self.journal
+                .acknowledged_connections(&connections, control)?
+        };
         Ok(source_projection::outdated_callers(
             batch,
             accepted,
@@ -709,24 +761,51 @@ fn removed_paths(
         .collect()
 }
 
-fn retain_changed(
-    batch: &mut IndexBatchRequest,
+/// Copies the paths of one publication. With `known`, connections to elements that only a later
+/// publication stores stay out; `outdated_callers` then sends their files again.
+fn selected_batch(
+    batch: &IndexBatchRequest,
     changed: &BTreeSet<String>,
     removed: &BTreeSet<String>,
-) {
-    batch
+    known: Option<&BTreeMap<String, String>>,
+) -> IndexBatchRequest {
+    let (now, later): (Vec<_>, Vec<_>) = batch
         .semantic_elements
-        .retain(|element| changed.contains(&element.path));
-    let ids = batch
-        .semantic_elements
+        .iter()
+        .partition(|element| changed.contains(&element.path));
+    let ids = now
         .iter()
         .map(|element| element.semantic_element_id.as_str())
         .collect::<BTreeSet<_>>();
-    batch
+    let later = known.map_or_else(BTreeSet::new, |known| {
+        later
+            .iter()
+            .map(|element| element.semantic_element_id.as_str())
+            .filter(|id| !known.contains_key(*id))
+            .collect()
+    });
+    let semantic_relationships = batch
         .semantic_relationships
-        .retain(|edge| ids.contains(edge.source_element_id.as_str()));
-    batch.replace_paths = changed.iter().cloned().collect();
-    batch.removed_paths = removed.iter().cloned().collect();
+        .iter()
+        .filter(|edge| {
+            ids.contains(edge.source_element_id.as_str())
+                && edge
+                    .target_element_id
+                    .as_deref()
+                    .is_none_or(|target| !later.contains(target))
+        })
+        .cloned()
+        .collect();
+    IndexBatchRequest {
+        provider_instance_id: batch.provider_instance_id.clone(),
+        project_root: batch.project_root.clone(),
+        revision_observation: batch.revision_observation.clone(),
+        replace_paths: changed.iter().cloned().collect(),
+        removed_paths: removed.iter().cloned().collect(),
+        semantic_sources: batch.semantic_sources.clone(),
+        semantic_elements: now.into_iter().cloned().collect(),
+        semantic_relationships,
+    }
 }
 
 fn source_partition(batch: &IndexBatchRequest) -> SemanticPartition {

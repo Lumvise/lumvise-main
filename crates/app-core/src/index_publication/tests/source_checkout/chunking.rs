@@ -132,7 +132,7 @@ fn projection_upgrade_chunks_converge_with_all_paths_and_current_call_edges() {
         let before = upgrade.checkout.before_scan(&control()).unwrap();
         let frozen = upgrade
             .checkout
-            .freeze_batch_with_failures(upgrade.upgraded.clone(), true, before, &[], &control())
+            .freeze_batch_with_failures(&upgrade.upgraded, true, before, &[], &control())
             .unwrap();
         let Some((frozen, left_over)) = frozen else {
             assert!(round >= 2, "upgrade must require several acceptances");
@@ -179,7 +179,7 @@ fn pull(files: &[(&str, &str, usize)]) -> Vec<(BTreeSet<(String, String)>, bool)
         let before = upgrade.checkout.before_scan(&control()).unwrap();
         let frozen = upgrade
             .checkout
-            .freeze_batch_with_failures(pulled.clone(), true, before, &[], &control())
+            .freeze_batch_with_failures(&pulled, true, before, &[], &control())
             .unwrap();
         let Some((_, left_over)) = frozen else {
             break;
@@ -248,7 +248,7 @@ fn save_while_changing(
         }
         let before = checkout.before_scan(&control()).unwrap();
         let (frozen, left_over) = checkout
-            .freeze_batch_with_failures(batch, true, before, &[], &control())
+            .freeze_batch_with_failures(&batch, true, before, &[], &control())
             .unwrap()
             .unwrap();
         fixture.publish(checkout);
@@ -455,14 +455,18 @@ fn empty_selection(upgrade: &ProjectionUpgrade, selection_id: &str) {
     accepted(outcome);
 }
 
+fn remove_project(upgrade: &ProjectionUpgrade) {
+    let pin = upgrade.journal().rows.producer_selection_id();
+    empty_selection(upgrade, &pin);
+    empty_selection(upgrade, "working");
+    forget_checkout(upgrade.fixture.store.local.clone(), &pin).unwrap();
+}
+
 #[test]
 fn a_removed_large_project_returns_in_one_publication() {
     let upgrade = ProjectionUpgrade::new();
     upgrade.accept_base();
-    let pin = upgrade.journal().rows.producer_selection_id();
-    empty_selection(&upgrade, &pin);
-    empty_selection(&upgrade, "working");
-    forget_checkout(upgrade.fixture.store.local.clone(), &pin).unwrap();
+    remove_project(&upgrade);
     // Chunks would call elements that no chunk has published yet.
     upgrade.accept_base();
     assert_eq!(current_calls(&upgrade), calls(&[("a", "b"), ("c", "a")]));
@@ -555,4 +559,223 @@ fn chunked_directory_projection_preserves_deferred_descendant_inventory() {
             .any(|entry| entry.path == "src/c.rs"),
         "no descendant of a published directory may be lost"
     );
+}
+
+/// A project in folders whose files together exceed the limit, with calls between them.
+fn first_import() -> (
+    SourceCheckoutFixture,
+    IndexSourceCheckout,
+    IndexBatchRequest,
+) {
+    let fixture = SourceCheckoutFixture::new();
+    let root = fixture.root.path();
+    fs::create_dir_all(root.join("src/deep")).unwrap();
+    fs::rename(root.join("a.rs"), root.join("src/a.rs")).unwrap();
+    fs::rename(root.join("b.rs"), root.join("src/deep/b.rs")).unwrap();
+    fs::write(root.join("src/c.rs"), "fn c() { a(); }\n").unwrap();
+    let checkout = fixture.checkout(root, "first");
+    let mut batch = fixture.projected_batch(&checkout, root);
+    for path in ["src/a.rs", "src/c.rs", "src/deep/b.rs"] {
+        pad_projected_path(&mut batch, path, ELEMENTS_PER_PATH);
+    }
+    (fixture, checkout, batch)
+}
+
+/// Sends the batch in parts until nothing is left and returns how many there were.
+fn import_in_parts(
+    fixture: &SourceCheckoutFixture,
+    checkout: &IndexSourceCheckout,
+    batch: &IndexBatchRequest,
+) -> usize {
+    for parts in 1..=8 {
+        let before = checkout.before_scan(&control()).unwrap();
+        let (frozen, left_over) = checkout
+            .freeze_batch_with_failures(batch, true, before, &[], &control())
+            .unwrap()
+            .unwrap();
+        assert!(frozen.batch.semantic_elements.len() <= EXPECTED_PUBLICATION_CAP);
+        fixture.publish(checkout);
+        if !left_over {
+            return parts;
+        }
+    }
+    panic!("the first import did not end after eight parts")
+}
+
+type NamedElement = (String, String, Option<String>);
+
+/// Elements with their parents, and connections, by path and name: IDs may differ between stores.
+fn stored(fixture: &SourceCheckoutFixture) -> (Vec<NamedElement>, Vec<(String, String, String)>) {
+    let result = SemanticPersistence::execute(
+        fixture.store.local.as_ref(),
+        SemanticOperation::RevisionSelection {
+            project_root: ROOT.into(),
+            selection_id: "working".into(),
+        },
+        &control(),
+    )
+    .unwrap();
+    let SemanticResult::RevisionSelection(Some(snapshot)) = result else {
+        panic!("expected working selection")
+    };
+    let names: std::collections::BTreeMap<_, _> = snapshot
+        .elements
+        .iter()
+        .map(|element| {
+            let name = format!("{}:{}", element.path, element.name);
+            (element.semantic_element_id.as_str(), name)
+        })
+        .collect();
+    let name = |id: &str| names.get(id).cloned().unwrap_or_else(|| "missing".into());
+    let mut elements: Vec<_> = snapshot
+        .elements
+        .iter()
+        .map(|element| {
+            let parent = element.parent_element_id.as_deref().map(name);
+            let kind = element.element_kind.clone();
+            (name(&element.semantic_element_id), kind, parent)
+        })
+        .collect();
+    let mut connections: Vec<_> = snapshot
+        .connections
+        .iter()
+        .map(|edge| &edge.relationship)
+        .map(|edge| {
+            let (from, to) = (name(&edge.source_element_id), name(&edge.target_element_id));
+            (from, edge.label.clone(), to)
+        })
+        .collect();
+    elements.sort();
+    connections.sort();
+    (elements, connections)
+}
+
+#[test]
+fn a_renamed_large_folder_keeps_the_history_of_all_its_files() {
+    let (fixture, checkout, _) = first_import();
+    let root = fixture.root.path();
+    let files = [("a", "a.rs"), ("c", "c.rs"), ("b", "deep/b.rs")];
+    for (name, file) in files {
+        let source = format!("fn {name}() {{ let same_{name} = 1; }}\n");
+        fs::write(root.join("src").join(file), source).unwrap();
+    }
+    let project = |folder: &str| {
+        let mut batch = fixture.projected_batch(&checkout, root);
+        let ids = files.map(|(name, file)| {
+            let path = format!("{folder}/{file}");
+            let mut elements = batch.semantic_elements.iter();
+            let found = elements
+                .find(|element| element.path == path && element.semantic_element_name == name);
+            SemanticRecordRef::element(&found.unwrap().semantic_element_id)
+        });
+        for (_, file) in files {
+            pad_projected_path(&mut batch, &format!("{folder}/{file}"), ELEMENTS_PER_PATH);
+        }
+        (batch, ids)
+    };
+    let (batch, before) = project("src");
+    import_in_parts(&fixture, &checkout, &batch);
+    fs::rename(root.join("src"), root.join("lib")).unwrap();
+    let (batch, after) = project("lib");
+    let base = checkout.before_scan(&control()).unwrap();
+    checkout
+        .freeze_batch_with_failures(&batch, true, base, &[], &control())
+        .unwrap()
+        .unwrap();
+    let links = fixture.publish(&checkout).revision_links;
+    for (older, newer) in before.iter().zip(&after) {
+        assert!(
+            links
+                .iter()
+                .any(|link| (&link.older, &link.newer) == (older, newer)),
+            "{newer:?}"
+        );
+    }
+}
+
+#[test]
+fn a_new_folder_precedes_its_files_even_after_it_was_sent_in_vain() {
+    let (_fixture, _checkout, mut batch) = first_import();
+    // Fills a part on its own, so whatever comes after it has no room left.
+    pad_projected_path(&mut batch, "src/a.rs", EXPECTED_PUBLICATION_CAP);
+    let all = batch.semantic_elements.iter();
+    let all: BTreeSet<_> = all.map(|element| element.path.clone()).collect();
+    let folders = ["src".to_owned(), "src/deep".to_owned()];
+    let sent = BTreeSet::from(folders.clone());
+    let selected =
+        source_projection::bounded_changed_paths(&batch, &all, &BTreeSet::new(), &[], &sent, true);
+    assert!(selected.len() < all.len(), "the files need a second part");
+    for folder in folders {
+        assert!(selected.contains(&folder), "{folder}");
+    }
+}
+
+#[test]
+fn a_first_import_in_parts_stores_the_same_as_one_save() {
+    let (divided, checkout, batch) = first_import();
+    assert!(import_in_parts(&divided, &checkout, &batch) > 1);
+    let (whole, checkout, batch) = first_import();
+    let before = checkout.before_scan(&control()).unwrap();
+    checkout
+        .freeze_batch(batch, true, before, &control())
+        .unwrap()
+        .unwrap();
+    whole.publish(&checkout);
+    let (divided, whole) = (stored(&divided), stored(&whole));
+    assert!(whole.1.iter().any(|(_, label, _)| label == "calls"));
+    assert!(divided == whole, "both ways must store the same project");
+}
+
+/// Freezes everything as one save, which the import must then replace with parts.
+fn replace_whole_save(
+    fixture: &SourceCheckoutFixture,
+    checkout: &IndexSourceCheckout,
+    batch: &IndexBatchRequest,
+) {
+    let before = checkout.before_scan(&control()).unwrap();
+    let whole = checkout
+        .freeze_batch(batch.clone(), true, before, &control())
+        .unwrap()
+        .unwrap();
+    assert_eq!(checkout.pending(&control()).unwrap(), Some(whole));
+    assert_eq!(checkout.pending_import(&control()).unwrap(), None);
+    assert!(import_in_parts(fixture, checkout, batch) > 1);
+}
+
+#[test]
+fn a_first_import_that_failed_as_one_save_starts_again_in_parts() {
+    let (fixture, checkout, batch) = first_import();
+    replace_whole_save(&fixture, &checkout, &batch);
+    let mut elements = stored(&fixture).0.into_iter();
+    assert!(elements.any(|(name, _, _)| name.starts_with("src/deep/b.rs:")));
+}
+
+#[test]
+fn a_removed_project_that_failed_to_return_as_one_save_starts_again_in_parts() {
+    let upgrade = ProjectionUpgrade::new();
+    upgrade.accept_base();
+    remove_project(&upgrade);
+    replace_whole_save(&upgrade.fixture, &upgrade.checkout, &upgrade.original);
+    assert_eq!(current_calls(&upgrade), calls(&[("a", "b"), ("c", "a")]));
+}
+
+#[test]
+fn a_first_import_accepted_as_one_save_is_not_replaced() {
+    let (fixture, checkout, batch) = first_import();
+    let before = checkout.before_scan(&control()).unwrap();
+    let whole = checkout
+        .freeze_batch(batch, true, before, &control())
+        .unwrap()
+        .unwrap();
+    let result = SemanticPersistence::execute(
+        fixture.store.local.as_ref(),
+        SemanticOperation::PublishRevisions(normalized_request(&whole)),
+        &control(),
+    )
+    .unwrap();
+    let SemanticResult::RevisionPublication(outcome) = result else {
+        panic!("expected accepted publication")
+    };
+    accepted(outcome);
+    assert_eq!(checkout.pending_import(&control()).unwrap(), Some(whole));
 }

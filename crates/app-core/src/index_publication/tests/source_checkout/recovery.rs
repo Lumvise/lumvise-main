@@ -236,7 +236,7 @@ fn failed_unavailable_path_cannot_create_or_finalize_recovery() {
         "a.rs",
     );
     let frozen = checkout
-        .freeze_batch_with_failures(batch, true, before, &["a.rs".into()], &control())
+        .freeze_batch_with_failures(&batch, true, before, &["a.rs".into()], &control())
         .unwrap();
     assert!(frozen.is_none());
     assert!(checkout.pending(&control()).unwrap().is_none());
@@ -258,7 +258,7 @@ fn recovery_republishes_without_a_failing_path_whose_records_survived() {
         "b.rs",
     );
     let (frozen, _) = checkout
-        .freeze_batch_with_failures(batch, true, before, &["b.rs".into()], &control())
+        .freeze_batch_with_failures(&batch, true, before, &["b.rs".into()], &control())
         .unwrap()
         .unwrap();
     let journal = source_journal(&source.fixture, source.fixture.root.path(), "A");

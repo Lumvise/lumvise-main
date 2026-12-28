@@ -111,6 +111,16 @@ impl IndexPublicationJournal {
         Ok(RecoveredSourceObservation { working, producer })
     }
 
+    /// The first acceptance of a project by any producer creates its working selection.
+    pub(super) fn project_was_accepted(
+        &self,
+        partition: &SemanticPartition,
+        control: &InvocationControl,
+    ) -> Result<bool> {
+        self.read_selection_members(&self.binding.selection_id, partition, control)
+            .map(|working| working.is_some())
+    }
+
     fn read_selection_members(
         &self,
         selection_id: &str,

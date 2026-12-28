@@ -231,7 +231,7 @@ fn an_unaccepted_failed_path_does_not_expand_a_full_import_into_path_scopes() {
     let batch = fixture.projected_batch(&checkout, fixture.root.path());
     let (frozen, _) = checkout
         .freeze_batch_with_failures(
-            batch,
+            &batch,
             true,
             before,
             &["never-accepted.pdf".into()],
@@ -686,7 +686,7 @@ fn failed_invalidated_path_keeps_its_accepted_inventory_and_is_not_forced_into_p
         .retain(|edge| !failed_ids.contains(&edge.source_element_id));
 
     let frozen = checkout
-        .freeze_batch_with_failures(batch, true, before, &["a.rs".into()], &control())
+        .freeze_batch_with_failures(&batch, true, before, &["a.rs".into()], &control())
         .unwrap();
     assert!(frozen.is_none());
     assert!(checkout.pending(&control()).unwrap().is_none());

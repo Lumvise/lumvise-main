@@ -8,14 +8,21 @@ impl IndexPublicationJournal {
     pub(super) fn supersede_oversized_pending(
         &self,
         publication: &FrozenIndexPublication,
+        sends_the_rest: bool,
         control: &InvocationControl,
     ) -> Result<bool> {
-        if !oversized_incremental(publication)?
+        let first = sends_the_rest && self.oversized_first_acceptance(publication, control)?;
+        if !(first || oversized_incremental(publication)?)
             || self
                 .recovered_publication(&publication.operation_id, control)?
                 .is_some()
         {
             return Ok(false);
+        }
+        if first && !self.project_was_accepted(&publication.partition(), control)? {
+            // No commit to name: the integrity inspection needs a project that exists.
+            self.commit_oversized_supersession(publication, 0, control)?;
+            return Ok(true);
         }
         let Some(commit) = self.unaccepted_recovery_commit(&publication.operation_id, control)?
         else {
@@ -25,6 +32,22 @@ impl IndexPublicationJournal {
         self.require_same_unaccepted_commit(&publication.operation_id, commit, control)?;
         self.commit_oversized_supersession(publication, commit, control)?;
         Ok(true)
+    }
+
+    /// A first import frozen whole, before it was divided or by an older version, could never finish.
+    fn oversized_first_acceptance(
+        &self,
+        publication: &FrozenIndexPublication,
+        control: &InvocationControl,
+    ) -> Result<bool> {
+        Ok(publication.batch.semantic_elements.len()
+            > source_projection::INCREMENTAL_PUBLICATION_ELEMENT_CAP
+            && publication.batch.replace_paths.is_empty()
+            && publication.inventory.len() > 1
+            && self
+                .rows
+                .scan::<CheckpointPath>("path/", control)?
+                .is_empty())
     }
 
     fn require_unchanged_producer(
@@ -40,11 +63,13 @@ impl IndexPublicationJournal {
                 invalid_checkpoint(&publication.operation_id, "an incremental producer base")
             })?;
         let observed = self.observe_recovered_scope(&publication.partition(), control)?;
+        // Before the first acceptance there is no pin, which counts as generation 0.
+        let pinned = observed
+            .producer
+            .as_ref()
+            .map_or(0, |producer| producer.selection.generation);
         if self.header(control)?.producer_generation != base.expected_generation
-            || observed
-                .producer
-                .as_ref()
-                .is_none_or(|producer| producer.selection.generation != base.expected_generation)
+            || pinned != base.expected_generation
         {
             return Err(invalid_checkpoint(
                 &publication.operation_id,

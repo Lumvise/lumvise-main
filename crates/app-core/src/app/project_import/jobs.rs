@@ -42,6 +42,8 @@ struct ImportState {
     prepared: Option<PreparedImport>,
     frozen: Option<FrozenIndexPublication>,
     next_page: usize,
+    /// Elements and relationships of the publications this job already had accepted.
+    published: (usize, usize),
     result: Option<Value>,
     error: Option<String>,
     canceled: bool,
@@ -109,6 +111,11 @@ impl ImportJobs {
 impl ImportState {
     fn terminal(&self) -> bool {
         self.canceled || self.error.is_some() || self.result.is_some()
+    }
+
+    /// Between two parts nothing is frozen, but stopping there would leave a part of a project.
+    fn committing(&self) -> bool {
+        self.frozen.is_some() || (self.published.0 > 0 && self.receiver.is_none())
     }
 
     fn phase(&self) -> &'static str {
@@ -372,7 +379,7 @@ fn observe_import_source(
         .as_ref()
         .ok_or_else(|| import_state_unavailable("source checkout"))?;
     if let Some(frozen) = source
-        .pending(&control)
+        .pending_import(&control)
         .map_err(revisions::source_failure)?
     {
         return Ok(ImportSourcePreparation::Replay(frozen));
@@ -630,7 +637,7 @@ fn freeze_import_projection(
         .prepared
         .as_mut()
         .ok_or_else(|| import_state_unavailable("prepared import"))?;
-    let Some(batch) = prepared.batch.take() else {
+    let Some(batch) = &prepared.batch else {
         return Ok(());
     };
     let failed: Vec<_> = prepared
@@ -642,11 +649,12 @@ fn freeze_import_projection(
         .scan
         .as_ref()
         .is_some_and(PreparedProjectScan::is_full_snapshot);
-    let frozen = prepared
+    let checkout = prepared
         .session
         .source_checkout
         .as_ref()
-        .ok_or_else(|| import_state_unavailable("source checkout"))?
+        .ok_or_else(|| import_state_unavailable("source checkout"))?;
+    let frozen = checkout
         .freeze_batch_with_failures(
             batch,
             full,
@@ -659,6 +667,9 @@ fn freeze_import_projection(
         )
         .map_err(revisions::source_failure)?;
     prepared.more_chunks = frozen.as_ref().is_some_and(|(_, left_over)| *left_over);
+    if !prepared.more_chunks {
+        prepared.batch = None;
+    }
     state.frozen = frozen.map(|(publication, _)| publication);
     Ok(())
 }
@@ -724,6 +735,29 @@ fn acknowledge_import_job(
         .prepared
         .take()
         .ok_or_else(|| import_state_unavailable("prepared import"))?;
+    if let Some(frozen) = &state.frozen {
+        state.published.0 += frozen.batch.semantic_elements.len();
+        state.published.1 += frozen.batch.semantic_relationships.len();
+    }
+    if prepared.more_chunks && prepared.batch.is_some() {
+        let before = prepared
+            .session
+            .source_checkout
+            .as_ref()
+            .ok_or_else(|| import_state_unavailable("source checkout"))?
+            .before_scan(execution.control)
+            .map_err(revisions::source_failure)?;
+        // The rest comes from the same scan: reading a large folder again for every part would
+        // take hours. Only records that became unavailable meanwhile need a new one.
+        if before.invalidated_paths.is_empty() {
+            prepared.before = Some(before);
+            prepared.more_chunks = false;
+            state.prepared = Some(prepared);
+            state.frozen = None;
+            state.next_page = 0;
+            return Ok(());
+        }
+    }
     if prepared.more_chunks
         || (prepared.session.binary_files_restored && job.explicit.load(Ordering::Acquire))
     {
@@ -735,6 +769,12 @@ fn acknowledge_import_job(
     }
     if let Some(scan) = prepared.scan.take() {
         let inventory = scan.inventory_digest();
+        if let (true, Some(checkout)) = (scan.is_full_snapshot(), &prepared.session.source_checkout)
+        {
+            checkout
+                .finish_first_import(execution.control)
+                .map_err(revisions::source_failure)?;
+        }
         prepared
             .session
             .indexer
@@ -756,14 +796,7 @@ fn acknowledge_import_job(
     prepared
         .session
         .complete_refresh_attempt(&Ok(Value::Null), Instant::now(), &job.route);
-    let elements = state
-        .frozen
-        .as_ref()
-        .map_or(0, |frozen| frozen.batch.semantic_elements.len());
-    let relationships = state
-        .frozen
-        .as_ref()
-        .map_or(0, |frozen| frozen.batch.semantic_relationships.len());
+    let (elements, relationships) = state.published;
     let mut result = service::finished(
         &job.route,
         prepared.files_scanned,
@@ -803,7 +836,7 @@ fn cancel_import_preparation(job: &ImportJob, state: &mut ImportState) -> Result
     if state.terminal() {
         return Ok(());
     }
-    if state.frozen.is_some() {
+    if state.committing() {
         return Err(error_response(
             "409 Conflict",
             "import is committing; expected preparation phase for cancellation",
@@ -822,7 +855,7 @@ fn import_job_status(job: &ImportJob, state: &ImportState) -> Value {
         .map(|value| value.clone())
         .unwrap_or_default();
     json!({"importId":job.id,"projectRoot":job.route,"phase":state.phase(),
-        "canCancel":!state.terminal() && state.frozen.is_none(), "filesScanned":metrics.files_read,
+        "canCancel":!state.terminal() && !state.committing(), "filesScanned":metrics.files_read,
         "filesParsed":metrics.files_parsed,"entriesInspected":metrics.entries_inspected,
         "pagesPublished":state.next_page,"result":state.result,"error":state.error})
 }

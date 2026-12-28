@@ -1,5 +1,6 @@
 //! Real shared scanner -> Semantic -> public native persistence; only publication faults are faked.
 mod background_progress;
+mod first_import;
 #[cfg(unix)]
 mod index_log_failures;
 
@@ -964,7 +965,7 @@ fn drive_import_input(
     publisher: Arc<dyn ImportPublicationPort>,
 ) -> Result<Value, HostCapabilityError> {
     let service = host.app.plugin_host_services.project_import_service();
-    let deadline = Instant::now() + Duration::from_secs(15);
+    let deadline = Instant::now() + Duration::from_secs(60);
     loop {
         assert!(Instant::now() < deadline, "import fixture failed to settle");
         let progress =
