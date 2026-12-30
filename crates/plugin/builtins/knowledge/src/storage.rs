@@ -365,7 +365,7 @@ pub(crate) fn list_all_knowledge(
 }
 
 /// Online projects are rooted at `lumvise://projects/<UUID>` (ADR 0002); every other root is local.
-fn is_online_root(root: &str) -> bool {
+pub(crate) fn is_online_root(root: &str) -> bool {
     root.starts_with("lumvise://projects/")
 }
 

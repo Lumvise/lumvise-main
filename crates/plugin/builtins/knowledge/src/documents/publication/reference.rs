@@ -4,6 +4,9 @@ use lumvise_plugin_sdk::PluginError;
 use lumvise_semantic_revisions::SemanticRevisionRemap;
 use serde_json::Value;
 
+#[cfg(test)]
+mod tests;
+
 /// Captures an exact write reference before the journal discards its frozen body.
 /// Example: `accepted_reference(batch, receipt)` does not load current or historical payloads.
 pub(crate) fn accepted_reference(
@@ -63,13 +66,45 @@ pub(crate) fn accepted_lifecycle_revision(
         .as_str()
         .ok_or_else(|| invalid(body, "the frozen payload ID"))?;
     let accepted = crate::artifact_publication::accepted_artifact_id(incoming, Some(receipt))?;
-    if locator["artifact_id"].as_str() != Some(accepted) {
+    if !payload_locator_matches(batch, locator, incoming, accepted)? {
         return Err(invalid(
             locator,
             "the accepted exact remap of the frozen document payload",
         ));
     }
     lifecycle_counter(&body["metadata"]["knowledge_document"]["revision"])
+}
+
+fn payload_locator_matches(
+    batch: &Value,
+    locator: &Value,
+    incoming: &str,
+    accepted: &str,
+) -> Result<bool, PluginError> {
+    let target = locator["artifact_id"].as_str();
+    if target == Some(accepted) {
+        return Ok(true);
+    }
+    if !crate::storage::is_online_root(batch["project_root"].as_str().unwrap_or_default()) {
+        return Ok(false);
+    }
+    // The adapter projects accepted IDs; the frozen locator still names the producer's payload.
+    if target == Some(incoming) {
+        return Ok(true);
+    }
+    Ok(target == Some(frozen_payload_successor(batch, incoming)?.as_str()))
+}
+
+fn frozen_payload_successor(batch: &Value, incoming: &str) -> Result<String, PluginError> {
+    lumvise_semantic_revisions::semantic_revision_successor_id(
+        batch["revision_observation"]["project_id"]
+            .as_str()
+            .unwrap_or_default(),
+        "local",
+        batch["ingestion_job_id"].as_str().unwrap_or_default(),
+        &lumvise_contracts::SemanticRecordRef::artifact(incoming),
+    )
+    .map_err(|error| invalid(batch, &error.to_string()))
 }
 
 fn lifecycle_counter(value: &Value) -> Result<u64, PluginError> {
